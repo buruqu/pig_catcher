@@ -5,14 +5,24 @@ from __future__ import annotations
 import json
 from collections import Counter
 from dataclasses import replace
-from itertools import combinations, product
+from itertools import product
 
-from ..domain.dispatch import MATERIAL_SCALE
 from ..domain.dispatch_views import DispatchLine as Line
 from ..domain.dispatch_views import DispatchPanel as Panel
 from ..domain.models import CommandIdentity
 from ..domain.selectors import parse_asset_selector
-from ..domain.tour import canonical_members, ensemble_available, forecast_route, validate_formation, validate_plan
+from ..domain.sp_bands import SP_BY_NAME
+from ..domain.sp_desserts import dessert_week
+from ..domain.tour import (
+    canonical_members,
+    ensemble_available,
+    forecast_route,
+    sp_base_rate,
+    sp_lineup,
+    suggested_formation,
+    validate_formation,
+    validate_plan,
+)
 from ..domain.tour_catalog import (
     BRANCH_COST,
     BRANCHES,
@@ -20,17 +30,21 @@ from ..domain.tour_catalog import (
     COLORS,
     EMBLEMS,
     ENSEMBLES_BY_ID,
-    EQUIPMENT_COSTS,
+    MAIN_FORMS,
     PRACTICE_COST,
     THEMES_BY_ID,
     TOOLS_BY_ID,
+    TOUR_TICKET_RULE,
     VENUES_BY_ID,
     TourError,
     default_plan,
+    equipment_upgrade_quote,
+    grade,
     training_level,
 )
 from ..infrastructure.database import DatabaseSession
 from ..infrastructure.repositories.achievement_coupons import AchievementCouponRepository
+from ..infrastructure.repositories.asset_aliases import resolve_owned_selector
 from ..infrastructure.repositories.dispatch import encode, iso_ms
 from ..infrastructure.repositories.tour import TourRepository, beijing_day
 from .tour_queries import TourQueries, cost_text, tour_pig
@@ -83,7 +97,7 @@ class TourSetup:
         retiring: bool = False,
     ) -> dict:
         selected = selected or []
-        if position and text.isascii() and text.isdigit() and 1 <= int(text) <= 5:
+        if position and len(text) == 1 and text in '12345':
             row = await session.fetch_one(
                 """SELECT r.member_ids_json FROM tour_profiles p JOIN tour_rosters r
                 ON r.player_id=p.player_id AND r.slot=p.active_slot WHERE p.player_id=?""",
@@ -95,7 +109,9 @@ class TourSetup:
             return await self.repo.member(
                 session, identity.player_id, ids[int(text) - 1], available=True, guest=guest, retiring=retiring
             )
-        selector = parse_asset_selector(text)
+        selector = await resolve_owned_selector(
+            session, player_id=identity.player_id, selector=parse_asset_selector(text), pig=True,
+        )
         clause = "AND p.short_code=? COLLATE NOCASE" if selector.short_code else "AND p.is_favorite=0"
         parameters: list = [identity.player_id, identity.scope.value, selector.name, "".join(selector.name.split())]
         if selector.short_code:
@@ -122,15 +138,6 @@ class TourSetup:
         balance = (await session.fetch_one("SELECT coin_balance FROM players WHERE player_id=?", (player_id,)))[0]
         if balance < costs.get("coins", 0):
             raise TourError("猪币不足，本次没有消耗任何资源。")
-        for material, amount in costs.items():
-            if material == "coins":
-                continue
-            row = await session.fetch_one(
-                "SELECT quantity,remainder_units FROM material_balances WHERE player_id=? AND material_id=?",
-                (player_id, material),
-            )
-            if not row or row[0] * MATERIAL_SCALE + row[1] < amount * MATERIAL_SCALE:
-                raise TourError("材料不足：需要 " + cost_text(costs) + "。可去派遣获得材料。")
 
     async def ready(self, session: DatabaseSession, profile: dict) -> dict:
         if await self.repo.active_run(session, profile["player_id"]):
@@ -143,7 +150,7 @@ class TourSetup:
         )
         plans = json.loads(profile["plans_json"])
         if profile["tickets"] < 1:
-            raise TourError("没有可用档期。每天补一张、最多七张；排练仍然免费。")
+            raise TourError(f"没有可用档期。{TOUR_TICKET_RULE}。排练仍然免费。")
         for plan in plans:
             validate_plan(plan, members, fans=profile["fans"])
         for tool, amount in Counter(p["tool"] for p in plans if p["tool"]).items():
@@ -151,7 +158,9 @@ class TourSetup:
                 "SELECT quantity FROM tour_tools WHERE player_id=? AND tool_id=?", (profile["player_id"], tool)
             )
             if not row or row[0] < amount:
-                raise TourError(f"三站安排需要{TOOLS_BY_ID[tool].name}×{amount}，请先制作或移除器具安排。")
+                raise TourError(
+                    f"三站安排需要{TOOLS_BY_ID[tool].name}×{amount}，请先到 /猪猪商城 巡演 购买或移除器具安排。"
+                )
         return {
             "revision": profile["revision"],
             "roster": roster,
@@ -160,7 +169,9 @@ class TourSetup:
             "plans": plans,
             "equipment": profile["equipment"],
             "songs": await self.repo.songs(session, profile["player_id"]),
-            "coupons": await AchievementCouponRepository().selected(
+            "coupons": {}
+            if profile.get("temporary_roster")
+            else await AchievementCouponRepository().selected(
                 session, profile["player_id"], ("tour-stage", "tour-visual")
             ),
         }
@@ -183,123 +194,137 @@ class TourSetup:
         identity: CommandIdentity,
         profile: dict,
         theme_id: str,
+        *,
+        weekly_period: str = "",
     ) -> dict:
-        """从空闲同团猪中选择现有评分器下的最佳阵容与三站路线。"""
-        if theme_id not in THEMES_BY_ID:
+        """指名时带齐可用同团成员。临时巡演优先同团，缺少声部时沿用原有混编。"""
+        if theme_id and theme_id not in THEMES_BY_ID:
             raise TourError("未知乐队；可先用 /猪猪巡演 主题 查看可选乐队。")
         if await self.repo.active_run(session, identity.player_id):
             raise TourError("还有进行中的巡演，请先 /巡演一键 完成，或明确结束。")
-        rows = await session.fetch_all(
-            """SELECT p.pig_instance_id,p.template_id FROM pig_instances p JOIN pig_templates t
-            ON t.template_id=p.template_id
-            WHERE p.owner_player_id=? AND p.scope_id=? AND p.state='active'
-            AND p.locked_trade_id IS NULL
-            AND NOT EXISTS(SELECT 1 FROM asset_occupancies o WHERE o.pig_instance_id=p.pig_instance_id)
-            AND (t.scope_type='common' OR EXISTS(SELECT 1 FROM scope_pig_templates s
-                WHERE s.scope_id=p.scope_id AND s.template_id=p.template_id
-                AND s.authorized=1 AND s.consent_status='granted'))
-            ORDER BY p.official_value,p.acquired_at,p.pig_instance_id""",
-            (identity.player_id, identity.scope.value),
-        )
+        rows = await self.repo.available_music(session, identity.player_id, identity.scope.value)
+        temporary = not theme_id
+        claimed = set()
+        if weekly_period and any(row["display_name_snapshot"] in SP_BY_NAME for row in rows):
+            claimed = {
+                row[0]
+                for row in await session.fetch_all(
+                    "SELECT band FROM sp_dessert_grants WHERE scope_id=? AND player_id=? AND period=?",
+                    (identity.scope.value, identity.player_id, weekly_period),
+                )
+            }
+        if temporary:
+            # 保留自动选团和声部顺序；选中角色有空闲 SP 时，让它也能参与本周应援。
+            specials = {}
+            for row in rows:
+                special = SP_BY_NAME.get(row["display_name_snapshot"])
+                if special and weekly_period and special.band not in claimed:
+                    specials.setdefault(CHARACTERS[row["template_id"]].identity, row)
+            rows = [specials.get(CHARACTERS[r["template_id"]].identity, r) for r in suggested_formation(rows)]
+            if not rows:
+                raise TourError(
+                    "空闲音乐猪需至少三位不同角色，覆盖主旋律、节奏、伴奏。"
+                    "用 /我的猪猪乐队 成员 1 查看已有成员，或用 /抓猪 补充。"
+                )
+            theme_id = Counter(CHARACTERS[r["template_id"]].band for r in rows).most_common(1)[0][0]
         candidates = []
         for row in rows:
             character = CHARACTERS.get(row["template_id"])
-            if character and character.band == theme_id:
+            if character and (temporary or character.band == theme_id):
                 candidates.append(
                     await self.repo.member(session, identity.player_id, row["pig_instance_id"], available=True)
                 )
         if not candidates:
-            raise TourError("没有可自动编队的该乐队空闲猪；请检查持有角色、交易、派遣或对战状态。")
+            raise TourError(
+                "没有可自动编队的该乐队空闲猪；请检查持有角色、交易、派遣或对战状态。也可用 /猪猪巡演 自动。"
+            )
 
-        # 同一角色的不同立绘只保留培养最好的一只；培养相同则优先低价值实例。
-        representatives: dict[str, dict] = {}
-        for member in candidates:
-            identity_id = CHARACTERS[member["template_id"]].identity
-            key = (
+        # 本团周赠未领取时优先带 SP。领过之后、单独编队时沿用培养排序。
+        prefer_sp = bool(weekly_period and theme_id not in claimed)
+
+        def member_rank(member: dict) -> tuple:
+            special = member["name"] in SP_BY_NAME
+            return (
+                prefer_sp and special,
                 training_level(int(member["training_exp"])),
                 int(member["rapport"]),
                 int(member["own_experience"]),
                 bool(member["branch"]),
+                special,
                 bool(member["favorite"]),
                 -int(member["official_value"]),
             )
+
+        representatives: dict[str, dict] = {}
+        for member in candidates:
+            identity_id = CHARACTERS[member["template_id"]].identity
             current = representatives.get(identity_id)
-            if current is None:
-                representatives[identity_id] = member
-                continue
-            current_key = (
-                training_level(int(current["training_exp"])),
-                int(current["rapport"]),
-                int(current["own_experience"]),
-                bool(current["branch"]),
-                bool(current["favorite"]),
-                -int(current["official_value"]),
-            )
-            if key > current_key:
+            if current is None or member_rank(member) > member_rank(current):
                 representatives[identity_id] = member
         available = list(representatives.values())
         if len(available) < 3:
-            raise TourError("该乐队至少需要三位不同角色的空闲猪才能自动编队。")
+            raise TourError("该乐队至少需要三位不同角色的空闲猪才能自动编队。可用 /猪猪巡演 自动 尝试混编。")
 
         unlocked_venues = [venue for venue in VENUES_BY_ID.values() if int(profile["fans"]) >= venue.fans]
         song_plays = await self.repo.songs(session, identity.player_id)
-        order = {
-            character.identity: index
-            for index, character in enumerate(CHARACTERS.values())
-            if character.band == theme_id
-        }
+        # 同角色的第二形态和群专属形态不能把原成员挤到队尾，影响默认高光位。
+        order: dict[str, int] = {}
+        for index, template in enumerate(MAIN_FORMS):
+            order.setdefault(CHARACTERS[template].identity, index)
+        # 同团按不同角色最多五人，临时混编已由 suggested_formation 选好。
+        # 固定全部可用成员，只比选三站路线，避免为了高光位或均分临时减员。
+        chosen = sorted(available, key=lambda member: order[CHARACTERS[member["template_id"]].identity])
+        try:
+            unique = validate_formation(chosen)
+        except TourError as exc:
+            raise TourError(
+                "现有同团猪无法同时覆盖主旋律、节奏与伴奏；可继续使用手动混编，或用 /猪猪巡演 自动。"
+            ) from exc
         best: dict | None = None
-        best_key: tuple[float, float, int, int, int] | None = None
-        for size in range(3, min(5, len(available)) + 1):
-            for chosen_tuple in combinations(available, size):
-                chosen = sorted(chosen_tuple, key=lambda member: order[CHARACTERS[member["template_id"]].identity])
-                try:
-                    unique = validate_formation(chosen)
-                except TourError:
-                    continue
-                melody = [
-                    member for member in unique if "主旋律" in CHARACTERS[member["template_id"]].roles
-                ]
-                center = max(
-                    melody,
-                    key=lambda member: (
-                        training_level(int(member["training_exp"])),
-                        int(member["rapport"]),
-                        -int(member["official_value"]),
-                    ),
-                )["pig_instance_id"]
-                for venues in product(unlocked_venues, repeat=3):
-                    plans = []
-                    for venue in venues:
-                        plan = default_plan(theme_id)
-                        plan["venue"] = venue.venue_id
-                        plans.append(plan)
-                    forecast = forecast_route(
-                        chosen,
-                        plans,
-                        equipment=int(profile["equipment"]),
-                        song_plays=song_plays,
-                        center=center,
-                    )
-                    key = (
-                        round(sum(float(stage["score"]) for stage in forecast), 3),
-                        min(float(stage["score"]) for stage in forecast),
-                        len({venue.venue_id for venue in venues}),
-                        size,
-                        sum(venue.fans for venue in venues),
-                    )
-                    if best_key is None or key > best_key:
-                        best_key = key
-                        best = {
-                            "theme": theme_id,
-                            "members": chosen,
-                            "plans": plans,
-                            "forecast": forecast,
-                            "center_id": center,
-                            "captain_id": chosen[0]["pig_instance_id"],
-                        }
+        best_key: tuple[int, float, float, int, int] | None = None
+        melody = [member for member in unique if "主旋律" in CHARACTERS[member["template_id"]].roles]
+        center = max(
+            melody,
+            key=lambda member: (
+                training_level(int(member["training_exp"])),
+                int(member["rapport"]),
+                -int(member["official_value"]),
+            ),
+        )["pig_instance_id"]
+        for venues in product(unlocked_venues, repeat=3):
+            plans = []
+            for venue in venues:
+                plan = default_plan(theme_id)
+                plan["venue"] = venue.venue_id
+                plans.append(plan)
+            forecast = forecast_route(
+                chosen,
+                plans,
+                equipment=int(profile["equipment"]),
+                song_plays=song_plays,
+                center=center,
+            )
+            total = round(sum(float(stage["score"]) for stage in forecast), 3)
+            _, member_count = sp_lineup(forecast)
+            key = (
+                sp_base_rate(member_count, grade(round(total / 3, 2))),
+                total,
+                min(float(stage["score"]) for stage in forecast),
+                len({venue.venue_id for venue in venues}),
+                sum(venue.fans for venue in venues),
+            )
+            if best_key is None or key > best_key:
+                best_key = key
+                best = {
+                    "theme": theme_id,
+                    "members": chosen,
+                    "plans": plans,
+                    "forecast": forecast,
+                    "center_id": center,
+                    "captain_id": chosen[0]["pig_instance_id"],
+                }
         if best is None:
-            raise TourError("现有同团猪无法同时覆盖主旋律、节奏与伴奏；可继续使用手动混编。")
+            raise TourError("当前还没有可用的巡演场地。")
         return best
 
     async def auto_preview(
@@ -311,10 +336,14 @@ class TourSetup:
         now_ms: int,
         *,
         full_tour: bool,
+        activation: str = "",
     ):
         if full_tour and int(profile["tickets"]) < 1:
-            raise TourError("没有可用档期。每天补一张、最多七张；自动配队本身仍可使用。")
-        selected = await self.auto_selection(session, identity, profile, theme_id)
+            raise TourError(f"没有可用档期。{TOUR_TICKET_RULE}。自动配队本身仍可使用。")
+        selected = await self.auto_selection(
+            session, identity, profile, theme_id, weekly_period=dessert_week(now_ms) if full_tour else ""
+        )
+        temporary = not theme_id
         slot = int(profile["active_slot"])
         current_roster = await session.fetch_one(
             "SELECT revision FROM tour_rosters WHERE player_id=? AND slot=?", (identity.player_id, slot)
@@ -363,7 +392,7 @@ class TourSetup:
             await self.repo.member(
                 session, identity.player_id, profile["guest_id"], available=True, guest=True
             )
-            if profile["guest_id"]
+            if profile["guest_id"] and not temporary
             else None
         )
         roster = {
@@ -374,6 +403,28 @@ class TourSetup:
             "center_id": selected["center_id"],
             "revision": roster_revision + 1,
         }
+        if temporary:
+            # 仅把临时阵容写入两分钟预览；确认、演出共用同一份快照，不改手动槽位。
+            roster["revision"] = roster_revision
+            shadow = {
+                **profile, "temporary_roster": roster, "guest_id": None, "plans_json": encode(selected["plans"])
+            }
+            ready = await self.ready(session, shadow)
+            ready.update(all=True, temporary=True, activation=activation)
+            await self.pending(session, identity.player_id, "start", ready, now_ms)
+            view = await self.queries.preview(
+                session, identity, shadow, roster, selected["members"], confirmation=True
+            )
+            create = {"new": "确认后组建乐队，赠2张档期。", "restore": "确认后恢复原乐队。"}
+            return replace(
+                view,
+                title="临时配队巡演 · 请确认",
+                banner=(
+                    create.get(activation, "") + "扣1张档期完成三站，参演成员获得乐队保护。"
+                    "不改常驻阵容和编排，不带客串，不用器具或券。"
+                ),
+                hints=("2分钟内 /猪猪巡演 确认；/猪猪巡演 取消",),
+            )
         ready = {
             "revision": int(profile["revision"]) + 1,
             "roster": roster,
@@ -404,7 +455,7 @@ class TourSetup:
             title="同乐队自动巡演 · 请确认",
             banner=(
                 f"{THEMES_BY_ID[theme_id].band_name}已自动完成最佳配队与路线：{route}。"
-                "确认后扣1张档期，并在同一条指令中完成全部三站。"
+                f"确认后保存到阵容{slot}，扣1张档期，并在同一条指令中完成全部三站。"
             ),
             hints=("2分钟内 /猪猪巡演 确认；只需确认这一次。", "/猪猪巡演 取消 · 不改阵容、不扣档期"),
         )
@@ -470,10 +521,10 @@ class TourSetup:
                 else:
                     banner = "绿茶猪作客串，保存特别纪念；不承担音乐职能，也不增加分数或收益。"
         elif action == "upgrade":
-            if profile["equipment"] >= 5:
-                raise TourError("舞台器材已满级。")
-            costs = EQUIPMENT_COSTS[profile["equipment"]]
-            banner = f"舞台器材升至Lv.{profile['equipment'] + 1}。仅影响巡演器材分项，不影响抓猪或做菜。"
+            level = profile["equipment"]
+            target, costs = equipment_upgrade_quote(level, args)
+            payload.update(from_level=level, to_level=target)
+            banner = f"舞台器材 Lv.{level} → Lv.{target} · 只提升巡演器材评分。"
         elif action == "archive":
             if await self.repo.active_run(session, identity.player_id):
                 raise TourError("请先完成或结束当前巡演再解散。")
@@ -484,16 +535,21 @@ class TourSetup:
         if costs:
             await self.check_cost(session, identity.player_id, costs)
         payload["costs"] = costs
-        lines.append(Line("费用", cost_text(costs)))
+        if action == "upgrade":
+            lines.append(Line("总价", f"{costs['coins']} 猪币", "确认后一次扣除"))
+        else:
+            lines.append(Line("费用", cost_text(costs)))
         await self.pending(session, identity.player_id, action, payload, now_ms)
         return self.queries.view(
             identity,
-            "乐队操作 · 请确认",
+            "器材升级 · 请确认" if action == "upgrade" else "乐队操作 · 请确认",
             profile,
             banner=banner,
             pigs=tuple(tour_pig(m, position=i) for i, m in enumerate(payload["members"], 1)),
             panels=(Panel("确认内容", tuple(lines)),),
-            hints=("2分钟内 /猪猪巡演 确认；/猪猪巡演 取消",),
+            hints=("2分钟内发送 /猪猪巡演 确认", "放弃升级请发送 /猪猪巡演 取消")
+            if action == "upgrade"
+            else ("2分钟内 /猪猪巡演 确认；/猪猪巡演 取消",),
         )
 
     async def confirm(
@@ -522,6 +578,20 @@ class TourSetup:
                 raise TourError("猪猪状态已改变，请重新预览；没有消耗资源。")
             members.append(member)
         args = payload["args"]
+        if action in {"practice", "branch", "upgrade"}:
+            if action == "upgrade":
+                level = profile["equipment"]
+                target, current_cost = equipment_upgrade_quote(level, args)
+                # 旧版单级预览没有等级字段，仍由版本和原价校验；满级请求必须有完整等级快照。
+                if args or "from_level" in payload or "to_level" in payload:
+                    if (payload.get("from_level"), payload.get("to_level")) != (level, target):
+                        raise TourError("器材等级已变化，请重新预览。")
+            elif action == "practice":
+                current_cost = PRACTICE_COST
+            else:
+                current_cost = BRANCH_COST if members[0]["branch"] else {}
+            if payload.get("costs") != current_cost:
+                raise TourError("费用已变化，请重新预览。")
         if action == "roster":
             if members:
                 unique = validate_formation(members)
@@ -599,20 +669,21 @@ class TourSetup:
             await self.repo.protect(session, identity.player_id, identity.scope.value, member["pig_instance_id"])
             title, banner = "风格已确定", f"{member['name']} · {args['branch']}风格；身份与乐器不变。"
         elif action == "upgrade":
-            costs = EQUIPMENT_COSTS[profile["equipment"]]
-            natural = await session.fetch_one(
-                """SELECT COALESCE(SUM(delta_units),0) FROM material_ledger
-                WHERE player_id=? AND material_id='stage-components' AND delta_units>0
-                AND source_kind IN ('dispatch-base','dispatch-bonus','dispatch-encounter')""",
-                (identity.player_id,),
-            )
             await self.repo.cost(
-                session, identity.player_id, identity.scope.value, costs, key=key, kind="tour-equipment", now_ms=now_ms
+                session,
+                identity.player_id,
+                identity.scope.value,
+                current_cost,
+                key=key,
+                kind="tour-equipment",
+                now_ms=now_ms,
             )
-            await session.execute(
-                "UPDATE tour_profiles SET equipment=equipment+1 WHERE player_id=? AND equipment=?",
-                (identity.player_id, profile["equipment"]),
+            changed = await session.execute(
+                "UPDATE tour_profiles SET equipment=? WHERE player_id=? AND equipment=?",
+                (target, identity.player_id, level),
             )
+            if changed.rowcount != 1:
+                raise TourError("器材等级已变化，请重新预览。")
             await self.repo.fact(
                 session,
                 identity.player_id,
@@ -621,13 +692,13 @@ class TourSetup:
                 "equipment-upgraded",
                 now_ms,
                 {
-                    "level": profile["equipment"] + 1,
-                    "costs": costs,
-                    "natural_stage_components_before_units": natural[0],
+                    "level": target,
+                    "costs": current_cost,
                     "paid": True,
                 },
             )
-            title, banner = "舞台器材升级完成", f"Lv.{profile['equipment'] + 1} / 5 · 消耗 {cost_text(costs)}"
+            title = "舞台器材升级完成"
+            banner = f"Lv.{level} → Lv.{target} · 共扣除 {current_cost['coins']} 猪币"
         elif action == "guest":
             await session.execute(
                 "UPDATE tour_profiles SET guest_id=? WHERE player_id=?",
@@ -853,40 +924,3 @@ class TourSetup:
                 "UPDATE tour_runs SET plans_json=? WHERE run_id=?",
                 (encode(edit(json.loads(run["plans_json"]), start)), run["run_id"]),
             )
-
-    async def craft(
-        self, session: DatabaseSession, identity: CommandIdentity, profile: dict, args: dict, now_ms: int, key: str
-    ):
-        tool = TOOLS_BY_ID.get(args.get("tool_id"))
-        count = args.get("quantity")
-        if tool is None or type(count) is not int or not 1 <= count <= 99:
-            raise TourError("请选择有效器具，数量为1至99。")
-        costs = {material: amount * count for material, amount in tool.costs}
-        await self.repo.cost(
-            session, identity.player_id, identity.scope.value, costs, key=key, kind="tour-craft", now_ms=now_ms
-        )
-        await session.execute(
-            "INSERT INTO tour_tools VALUES(?,?,?) ON CONFLICT(player_id,tool_id) "
-            "DO UPDATE SET quantity=quantity+excluded.quantity",
-            (identity.player_id, tool.tool_id, count),
-        )
-        await self.repo.fact(
-            session,
-            identity.player_id,
-            identity.scope.value,
-            key,
-            "crafted",
-            now_ms,
-            {"tool_id": tool.tool_id, "quantity": count, "costs": costs},
-        )
-        return self.queries.view(
-            identity,
-            "舞台器具制作完成",
-            profile,
-            banner=f"{tool.name} ×{count} · {cost_text(costs)}",
-            panels=(Panel("使用说明", (Line("效果", tool.summary),)),),
-            hints=(
-                f"/猪猪巡演 器具 1 {tool.name}",
-                "/我的猪猪乐队 器具 查看库存",
-            ),
-        )

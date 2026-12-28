@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
+from .christmas import FEAST_EFFECT
 from .enums import Rarity
 from .errors import FoodEffectError
 from .feasts import (
@@ -19,6 +20,7 @@ from .feasts import (
     MOON_FEAST,
 )
 from .food_lottery import LOTTERY_DESCRIPTION, YILU_LOTTERY, shuffled_catch_distribution
+from .food_templates import ALICE_DESCRIPTION, ALICE_EFFECT, BIRTHDAY_DESCRIPTION, BIRTHDAY_EFFECT
 from .mirror_food import GROUP_WATER_MIRROR, HISTORY_MIRROR_CATCH
 from .rules import (
     BASE_CATCH_WEIGHTS,
@@ -37,6 +39,7 @@ from .xixi_feast import (
     XIXI_SIX_STAR_COOK,
     XIXI_STAR_CHEESE_LOTTERY,
     XIXI_TARGETED_CATCH,
+    star_cheese_summary,
 )
 
 NEXT_CATCH_QUALITY = "next-catch-quality"
@@ -164,6 +167,7 @@ QUOTA_EFFECT_IDS = frozenset(
 )
 IMMEDIATE_EFFECT_IDS = frozenset(
     {
+        FEAST_EFFECT,
         XIXI_STAR_CHEESE_LOTTERY,
         DANIYA_BIRTHDAY_FEAST,
         CLOVER_FEAST,
@@ -445,14 +449,20 @@ def resolve_food_effect(
 
     normalized_id = str(effect_id or "").strip()
     raw = dict(params)
-    if normalized_id in {XIXI_STAR_CHEESE_LOTTERY, DANIYA_BIRTHDAY_FEAST}:
+    if normalized_id == BIRTHDAY_EFFECT:
+        if raw:
+            raise FoodEffectError("生日蛋糕的乐队由发放记录确定。")
+        return FoodEffectGrant(normalized_id, {}, 10, BIRTHDAY_DESCRIPTION)
+    if normalized_id == ALICE_EFFECT:
+        if raw:
+            raise FoodEffectError("苏打冻使用固定的奇镜效果。")
+        return FoodEffectGrant(normalized_id, {}, 1, ALICE_DESCRIPTION)
+    if normalized_id == XIXI_STAR_CHEESE_LOTTERY:
+        return FoodEffectGrant(normalized_id, raw, 1, star_cheese_summary(raw))
+    if normalized_id == DANIYA_BIRTHDAY_FEAST:
         if raw:
             raise FoodEffectError("西西即时美食使用固定效果参数。")
-        summary = (
-            "食用后独立抽取5件美食，每件10%随机五星菜、40%水蜜桃、40%粑粑柑、10%达妮娅的生日蛋糕。"
-            if normalized_id == XIXI_STAR_CHEESE_LOTTERY
-            else "立即获得达妮娅猪和西西猪各1只；下次抓猪必得其他六星猪；下次用六星猪做菜必得其配对六星菜。"
-        )
+        summary = "立即获得达妮娅猪和西西猪各1只；下次抓猪必得其他六星猪；下次用六星猪做菜必得其配对六星菜。"
         return FoodEffectGrant(normalized_id, {}, 1, summary)
     if normalized_id == XIXI_TARGETED_CATCH:
         if set(raw) != {"mode"} or raw["mode"] not in {"pair", "other-six"}:
@@ -478,6 +488,13 @@ def resolve_food_effect(
                 if percent == 60
                 else "下次使用六星猪做菜必得其配对六星菜；其他加成保留且不消耗。"
             ),
+        )
+    if normalized_id == FEAST_EFFECT:
+        if raw:
+            raise FoodEffectError("圣诞大餐使用固定的十份奖励。")
+        return FoodEffectGrant(
+            normalized_id, {}, 1,
+            "拆开10份礼物，猪猪、美食、商城道具、猪币各至少1份。猪猪和美食为四至六星，五星65%、六星15%。",
         )
     if normalized_id in {
         MID_AUTUMN_FIXED_SIX_STAR_CATCH,
@@ -553,7 +570,7 @@ def resolve_food_effect(
             {},
             1,
             "复制本群当前已登记玩家各自接下来2次抓到的原始猪猪，收入自己的背包（包括自己）；"
-            "原猪归属不变，复制品不再次触发复制。",
+            "次日同一抓猪时段刷新时到期。原猪归属不变，复制品不再次触发复制。",
         )
     if normalized_id == FOOD_SUPPLY_PACK:
         from .food_supplies import resolve_food_supply_pack
@@ -1612,15 +1629,12 @@ def apply_catch_effects(
 ) -> CatchEffectApplication:
     """Apply ordinary effect families or one priority six-star exclusive effect."""
 
+    has_xixi = any(e.effect_id == XIXI_TARGETED_CATCH for e in effects)
     effects = tuple(
         sorted(
             effects,
             key=lambda effect: (
-                (
-                    effect.effect_id != CLOVER_CATCH
-                    if not any(e.effect_id == XIXI_TARGETED_CATCH for e in effects)
-                    else False
-                ),
+                not has_xixi and effect.effect_id != CLOVER_CATCH,
                 effect.created_at,
                 effect.effect_entry_id,
             ),
@@ -1978,7 +1992,7 @@ def apply_group_catch_effects(
             )
             summary += f"（本次结算后剩余 {remaining}/{chosen.granted_uses_per_player} 次）"
         skipped = tuple(
-            f"{str(effect.params.get('source_label') or '六星菜')}全群加成（本次由神龙化猪七星云海锅独占，未叠加）"
+            f"{str(effect.params.get('source_label') or '六星菜')}全群加成（本次由{source_label}独占，未叠加）"
             for effect in effects
             if effect.group_effect_entry_id != chosen.group_effect_entry_id and _group_catch_effect_available(effect)
         )
@@ -2009,11 +2023,13 @@ def apply_group_catch_effects(
             exclusive=False,
         )
 
-    def strength(effect: ActiveGroupFoodEffect) -> tuple[float, float]:
+    def strength(effect: ActiveGroupFoodEffect) -> tuple[float, float, bool]:
         grant = resolve_food_effect(effect.effect_id, effect.params)
         five = float(grant.params["five_star_multiplier"])
         six = float(grant.params["six_star_multiplier"])
-        return max(five, six), five + six
+        # 用尽次数的糖醋排骨仍提供时段倍率。相同倍率优先取还有次数的一份，
+        # 否则旧条目会遮住后来发动的整份专属抓猪；其余并列仍按入队顺序。
+        return max(five, six), five + six, effect.consumed_uses < effect.granted_uses_per_player
 
     chosen = max(ordinary, key=strength)
     grant = resolve_food_effect(chosen.effect_id, chosen.params)
@@ -2129,7 +2145,7 @@ def apply_group_hidden_boost(
     if chance <= 0.0:
         return application
     numeric_roll = float(roll)
-    if numeric_roll < 0.0 or numeric_roll >= 1.0:
+    if not 0.0 <= numeric_roll < 1.0:
         raise FoodEffectError("隐藏效果随机值必须位于 [0, 1) 区间。")
     if numeric_roll >= chance / 100.0:
         return replace(application, hidden_boost_roll=numeric_roll)
@@ -2178,15 +2194,12 @@ def apply_cooking_effects(
     """Apply at most one queued effect from each compatible cooking family."""
 
     rarity = Rarity(int(source_rarity))
+    has_xixi = any(e.effect_id == XIXI_SIX_STAR_COOK for e in effects)
     effects = tuple(
         sorted(
             effects,
             key=lambda effect: (
-                (
-                    effect.effect_id != CLOVER_COOK
-                    if not any(e.effect_id == XIXI_SIX_STAR_COOK for e in effects)
-                    else False
-                ),
+                not has_xixi and effect.effect_id != CLOVER_COOK,
                 effect.created_at,
                 effect.effect_entry_id,
             ),
@@ -2329,6 +2342,12 @@ def apply_cooking_effects(
                 )
 
         def normal_cook_compatible(effect: ActiveFoodEffect) -> bool:
+            # 防降级锅盖配五星猪时已必出五星，不能扣掉没有改善空间的排队效果。
+            if effect.effect_id == NEXT_COOK_QUALITY:
+                return any(adjusted[:4])
+            if effect.effect_id == NEXT_EXTREME_FIVE_STAR_COOK:
+                grant = resolve_food_effect(effect.effect_id, effect.params)
+                return adjusted[4] < float(grant.params["five_star_percent"])
             if effect.effect_id != NEXT_FOOD_RARITY:
                 return True
             grant = resolve_food_effect(effect.effect_id, effect.params)

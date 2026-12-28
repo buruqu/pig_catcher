@@ -278,10 +278,11 @@ footer strong {
   font-size: 30px;
 }
 
+/* 容器有 1px 边框，左上角相对整图是 (38, 154)。 */
 .asset-preview__media {
   position: absolute;
-  left: 38px;
-  top: 154px;
+  left: 37px;
+  top: 153px;
   width: 500px;
   height: 500px;
   background: #fff9fb;
@@ -422,6 +423,7 @@ footer strong {
 }
 
 .game-header__eyebrow {
+  overflow-wrap: anywhere;
   margin-bottom: 6px;
   color: #9a526e;
   font-size: 17px;
@@ -576,10 +578,11 @@ footer strong {
   height: 126px;
 }
 
+/* 与动画合成器共用整图坐标 (38, 164)，扣除卡片 1px 边框。 */
 .pig-card__media {
   position: absolute;
-  left: 38px;
-  top: 164px;
+  left: 37px;
+  top: 163px;
   width: 480px;
   height: 480px;
   display: grid;
@@ -696,13 +699,15 @@ footer strong {
 
 .pig-card__fact span {
   margin-bottom: 6px;
-  color: #896f79;
-  font-size: 14px;
+  color: #785768;
+  font-size: 16px;
 }
 
 .pig-card__fact strong {
+  overflow-wrap: anywhere;
   color: #3a3035;
-  font-size: 24px;
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
 }
 
 .pig-card__description {
@@ -744,12 +749,14 @@ footer strong {
 }
 
 .pig-card__receipt {
+  border-radius: 8px;
+  overflow: hidden;
   position: absolute;
   left: 38px;
   right: 38px;
   top: 674px;
   min-height: 92px;
-  padding: 17px 20px;
+  padding: 0;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 1px;
@@ -763,8 +770,8 @@ footer strong {
 
 .pig-card__receipt-item {
   min-width: 0;
-  padding: 8px 13px;
-  background: #fffafd;
+  padding: 16px 17px;
+  background: #fff8fb;
 }
 
 .pig-card__receipt-item span,
@@ -773,26 +780,26 @@ footer strong {
 }
 
 .pig-card__receipt-item span {
-  margin-bottom: 5px;
-  color: #896f79;
-  font-size: 13px;
+  margin-bottom: 6px;
+  color: #785768;
+  font-size: 16px;
 }
 
 .pig-card__receipt-item strong {
   overflow-wrap: anywhere;
   color: #3a3035;
-  font-size: 17px;
+  font-size: 21px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
 }
 
 .pig-card__receipt-item small {
   display: block;
-  margin-top: 4px;
-  overflow: hidden;
-  color: #725f68;
-  font-size: 12px;
-  line-height: 1.25;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+  color: #654f5b;
+  font-size: 15px;
+  line-height: 1.5;
 }
 
 .food-card__probability {
@@ -822,8 +829,8 @@ footer strong {
 .food-card__probability-source span,
 .food-card__probability-row > span {
   margin-bottom: 5px;
-  color: #896f79;
-  font-size: 13px;
+  color: #785768;
+  font-size: 16px;
   font-weight: 700;
 }
 
@@ -880,11 +887,49 @@ footer strong {
   border-radius: 3px;
 }
 
-.profile-sheet__level {
-  padding: 30px 38px;
+.profile-quota {
+  margin: 22px 38px;
+  padding: 18px 22px;
+  background: #fff6f9;
+  border: 1px solid #f2bfd2;
+  border-left: 6px solid #d95886;
+  border-radius: 8px;
+  color: #653849;
+  overflow-wrap: anywhere;
+}
+
+.profile-quota__title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 21px;
+}
+
+.profile-quota__title strong {
+  font-size: 30px;
+  color: #992e5e;
+}
+
+.profile-quota p {
+  margin: 9px 0 0;
+  font-size: 21px;
+  line-height: 1.45;
+}
+
+.profile-sheet__bonuses {
+  grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: 1fr 320px;
-  gap: 38px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 30px;
+}
+
+.profile-sheet__level {
+  padding: 24px 38px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 22px 38px;
   background: #fffafd;
   border-bottom: 1px solid #efd7e0;
 }
@@ -916,7 +961,8 @@ footer strong {
 }
 
 .profile-level-bonus {
-  margin-top: 18px;
+  align-content: start;
+  overflow-wrap: anywhere;
   padding-top: 15px;
   display: grid;
   gap: 4px;
@@ -930,8 +976,8 @@ footer strong {
 }
 
 .profile-level-bonus span {
-  color: #9a526e;
-  font-size: 14px;
+  color: #903d61;
+  font-size: 17px;
   font-weight: 800;
 }
 
@@ -941,8 +987,9 @@ footer strong {
 }
 
 .profile-level-bonus small {
-  color: #725f68;
-  font-size: 14px;
+  color: #654d59;
+  font-size: 16px;
+  line-height: 1.5;
 }
 
 .profile-sheet__balance {
@@ -953,18 +1000,23 @@ footer strong {
   border-radius: 8px;
 }
 
-.profile-sheet__balance span,
+.profile-sheet__balance .asset-caption {
+  display: flex;
+}
+
 .profile-sheet__balance strong {
   display: block;
 }
 
-.profile-sheet__balance span {
+.profile-sheet__balance > span {
   margin-bottom: 6px;
-  color: #896f79;
-  font-size: 15px;
+  color: #785768;
+  font-size: 18px;
 }
 
 .profile-sheet__balance strong {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
   color: #9a6920;
   font-size: 34px;
 }
@@ -989,15 +1041,14 @@ footer strong {
   border-top: 1px solid #efd7e0;
 }
 
-.profile-stat span,
 .profile-stat strong {
   display: block;
 }
 
-.profile-stat span {
+.profile-stat > span {
   margin-bottom: 8px;
-  color: #896f79;
-  font-size: 15px;
+  color: #785768;
+  font-size: 17px;
 }
 
 .profile-stat strong {
@@ -1007,6 +1058,7 @@ footer strong {
 }
 
 .profile-sheet__collections {
+  overflow-wrap: anywhere;
   padding: 28px 38px 32px;
 }
 
@@ -1083,20 +1135,23 @@ footer strong {
 .inventory-item {
   position: relative;
   min-height: 142px;
-  padding: 18px 18px 18px 138px;
+  padding: 16px 16px 16px 152px;
   overflow: hidden;
   background: #ffffff;
+  box-shadow: inset 4px 0 var(--rarity-color);
   border: 1px solid #eadfe3;
   border-radius: 8px;
 }
 
 .inventory-item__media {
   position: absolute;
-  left: 16px;
+  left: 17px;
   top: 16px;
-  width: 108px;
-  height: 108px;
+  width: 120px;
+  height: 120px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   place-items: center;
   overflow: hidden;
   color: #8b7a82;
@@ -1108,6 +1163,8 @@ footer strong {
 }
 
 .inventory-item__media img {
+  min-width: 0;
+  min-height: 0;
   display: block;
   width: 100%;
   height: 100%;
@@ -1122,22 +1179,40 @@ footer strong {
 }
 
 .inventory-item__code {
-  margin-bottom: 11px;
+  margin-bottom: 7px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   color: var(--rarity-color);
-  font-size: 13px;
+  font-size: 19px;
   font-weight: 800;
+}
+
+.inventory-item__code strong {
+  color: #634456;
+  font-family: Consolas, monospace;
+  font-size: 30px;
+  letter-spacing: .4px;
+  min-width: 0;
 }
 
 .inventory-item__facts {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px 10px;
-  color: #725f68;
-  font-size: 14px;
+  gap: 4px 10px;
+  color: #604e58;
+  font-size: 16px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .inventory-item__value {
-  color: #8b641f;
+  grid-column: 2;
+  grid-row: 2;
+  color: #87550b;
+  font-size: 26px;
   font-weight: 700;
 }
 
@@ -2613,3 +2688,15 @@ footer strong {
 .ach-item > *, .ach-row > * { min-width:0; overflow-wrap:anywhere; }
 .unlock-row header { flex-wrap:wrap; gap:12px; }
 .unlock-row h2 { overflow-wrap:anywhere; }
+
+/* 原图鉴仍可整册查看。显式分页时将十二格改排为三列。 */
+.catalog-page .catalog-rarity-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.catalog-page .catalog-item { padding-top: 186px; }
+.catalog-page .catalog-item__media { height: 160px; }
+.catalog-page .catalog-item h2 { font-size: 32px !important; line-height: 1.25; }
+.catalog-page .catalog-item__facts, .catalog-page .catalog-item__collection,
+.catalog-page .catalog-item__effect { font-size: 23px; overflow-wrap: anywhere; }
+.catalog-page .catalog-item__stars { font-size: 18px; }
+.catalog-page .list-summary p { font-size: 26px; }
+.inventory-item h2 { font-size: 28px; }
+.inventory-item__facts { font-size: 20px; }

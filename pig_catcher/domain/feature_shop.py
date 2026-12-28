@@ -60,10 +60,8 @@ _PRICE_TABLE: Final[Mapping[FeatureShopSystem, Mapping[str, int]]] = MappingProx
     {
         FeatureShopSystem.DISPATCH: MappingProxyType(
             {
-                "region-map": 460,
                 "souvenir-camera": 640,
                 "encounter-compass": 1320,
-                "sorting-box": 370,
             }
         ),
         FeatureShopSystem.TOUR: MappingProxyType(
@@ -130,13 +128,11 @@ FEATURE_SHOP_PRODUCTS_BY_ID: Final[Mapping[str, FeatureShopProduct]] = MappingPr
 FEATURE_SHOP_PRODUCTS_BY_NAME: Final[Mapping[str, FeatureShopProduct]] = MappingProxyType(
     {product.display_name: product for product in FEATURE_SHOP_PRODUCTS}
 )
-FEATURE_SHOP_PRODUCTS_BY_SYSTEM: Final[Mapping[FeatureShopSystem, tuple[FeatureShopProduct, ...]]] = (
-    MappingProxyType(
-        {
-            system: tuple(product for product in FEATURE_SHOP_PRODUCTS if product.system is system)
-            for system in FeatureShopSystem
-        }
-    )
+FEATURE_SHOP_PRODUCTS_BY_SYSTEM: Final[Mapping[FeatureShopSystem, tuple[FeatureShopProduct, ...]]] = MappingProxyType(
+    {
+        system: tuple(product for product in FEATURE_SHOP_PRODUCTS if product.system is system)
+        for system in FeatureShopSystem
+    }
 )
 
 

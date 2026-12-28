@@ -9,12 +9,15 @@ from io import BytesIO
 
 from PIL import Image
 
+from ..domain.christmas import FEAST_EFFECT
 from ..domain.xixi_feast import DANIYA_BIRTHDAY_FEAST, XIXI_STAR_CHEESE_LOTTERY
 from ..services.economy import EatResult
 from .models import RenderedImage
 
 _REWARD_HINT = "输入 /道具背包 查看道具与奖励券，发放结果已保存。"
 _REWARD_KINDS = {
+    "item": ("具", "商城道具"),
+    "coin": ("币", "猪币"),
     "material": ("材", "养成材料"),
     "ticket": ("券", "活动奖励券"),
     "coupon": ("券", "奖励券"),
@@ -105,6 +108,7 @@ def food_reward_view(result: EatResult) -> FoodRewardView:
     is_lottery = bool(payload.get("prize_id"))
     reward_kind = str(payload.get("kind") or "")
     title_by_kind = {
+        FEAST_EFFECT: "圣诞大餐 · 十份礼物已到账",
         XIXI_STAR_CHEESE_LOTTERY: "西西五连奖励已到账",
         DANIYA_BIRTHDAY_FEAST: "生日双猪已到账",
         "clover-feast": "粉蓝专属抓猪已到账",
@@ -113,6 +117,7 @@ def food_reward_view(result: EatResult) -> FoodRewardView:
         "window-six-star-resonance": "粉蓝共鸣已点亮",
     }
     hint_by_kind = {
+        FEAST_EFFECT: "用 /猪猪背包、/美食背包、/道具背包 查看礼物。猪币已自动入账。",
         XIXI_STAR_CHEESE_LOTTERY: "输入 /美食背包 查看5份奖品；每份独立抽取，重复查看不会再次发奖。",
         DANIYA_BIRTHDAY_FEAST: (
             "输入 /猪猪背包 查看双猪；之后 /抓猪 保底其他六星猪，使用六星猪 /做菜 保底对应六星菜。"
@@ -127,6 +132,7 @@ def food_reward_view(result: EatResult) -> FoodRewardView:
         "window-six-star-resonance": "共鸣仅持续当前抓猪时段；抓猪与做菜会实时累积彼此的六星概率。",
     }
     prize_by_kind = {
+        FEAST_EFFECT: "圣诞十连 · 四类礼物齐全",
         XIXI_STAR_CHEESE_LOTTERY: "5份美食 · 独立抽取",
         DANIYA_BIRTHDAY_FEAST: "双猪赠礼 · 抓猪与做菜保底",
         "clover-feast": "7次抓猪 → 做菜；前两轮成功各得3次抓猪与7道菜 → 抓完再做菜，最多3轮",

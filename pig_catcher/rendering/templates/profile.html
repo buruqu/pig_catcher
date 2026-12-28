@@ -9,18 +9,62 @@
   </style>
 </head>
 <body>
-  <main class="game-sheet profile-sheet" data-pig-catcher-root data-render-ready="true">
+  {% from 'cosmetic_components.html' import outfit_style %}
+  {% set worn_frame = cosmetic_detail(view.achievement_frame|default(''), kind='frame') %}
+  {% set sp_cover = outfit_cover(worn_frame.stage_band|default('')) %}
+  <main class="game-sheet profile-sheet{% if sp_cover %} profile-outfit profile-outfit--{{ 'classic' if classic else 'stage' }}{% endif %}"{% if sp_cover %} style="{{ outfit_style(sp_cover) }}"{% endif %} data-pig-catcher-root data-render-ready="true">
     <header class="game-header">
+      {% if sp_cover %}
+      <div class="sp-hero"><img src="{{ sp_cover.portrait }}" alt="{{ worn_frame.concert.group }}"></div>
+      <span class="achievement-strip__frame">{{ worn_frame.name }}</span>
+      {% endif %}
       <div class="game-header__copy">
         <p class="game-header__eyebrow">抓猪档案 · 当前群独立数据</p>
-        <h1 style="font-size: {% if view.display_name|length > 60 %}16{% elif view.display_name|length > 40 %}20{% elif view.display_name|length > 24 %}31{% else %}42{% endif %}px">{{ view.display_name }}</h1>
+        <h1 style="font-size: {% if view.display_name|length > 60 %}16{% elif view.display_name|length > 40 %}20{% elif view.display_name|length > 24 %}29{% elif sp_cover and view.display_name|length > 12 %}36{% elif sp_cover and not classic and view.display_name|length <= 8 %}60{% else %}42{% endif %}px">{{ view.display_name }}</h1>
       </div>
       <div class="game-header__meta">
         <span>累计抓取</span>
         <strong>{{ view.total_catches }} 次</strong>
       </div>
     </header>
+    {% if view.next_refresh %}
+    <section class="profile-quota">
+      <div class="profile-quota__title">
+        <strong>时段额度还剩 {{ [0, view.daily_limit - view.daily_count] | max }} 次</strong>
+        <span>北京时间 {{ view.next_refresh }} 刷新</span>
+      </div>
+      {% for note in view.quota_notes %}<p>{{ note }}</p>{% endfor %}
+    </section>
+    {% endif %}
+    {% if view.mirror_weather %}
+    <section class="profile-quota"><p>{{ view.mirror_weather }}</p></section>
+    {% endif %}
     {% include 'achievement_strip.html' %}
+    {% if view.showcase_pig or view.showcase_food %}
+    <section class="profile-display" aria-label="个人展示柜">
+      {% for kind, label, text, poster in (
+        ('pig', '猪猪展示', view.showcase_pig, view.showcase_pig_image|default('')),
+        ('food', '美食展示', view.showcase_food, view.showcase_food_image|default(''))
+      ) %}
+        {% if text %}
+        <article class="display-slot display-slot--{{ kind }}">
+          {% if poster %}
+          <figure><img class="display-portrait" alt="{{ label }}" src="{{ poster }}"></figure>
+          {% else %}<div class="display-placeholder">{{ asset_icon(kind) }}<span>暂无配图</span></div>{% endif %}
+          <div class="display-copy">
+            <span>{{ label }}</span>
+            {% set label_text = text.rpartition('#')[0] or text %}
+            <h2>{% if sp_cover and kind == 'food' and label_text in sp_long_desserts %}{{ label_text[:4] }}<br>{{ label_text[4:] }}{% else %}{{ label_text }}{% endif %}</h2>
+            {% if '#' in text and not (kind == 'pig' and view.showcase_pig_edition|default('')) %}<code>#{{ text.rpartition('#')[2] }}</code>{% endif %}
+            {% if kind == "pig" and view.showcase_pig_edition|default('') %}<strong>收藏号 {{ view.showcase_pig_edition }}</strong>{% endif %}
+          </div>
+        </article>
+        {% endif %}
+      {% endfor %}
+    </section>
+    {% else %}
+    <p class="display-tip">{{ asset_icon('showcase') }} 展示柜空着呢，发「/设置展示 猪猪 猪名」放入喜欢的猪猪。</p>
+    {% endif %}
 
     <section class="profile-sheet__level">
       <div>
@@ -32,6 +76,12 @@
         <div class="progress-track" aria-label="等级进度">
           <span style="width: {{ "%.2f"|format(view.progress_percent) }}%"></span>
         </div>
+      </div>
+      <div class="profile-sheet__balance">
+        <span class="asset-caption">{{ asset_icon('coin') }}猪币余额</span>
+        <strong>{{ view.coin_balance }}</strong>
+      </div>
+      <div class="profile-sheet__bonuses">
         <div class="profile-level-bonus">
           <span>等级概率加成</span>
           <strong>
@@ -50,14 +100,10 @@
             本档 +{{ view.veteran_milestone_coin_reward }} · 累计 +{{ view.veteran_cumulative_coin_reward }} 猪币
           </strong>
           <small>
-            {% if view.veteran_claimed_tier >= view.veteran_tier %}已领取当前全部奖励{% else %}已达成奖励将在下次获得经验时自动补发{% endif %}
+            {% if not view.veteran_tier %}尚未达到首档{% elif view.veteran_claimed_tier >= view.veteran_tier %}已领取当前全部奖励{% else %}已达成奖励将在下次获得经验时自动补发{% endif %}
             · {% if view.veteran_next_tier_level is none %}已达最高档{% else %}下一档 Lv.{{ view.veteran_next_tier_level }}：+{{ view.veteran_next_tier_coin_reward }} 猪币{% endif %}
           </small>
         </div>
-      </div>
-      <div class="profile-sheet__balance">
-        <span class="asset-caption">{{ asset_icon('coin') }}猪币余额</span>
-        <strong>{{ view.coin_balance }}</strong>
       </div>
     </section>
 
@@ -74,8 +120,6 @@
       <div class="profile-stat"><span class="asset-caption">{{ asset_icon('busy') }}当前冷却</span><strong>{{ view.cooldown_remaining_seconds }} 秒</strong></div>
       <div class="profile-stat"><span class="asset-caption">{{ asset_icon('catching') }}抓猪道具</span><strong>{{ (view.armed_item_name ~ " · 剩余 " ~ view.armed_item_quantity ~ " 次") if view.armed_item_name else "无" }}</strong></div>
       <div class="profile-stat"><span class="asset-caption">{{ asset_icon('cookware') }}做菜道具</span><strong>{{ (view.armed_cooking_item_name ~ " · 剩余 " ~ view.armed_cooking_item_quantity ~ " 次") if view.armed_cooking_item_name else "无" }}</strong></div>
-      <div class="profile-stat"><span class="asset-caption">{{ asset_icon('showcase') }}猪猪展示</span><strong style="font-size:17px">{{ view.showcase_pig or "未设置" }}</strong></div>
-      <div class="profile-stat"><span class="asset-caption">{{ asset_icon('showcase') }}美食展示</span><strong style="font-size:17px">{{ view.showcase_food or "未设置" }}</strong></div>
     </section>
 
     {% if view.feast_status %}
@@ -106,7 +150,7 @@
 
     <footer class="game-footer">
       <span>荣誉称号不改变概率；概率收益 Lv.21 封顶，更高等级改为一次性猪币里程碑</span>
-      <strong>北京时间自然日</strong>
+      <strong>北京时间</strong>
     </footer>
   </main>
 </body>

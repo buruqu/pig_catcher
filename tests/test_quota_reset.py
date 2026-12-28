@@ -158,7 +158,7 @@ async def test_sugar_ribs_reset_grants_atomic_group_rewards_and_dedicated_catche
     )
     clock = MutableClock(datetime(2026, 8, 11, 4, 0, tzinfo=UTC))
     eater = _identity(
-        user_id="1455722694",
+        user_id="1000000001",
         message_id="sugar-reset",
         display_name="千早の花火",
     )
@@ -232,23 +232,23 @@ async def test_sugar_ribs_reset_grants_atomic_group_rewards_and_dedicated_catche
     assert result.hidden_five_star_multiplier == pytest.approx(10.04)
     assert result.hidden_six_star_multiplier == pytest.approx(10.04)
     assert result.actor_display_name == "千早の花火"
-    assert result.actor_user_id == "1455722694"
+    assert result.actor_user_id == "1000000001"
     assert result.group_effect_expires_at == "2026-08-12T04:00:00.000Z"
     assert duplicate.receipt_created is False
     assert duplicate.actor_display_name == "千早の花火"
-    assert duplicate.actor_user_id == "1455722694"
+    assert duplicate.actor_user_id == "1000000001"
     assert duplicate.five_star_multiplier == pytest.approx(1.007)
     assert duplicate.six_star_multiplier == pytest.approx(1.007)
     assert "【全群大事件 · 糖醋排骨正式发动】" in result.receipt.text_summary
     assert "发动群友：千早の花火" in result.receipt.text_summary
-    assert "1455722694" not in result.receipt.text_summary
+    assert "1000000001" not in result.receipt.text_summary
     assert "各开启 10 次" in result.receipt.text_summary
     assert "×10.04" in result.receipt.text_summary
     balances = await database.fetch_all(
         "SELECT platform_user_id, coin_balance FROM players ORDER BY platform_user_id"
     )
     assert {row["platform_user_id"]: row["coin_balance"] for row in balances} == {
-        "1455722694": 1007,
+        "1000000001": 1007,
         "OFFICIAL_OPEN_ID": 1007,
     }
     group_effect = await database.fetch_one(
@@ -265,7 +265,7 @@ async def test_sugar_ribs_reset_grants_atomic_group_rewards_and_dedicated_catche
         "group-window-high-star-boost",
         10,
         "2026-08-12T04:00:00.000Z",
-        "1455722694",
+        "1000000001",
     )
 
     gameplay = GameplayService(
@@ -292,7 +292,7 @@ async def test_sugar_ribs_reset_grants_atomic_group_rewards_and_dedicated_catche
         "发动群友：千早の花火" in summary
         for summary in caught.effect_summaries
     )
-    assert all("1455722694" not in summary for summary in caught.effect_summaries)
+    assert all("1000000001" not in summary for summary in caught.effect_summaries)
     assert any("隐藏效果爆发" in summary for summary in caught.effect_summaries)
     assert caught.weights[4] > 4.0
     assert caught.weights[5] > 1.0

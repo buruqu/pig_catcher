@@ -1,0 +1,302 @@
+{
+  "poppin": {
+    "body": "#d84782",
+    "light": "#ffab69",
+    "ink": "#5b154e",
+    "bust_width": 202,
+    "portrait": {
+      "width": 385,
+      "height": 680,
+      "bytes": 119682,
+      "sha256": "4d7f5cb931232da2f329833bf981253600a62c21148d49be56d35e9f5767366e"
+    },
+    "title": {
+      "width": 800,
+      "height": 308,
+      "bytes": 108580,
+      "sha256": "6268f3060680fc1833d904d40e1b8c04ffbb9c7ac71455c9a45c20545b0fd66d"
+    },
+    "badge": {
+      "width": 800,
+      "height": 384,
+      "bytes": 110794,
+      "sha256": "b73765c7a3adaa6a43fd96fd7ad889f44b86a8b81e0716f8bbbbd56eab5c08e1"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 126262,
+      "sha256": "4534c813447a145aab43228985675b108c290659eb3f49e6e7f10bd131e8caf8"
+    }
+  },
+  "afterglow": {
+    "body": "#bd3e54",
+    "light": "#ff9b43",
+    "ink": "#42162e",
+    "bust_width": 225,
+    "portrait": {
+      "width": 397,
+      "height": 680,
+      "bytes": 118738,
+      "sha256": "1886702d5bbad7c91e8a053f9685e800bd13e3d437ab523ffdb8337e7d8a1630"
+    },
+    "title": {
+      "width": 800,
+      "height": 301,
+      "bytes": 103738,
+      "sha256": "d586f635925ba9750e125327016040dde3c7ce0605f82e9fdc5ac5456a4a6dd1"
+    },
+    "badge": {
+      "width": 800,
+      "height": 367,
+      "bytes": 93946,
+      "sha256": "20dfa3c58667f428dff71a1b253b3195026f213beff8d1d74541a02985949ea0"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 115854,
+      "sha256": "9986ccca5a9182aab7e163d431b920fe5369384bdbbeae85a56331bf1d4a2caa"
+    }
+  },
+  "pastel": {
+    "body": "#dc649c",
+    "light": "#80efe0",
+    "ink": "#803c79",
+    "bust_width": 199,
+    "portrait": {
+      "width": 379,
+      "height": 680,
+      "bytes": 124768,
+      "sha256": "cc63556232baa30e419dab66b97ea70864e08cb8daf6225a8c5eb678b35f2406"
+    },
+    "title": {
+      "width": 800,
+      "height": 345,
+      "bytes": 113042,
+      "sha256": "321232961e5e4143025891fede3fef71d149c1a39e09249b7c79113696bc0c52"
+    },
+    "badge": {
+      "width": 800,
+      "height": 357,
+      "bytes": 111506,
+      "sha256": "574393438f5bebf44f5a7279e2cf6d9e3e14fc5d54f9731c40f7abb9c65aab9d"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 126864,
+      "sha256": "7e9835e1825a6f57611e8efe6f0e2474c1914aa5a2f907101b9bf3e240dbc8b4"
+    }
+  },
+  "roselia": {
+    "body": "#6047ae",
+    "light": "#87b5ff",
+    "ink": "#171b57",
+    "bust_width": 192,
+    "portrait": {
+      "width": 389,
+      "height": 680,
+      "bytes": 132112,
+      "sha256": "e2a89bc5904322b8d192b88bc4707fb31445e9fe68f7bf8f8c04af8b2b255f92"
+    },
+    "title": {
+      "width": 800,
+      "height": 315,
+      "bytes": 116520,
+      "sha256": "bac853f6b28b3ac7df02267ff3f4a81a8010dcdb74614bc551cde416a1e11ef1"
+    },
+    "badge": {
+      "width": 800,
+      "height": 369,
+      "bytes": 117588,
+      "sha256": "70533439327d2760d1083cc0ebbe90f325da484750bf54a12489db78c16f2c47"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 200710,
+      "sha256": "554cc96d7beca9d12208ff3a7f94fe6e40609df22177eb46989111e83ed41292"
+    }
+  },
+  "hhw": {
+    "body": "#bd7309",
+    "light": "#ffe047",
+    "ink": "#763911",
+    "bust_width": 174,
+    "portrait": {
+      "width": 368,
+      "height": 680,
+      "bytes": 132878,
+      "sha256": "9795a4692e93aff77b6dda88e3c4d1edda805be6689965e1a6647fae54c18f80"
+    },
+    "title": {
+      "width": 800,
+      "height": 348,
+      "bytes": 109840,
+      "sha256": "f589659ceb9bf86c0f45c319404489b1e82d47db20b708a461e9b3781f66b984"
+    },
+    "badge": {
+      "width": 800,
+      "height": 418,
+      "bytes": 125556,
+      "sha256": "4c3b10d3e47aa0473e8fa9205dfb9a9487604d7c3f622edc1d62e05b6edf3e14"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 175254,
+      "sha256": "e19d8f8033c514fb0ddb12e52ab40a5536b12d836ae3aa9880ace7d936324163"
+    }
+  },
+  "morfonica": {
+    "body": "#397fc3",
+    "light": "#8bfffb",
+    "ink": "#324484",
+    "bust_width": 182,
+    "portrait": {
+      "width": 355,
+      "height": 680,
+      "bytes": 125870,
+      "sha256": "7db82e76e48688986d7469350d3381acd42ffebaf36c2457873224696a6213e7"
+    },
+    "title": {
+      "width": 800,
+      "height": 335,
+      "bytes": 118536,
+      "sha256": "f9e769e0d5522b70c6fe6de2f2b76f77a74dec0fbc744414c2ff36e54cc2f995"
+    },
+    "badge": {
+      "width": 800,
+      "height": 361,
+      "bytes": 131946,
+      "sha256": "e22092873963f2c0289dfbaa08387fa71690bfd1aef9d680b637b7ed5318a307"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 157990,
+      "sha256": "6e328c0a39a3f8bf18b29e7fb3c41570b8cc56121a9109096b998463953b3ae7"
+    }
+  },
+  "ras": {
+    "body": "#087e82",
+    "light": "#4effbe",
+    "ink": "#132a45",
+    "bust_width": 215,
+    "portrait": {
+      "width": 411,
+      "height": 680,
+      "bytes": 122026,
+      "sha256": "438e494a0592e349645762189ff3bfbbaab545b9c50e18f0506d85de003651a6"
+    },
+    "title": {
+      "width": 800,
+      "height": 313,
+      "bytes": 96148,
+      "sha256": "d3dcd5ef30f01103dc4e8e5f977b319263cca41b429910ca6a8c82ff743528d6"
+    },
+    "badge": {
+      "width": 800,
+      "height": 363,
+      "bytes": 90462,
+      "sha256": "30b81728d2c22ec2c20d4a390cb35c984a4b394aaedfcd34a5709aed39506008"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 126178,
+      "sha256": "135fcf37fe77059fc14ff0d04d6e87ae7e82378bf9f70447e3addae6beeca7a9"
+    }
+  },
+  "mygo": {
+    "body": "#2976a2",
+    "light": "#6ce6ff",
+    "ink": "#11345e",
+    "bust_width": 165,
+    "portrait": {
+      "width": 328,
+      "height": 680,
+      "bytes": 86630,
+      "sha256": "38a4ef14dee28b0dce1cad54e46fedd8920411e9176b7d931bb4eb3f219a273c"
+    },
+    "title": {
+      "width": 800,
+      "height": 329,
+      "bytes": 101746,
+      "sha256": "fd3320dc0ad98eb0a18e6b6387deed32dd8fccc75a805ed8274653896a71216d"
+    },
+    "badge": {
+      "width": 800,
+      "height": 382,
+      "bytes": 105566,
+      "sha256": "0633a43e39f283d4686d272979c2fb16c0e06ac22339cbe02834b055b7ff6dcb"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 154646,
+      "sha256": "4d54685944566dff4790951a861964299578cf6b38f9b6ca59b8dd272c10c9e6"
+    }
+  },
+  "mujica": {
+    "body": "#933659",
+    "light": "#ff9b92",
+    "ink": "#321831",
+    "bust_width": 199,
+    "portrait": {
+      "width": 387,
+      "height": 680,
+      "bytes": 124476,
+      "sha256": "ac5ca73369a324b8c7b5c42581c7ba9f3adf17e518a27978ee8c8537f83cbc2a"
+    },
+    "title": {
+      "width": 800,
+      "height": 347,
+      "bytes": 120566,
+      "sha256": "85405e3af3af0162d355fa1c4a2b7bd4a05e52c0a43fb0f7d29c4357f6587044"
+    },
+    "badge": {
+      "width": 800,
+      "height": 369,
+      "bytes": 127950,
+      "sha256": "6a1496b13bc00b2ea2a1d05788b85f2aea5cba37e83cbd41b63b6dee2b007661"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 112064,
+      "sha256": "df5ad088e61ae8e5814c2f1b01ccd5517b59083728f6b45775f7447d2865dd07"
+    }
+  },
+  "yumemita": {
+    "body": "#734bbf",
+    "light": "#ffa0fb",
+    "ink": "#341d70",
+    "bust_width": 197,
+    "portrait": {
+      "width": 401,
+      "height": 680,
+      "bytes": 135308,
+      "sha256": "a97db2f71248b0c83e2d48d5579a80ace217ea2b0f26086e9b2e589c294aedc6"
+    },
+    "title": {
+      "width": 800,
+      "height": 312,
+      "bytes": 97826,
+      "sha256": "ef960aff13fa5cde70a6b47d576346f5fa7eb72fec211890195e8f290e9edcc9"
+    },
+    "badge": {
+      "width": 800,
+      "height": 385,
+      "bytes": 108264,
+      "sha256": "3a13a4cce4dfb0137c09e7c650272d190e4b4da3d601ca1265388e92720d762d"
+    },
+    "scene": {
+      "width": 1220,
+      "height": 610,
+      "bytes": 89662,
+      "sha256": "b8b583bf8c3154797a0a18933e3d2f8dd125886cd2a21ea3c2fc73f594273b55"
+    }
+  }
+}

@@ -204,7 +204,7 @@ async def test_owned_legacy_ticket_can_activate_without_backfill_or_achievements
         await plugin.on_unload()
 
 
-async def test_owned_activity_ticket_and_material_choice_work_with_achievement_feature_off(tmp_path):
+async def test_ticket_works_but_material_choice_is_retired_with_achievement_feature_off(tmp_path):
     plugin, context = await create_test_plugin(tmp_path)
     try:
         message = build_message(message_id="activity-select")
@@ -230,7 +230,8 @@ async def test_owned_activity_ticket_and_material_choice_work_with_achievement_f
             await plugin.database.fetch_one(
                 "SELECT quantity FROM achievement_reward_inventory WHERE reward_id='materials-choice'"
             )
-        )[0] == 1
+        )[0] == 3
+        assert (await plugin.database.fetch_one("SELECT COUNT(*) FROM achievement_material_choices"))[0] == 0
         assert (await plugin.database.fetch_one("SELECT COUNT(*) FROM achievement_coupon_selection"))[0] == 1
         await no_achievement_tracking(plugin)
     finally:

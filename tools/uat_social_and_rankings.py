@@ -25,6 +25,7 @@ from tools.uat_catching_and_collection import (  # noqa: E402
     command_kwargs,
     create_plugin,
     invoke,
+    validate_components,
 )
 
 
@@ -42,6 +43,9 @@ def parse_args() -> argparse.Namespace:
 def configure_plugin(plugin: Any) -> None:
     config = plugin.get_default_config()
     config["maintenance"]["enabled"] = False
+    # Isolate command delivery from optional unlock and leaderboard notifications.
+    config["features"]["achievements_enabled"] = False
+    config["features"]["weekly_competitions_enabled"] = False
     config["catching"]["cooldown_seconds"] = 0
     config["catching"]["daily_limit"] = 100
     config["features"]["showcase_enabled"] = True
@@ -209,18 +213,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
         await plugin.on_load()
         if plugin.social_service is None or plugin.gameplay_service is None:
             raise AssertionError("第五轮服务未加载。")
-        components = plugin.get_components()
-        command_count = sum(
-            component["type"] == "COMMAND" for component in components
-        )
-        home_card_count = sum(
-            component["type"] == "HOME_CARD" for component in components
-        )
-        if len(components) != 56 or command_count != 55 or home_card_count != 1:
-            raise AssertionError(
-                "正式版必须注册 49 个显式命令和 1 个运营首页卡片，"
-                f"实际为 {len(components)} 个组件。"
-            )
+        components = validate_components(plugin)
 
         plugin.gameplay_service.random_source = FixedRandom(
             [
@@ -542,6 +535,11 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
             ),
         )
 
+        trade_tax = plugin.settings.trading.trade_tax_percent
+        sides = await plugin.database.fetch_all(
+            "SELECT player_id, amount FROM currency_ledger WHERE source_object_type='trade' AND source_object_id=?",
+            (accepted_trade_id,),
+        )
         trade_ledger = await plugin.database.fetch_one(
             """
             SELECT COUNT(*) AS entry_count, COALESCE(SUM(amount), 0) AS total
@@ -611,8 +609,13 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
         await plugin.on_unload()
         await browser.close()
 
-    if trade_ledger is None or tuple(trade_ledger) != (2, 0):
-        raise AssertionError(f"成交账本不是两条零和分录：{trade_ledger}")
+    assert accepted is not None
+    price = int(accepted["price"])
+    tax = price * trade_tax // 100
+    if trade_ledger is None or tuple(trade_ledger) != (2, -tax):
+        raise AssertionError("交易收支与税额不符")
+    if dict(map(tuple, sides)) != {seller_player: price - tax, buyer_player: -price}:
+        raise AssertionError("卖家实收或买家扣款不符")
     if accepted is None or accepted["status"] != "accepted":
         raise AssertionError(f"确认交易未完成：{accepted}")
     if expired is None or expired["status"] != "expired":
@@ -628,7 +631,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
         "status": "passed",
         "plugin_version": PLUGIN_VERSION,
         "schema_version": SCHEMA_VERSION,
-        "component_count": 55,
+        "component_count": components["commands"],
         "commands": records,
         "command_count": len(records),
         "deliveries": {
@@ -642,7 +645,8 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
             "accepted_status": accepted["status"],
             "accepted_price": int(accepted["price"]),
             "ledger_entries": int(trade_ledger["entry_count"]),
-            "ledger_zero_sum": int(trade_ledger["total"]) == 0,
+            "tax": tax,
+            "balanced_including_tax": int(trade_ledger["total"]) + tax == 0,
             "expired_trade_id": expensive_trade_id,
             "expired_status": expired["status"],
         },

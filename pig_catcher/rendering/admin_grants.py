@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
+from ..domain.errors import RenderError
 from ..domain.models import CommandReceipt
+from ..domain.sp_bands import SP_BANDS, SPBand
+from ..domain.tour_catalog import THEMES_BY_ID
 from .models import EconomyReceiptRowViewModel as Row
-from .models import EconomyReceiptViewModel
+from .models import EconomyReceiptViewModel, MediaSlot
 
 
 def admin_grant_view(receipt: CommandReceipt) -> EconomyReceiptViewModel:
@@ -49,4 +53,62 @@ def admin_grant_view(receipt: CommandReceipt) -> EconomyReceiptViewModel:
         summary=data["display_name"],
         rows=tuple(rows),
         note=" ".join(notes),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SPGrantRow:
+    spec: SPBand
+    band_name: str
+    short_code: str
+    first: bool
+    dessert_name: str
+    dessert_code: str
+    edition_code: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SPGrantView:
+    player: str
+    rows: tuple[SPGrantRow, ...]
+    spotlight: SPGrantRow
+    first_count: int
+    dessert_count: int
+    slot: MediaSlot
+
+
+def admin_sp_grant_view(receipt: CommandReceipt) -> SPGrantView:
+    """只从已提交的发放记录生成回执，不读取今天的库存或重新判定首获。"""
+    data = json.loads(receipt.result_json)
+    grants = data["grants"]
+    rows = []
+    seen = set()
+    for item in grants:
+        band = item["band"]
+        if band not in SP_BANDS or band in seen or not isinstance(item["first"], bool):
+            raise RenderError("SP 发放明细无效")
+        seen.add(band)
+        dessert = item.get("dessert") or {}
+        rows.append(
+            SPGrantRow(
+                SP_BANDS[band],
+                THEMES_BY_ID[band].band_name,
+                item["short_code"],
+                item["first"],
+                dessert.get("name", ""),
+                dessert.get("short_code", ""),
+                f"{item['edition_number']:08d}" if item.get("edition_number") else "",
+            )
+        )
+    if not rows:
+        raise RenderError("SP 发放明细为空")
+    # 合集只播一个代表舞台，优先本次首获，所有其他乐队的结算始终可读。
+    spotlight = next((row for row in rows if row.first), rows[0])
+    return SPGrantView(
+        player=data.get("target_display_name") or "指定玩家",
+        rows=tuple(rows),
+        spotlight=spotlight,
+        first_count=sum(row.first for row in rows),
+        dessert_count=sum(bool(row.dessert_name) for row in rows),
+        slot=MediaSlot(40, 40, 416, 416) if len(rows) == 1 else MediaSlot(850, 30, 232, 232),
     )

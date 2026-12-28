@@ -37,6 +37,8 @@ def definitions():
         rewards = []
         for reward in entry["rewards"]:
             definition = ACTIVITY_REWARDS[reward["reward_id"]]
+            if definition.get("retired"):
+                raise ValueError(f"Retired achievement reward: {reward['reward_id']}")
             rewards.append(AchievementReward(definition["kind"], reward["reward_id"], reward["quantity"]))
         result.append(
             AchievementDefinition(
@@ -58,6 +60,7 @@ def definitions():
                 ),
                 rewards=tuple(rewards),
                 hidden=entry["hidden"],
+                definition_version=entry.get("definition_version", 1),
             )
         )
     if len(result) != len(ACTIVITY_IDS):

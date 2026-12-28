@@ -135,7 +135,7 @@ def test_daniya_actual_draw_projects_correct_form_names_and_saved_weights(monkey
 
 
 def test_daniya_three_rule_cards_use_precise_names_weights_and_fixed_probabilities():
-    card = views.wheels(IDENTITY, "daniya")
+    card = views._daniya_wheels_v25(IDENTITY, level=0)
     new_forms = [
         wheel for wheel in card.wheels if wheel.title in {"达妮娅猪 · 布景", "达妮娅猪 · 幻灭", "达妮娅猪 · 黑洞"}
     ]
@@ -255,8 +255,7 @@ def test_reality_cooldown_zero_sector_is_filtered_without_changing_saved_draw(mo
     wheel = card.fighters[0].move_wheel
     assert current == before
     assert [(s.label, s.weight) for s in wheel.segments] == [
-        (definitions[move_id], float(Fraction(units, attack["draw_weight_scale"])))
-        for move_id, units in positive
+        (definitions[move_id], float(Fraction(units, attack["draw_weight_scale"]))) for move_id, units in positive
     ]
     assert all(s.weight > 0 for s in wheel.segments)
     assert wheel.segments[wheel.selected_index].label == attack["name"]

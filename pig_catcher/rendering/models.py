@@ -148,8 +148,16 @@ class PigCardViewModel:
     achievement_badge: str = ""
     achievement_badges: tuple[str, ...] = ()
     achievement_badge_capacity: int = 1
+    theme_mode: str = "stage"
     activity_label: str = ""
     display_tags: tuple[str, ...] = ()
+    is_favorite: bool = False
+    edition_code: str = ""
+    mirror_series: str = ""
+    mirror_bonus: dict[str, object] | None = None
+    mirror_cost: str = ""
+    sp_bonus: dict[str, object] | None = None
+    sp_band: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +180,7 @@ class CosmeticViewModel:
     achievement_badge: str = ""
     achievement_badges: tuple[str, ...] = ()
     achievement_badge_capacity: int = 1
+    theme_mode: str = "stage"
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +229,12 @@ class ProfileViewModel(CosmeticViewModel):
     veteran_next_tier_level: int | None = 21
     veteran_next_tier_coin_reward: int | None = 1_000
     feast_status: tuple[str, ...] = ()
+    next_refresh: str = ""
+    quota_notes: tuple[str, ...] = ()
+    mirror_weather: str = ""
+    showcase_pig_edition: str = ""
+    showcase_pig_image: str = ""
+    showcase_food_image: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +257,7 @@ class InventoryItemViewModel:
     activity_label: str = ""
     display_tags: tuple[str, ...] = ()
     extreme_label: str = ""
+    edition_code: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +290,12 @@ class CatalogItemViewModel:
     is_animated: bool
     image_fit: str
     display_tags: tuple[str, ...] = ()
+    is_public: bool = False
+    shadow_url: str = ""
+    guide_label: str = ""
+    guide_condition: str = ""
+    guide_action: str = ""
+    guide_tip: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +310,9 @@ class CatalogViewModel(CosmeticViewModel):
     visible_catalog_total: int
     items: tuple[CatalogItemViewModel, ...]
     collections: tuple[CollectionProgressViewModel, ...] = ()
+    page_label: str = ""
+    sp_mode: bool = False
+    guide_mode: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,9 +503,17 @@ class FoodCardViewModel:
     achievement_badge: str = ""
     achievement_badges: tuple[str, ...] = ()
     achievement_badge_capacity: int = 1
+    theme_mode: str = "stage"
     excluded_summaries: tuple[str, ...] = ()
     probability_line: str = ""
     probability_sources: str = ""
+    is_favorite: bool = False
+    sp_band: str = ""
+    is_collectible: bool = False
+    is_collectible_food: bool = False
+    alice_dish: bool = False
+    birthday_dish: bool = False
+    admin_gift: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,6 +531,11 @@ class FoodInventoryItemViewModel:
     is_animated: bool
     image_fit: str
     is_favorite: bool = False
+    sp_band: str = ""
+    is_collectible: bool = False
+    is_collectible_food: bool = False
+    birthday_dish: bool = False
+    admin_gift: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +549,7 @@ class FoodInventoryViewModel(CosmeticViewModel):
     rarity: int | None
     sort: str
     items: tuple[FoodInventoryItemViewModel, ...]
+    collectibles_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,6 +579,7 @@ class FoodCatalogViewModel(CosmeticViewModel):
     collected_count: int
     visible_catalog_total: int
     items: tuple[FoodCatalogItemViewModel, ...]
+    page_label: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -641,6 +681,17 @@ class EconomyReceiptRowViewModel:
 
 
 @dataclass(frozen=True, slots=True)
+class ShowcaseReceiptItem:
+    """展示回执的公开信息，图片另行核实。"""
+
+    kind: str
+    name: str
+    code: str
+    is_edition: bool
+    stars: str
+
+
+@dataclass(frozen=True, slots=True)
 class EconomyReceiptViewModel:
     """Purchase, eating, or official-sale success receipt."""
 
@@ -651,6 +702,7 @@ class EconomyReceiptViewModel:
     summary: str
     rows: tuple[EconomyReceiptRowViewModel, ...]
     note: str
+    showcase: ShowcaseReceiptItem | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -752,6 +804,7 @@ class AchievementRowViewModel:
     reward_text: str
     unlocked_at: str
     cosmetics: tuple[dict, ...] = ()
+    next_step: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -767,6 +820,9 @@ class AchievementOverviewViewModel(CosmeticViewModel):
     next_milestone_text: str
     reward_inventory_text: str
     recent: tuple[AchievementRowViewModel, ...]
+    sp_unlocked_count: int = 0
+    sp_total_count: int = 0
+    mirror_unlocked_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

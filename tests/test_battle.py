@@ -15,7 +15,7 @@ import pytest
 
 from pig_catcher.commands.battle import BattleRequest, parse_battle_request
 from pig_catcher.config.model import CatchingSection
-from pig_catcher.domain.battle import apply_move, dumps, loads, resolve_round
+from pig_catcher.domain.battle import apply_move, dumps, loads, new_state, resolve_round
 from pig_catcher.domain.battle_catalog import (
     ACTION_TTL_MS,
     ASAMU_MOVES,
@@ -27,7 +27,6 @@ from pig_catcher.domain.battle_catalog import (
     JUEJUE_VIRTUAL_MOVES,
     BattleError,
 )
-from pig_catcher.domain.dispatch import MATERIAL_SCALE
 from pig_catcher.domain.errors import (
     AssetStateConflictError,
     CatchCooldownError,
@@ -41,7 +40,6 @@ from pig_catcher.infrastructure.repositories.activity_locks import require_unocc
 from pig_catcher.infrastructure.repositories.dispatch import iso_ms, timestamp_ms
 from pig_catcher.infrastructure.repositories.economy import EconomyRepository
 from pig_catcher.infrastructure.repositories.framework import FrameworkRepository
-from pig_catcher.infrastructure.repositories.materials import MaterialRepository
 from pig_catcher.infrastructure.repositories.restrictions import GIFT_TRANSFER_BAN, RestrictionRepository
 from pig_catcher.services.administration import AdministrationService
 from pig_catcher.services.battle import BattleService
@@ -120,18 +118,6 @@ class BattleWorld:
                 idempotency_key=uuid4().hex,
                 now=iso_ms(timestamp_ms(self.clock.now())),
             )
-            for material in ("training-ore", "machine-parts", "agility-fiber", "travel-supplies"):
-                await MaterialRepository().change(
-                    session,
-                    player_id=identity.player_id,
-                    scope_id=identity.scope.value,
-                    material_id=material,
-                    delta_units=3000 * MATERIAL_SCALE,
-                    source_kind="dispatch-base",
-                    source_id="offline-natural",
-                    entry_key=uuid4().hex,
-                    now=iso_ms(timestamp_ms(self.clock.now())),
-                )
 
 
 @pytest.fixture
@@ -268,6 +254,8 @@ async def test_asamu_domain_copies_persist_two_moves_and_facts_with_exact_fracti
     state = loads(match["state_json"])
     assert [side["snapshot"]["fighter_id"] for side in state["sides"]] == ["asamu", "daniya"]
 
+    # 复原已开局 Battle25 的冻结参数，确保新版服务仍可接续和结算旧账本。
+    state = new_state([s["snapshot"] for s in state["sides"]], seed=match["random_seed"], version=25)
     setup_seed = "service-asamu-domain-setup"
     daniya_domain = next(
         move for move in FIGHTERS_BY_ID["daniya"].moves if move.move_id == "daniya-staging-domain"
@@ -287,25 +275,13 @@ async def test_asamu_domain_copies_persist_two_moves_and_facts_with_exact_fracti
         player["turn"]["events"].append(deepcopy(event))
         player["turn"]["done"] = True
 
-    # 找出一份固定可重现的当前规则事实：阿萨姆赢得真实领域战，且两个复制位
-    # 至少一次命中达妮娅的布景·帷幕终景，顺带验收精确分数序列化。
-    seed = None
-    for index in range(1000):
-        candidate = f"service-asamu-domain-copy-{index}"
-        probe = resolve_round(deepcopy(state), candidate)
-        copies = probe["interactions"]["generated_events"]
-        if len(copies) == 2 and any(
-            event["source_move_id"] == "daniya-staging-curtain"
-            and event["gain"] == Fraction(20, 1)
-            for event in copies
-        ):
-            seed = candidate
-            break
-    assert seed is not None
+    # Battle25 的已知领域战样本。阿萨姆复制的帷幕终景先按精确值 20 × 2.8 计算，
+    # 胜权取整为 56，而原始分数保存在校准记录，不能再按 Battle19 断言总值。
+    seed = "service-asamu-domain-copy-44"
 
     async with world.db.transaction() as session:
         await session.execute(
-            "UPDATE battle_matches SET random_seed=?,state_json=? WHERE battle_id=?",
+            "UPDATE battle_matches SET definition_version=25,random_seed=?,state_json=? WHERE battle_id=?",
             (seed, dumps(state), match["battle_id"]),
         )
 
@@ -335,8 +311,11 @@ async def test_asamu_domain_copies_persist_two_moves_and_facts_with_exact_fracti
     copied = next(
         event for event in stored_moves if event["source_move_id"] == "daniya-staging-curtain"
     )
-    assert copied["gain"] == Fraction(20, 1)
-    assert type(copied["gain"]) is Fraction
+    assert type(copied["gain"]) is int and copied["gain"] == 56
+    fact = next(f for f in copied["balance_adjustments"] if f["stage"] == "move-gain")
+    assert fact["gain_bps"] == 28000
+    assert type(fact["raw"]) is Fraction and fact["raw"] == Fraction(20, 1)
+    assert type(fact["effective"]) is Fraction and fact["effective"] == Fraction(56, 1)
     raw_copied = next(
         row["event_json"]
         for row, event in zip(move_rows, stored_moves, strict=True)
@@ -468,15 +447,12 @@ async def test_confirm_binding_costs_all_levels_and_inherited_protection(world):
     assert (await world.db.fetch_one("SELECT coin_balance FROM players WHERE player_id=?", (world.a.player_id,)))[
         0
     ] == 100000 - 16600
-    assert (
-        await world.db.fetch_one(
-            "SELECT quantity FROM material_balances WHERE player_id=? AND material_id='training-ore'",
-            (world.a.player_id,),
-        )
-    )[0] == 1050
-    assert len(await world.db.fetch_all("SELECT * FROM battle_upgrades")) == 5
-    async with world.db.transaction() as session:
-        assert await MaterialRepository().reconcile(session) == []
+    assert not await world.db.fetch_all("SELECT * FROM material_balances")
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
+    upgrades = await world.db.fetch_all("SELECT costs_json FROM battle_upgrades ORDER BY to_level")
+    assert [loads(r[0]) for r in upgrades] == [{"coins": n} for n in (300, 800, 2000, 4500, 9000)]
+    facts = await world.db.fetch_all("SELECT payload_json FROM activity_facts WHERE subevent_id='upgrade'")
+    assert len(facts) == 5 and all(loads(r[0])["paid"] for r in facts)
     with pytest.raises(BattleError, match=r"强化\+5"):
         await world.send("强化")
     pig = await world.db.fetch_one("SELECT p.* FROM pig_instances p JOIN battle_training b USING(pig_instance_id)")
@@ -505,26 +481,83 @@ async def test_confirm_binding_costs_all_levels_and_inherited_protection(world):
     assert (await world.db.fetch_one("SELECT level FROM battle_training"))[0] == 5
 
 
-async def test_insufficient_materials_rolls_back_coins_and_all_resources(world):
-    await world.fund()
-    async with world.db.transaction() as session:
-        await MaterialRepository().change(
-            session,
-            player_id=world.a.player_id,
-            scope_id=world.a.scope.value,
-            material_id="agility-fiber",
-            delta_units=-3000 * MATERIAL_SCALE,
-            source_kind="fixture",
-            source_id="drain",
-            entry_key="drain",
-            now=iso_ms(timestamp_ms(NOW)),
-        )
+async def test_insufficient_coins_rolls_back_upgrade_and_all_resources(world):
     await world.send("强化")
     before = [tuple(r) for r in await world.db.fetch_all("SELECT * FROM currency_ledger")]
-    with pytest.raises(Exception, match="不足"):
+    with pytest.raises(BattleError, match="不足"):
         await world.send("确认")
     assert [tuple(r) for r in await world.db.fetch_all("SELECT * FROM currency_ledger")] == before
     assert not await world.db.fetch_all("SELECT * FROM battle_training")
+
+
+async def test_old_material_preview_cannot_charge_coins(world):
+    await world.fund()
+    preview = await world.send("强化")
+    assert "100000猪币" in preview.view.text() and "99700猪币" in preview.view.text()
+    async with world.db.transaction() as session:
+        await session.execute("UPDATE battle_pending SET payload_json=json_remove(payload_json,'$.costs')")
+    with pytest.raises(BattleError, match="重新预览"):
+        await world.send("确认")
+    assert not await world.db.fetch_all("SELECT * FROM battle_upgrades")
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players WHERE player_id=?", (world.a.player_id,)))[
+        0
+    ] == 100000
+
+
+async def temporary_invite(world):
+    request = parse_battle_request(
+        "自动 @应战者", section="challenge", target_user_id=world.b.user_id, target_name=world.b.display_name
+    )
+    return await world.service.execute(replace(world.a, message_id=uuid4().hex), request)
+
+
+async def test_temporary_battle_requires_consent_and_preserves_profiles_tools_coupons(world):
+    async with world.db.transaction() as session:
+        await session.execute("UPDATE battle_profiles SET pig_instance_id=NULL,tool_id='wristband'")
+        await session.execute("UPDATE battle_protections SET protected=0")
+        await session.execute(
+            "INSERT INTO achievement_reward_inventory VALUES(?,'ticket','battle-banner',1,'seed')", (world.b.player_id,)
+        )
+        await session.execute(
+            "INSERT INTO achievement_coupon_selection VALUES(?,'battle-visual','battle-banner','seed')",
+            (world.b.player_id,),
+        )
+    with pytest.raises(BattleError, match="还没有设置战斗猪"):
+        await world.invite()
+    panel = (await world.send()).view
+    assert "/战斗猪 设置 " in panel.text() and panel.pigs[0].short_code in panel.text()
+    invitation = await temporary_invite(world)
+    assert "临时选空闲非收藏猪" in invitation.view.text()
+    assert not await world.db.fetch_all("SELECT * FROM battle_daily_uses")
+    assert not await world.db.fetch_all("SELECT * FROM asset_occupancies")
+    with pytest.raises(BattleError, match="受邀者"):
+        await world.send("接受", "challenge")
+    await world.send("接受", "challenge", actor=world.b, mid="accept-temporary")
+    await world.send("接受", "challenge", actor=world.b, mid="accept-temporary")
+    assert len(await world.db.fetch_all("SELECT * FROM battle_daily_uses")) == 2
+    assert len(await world.db.fetch_all("SELECT * FROM asset_occupancies")) == 2
+    assert not await world.db.fetch_all("SELECT * FROM battle_protections WHERE protected=1")
+    assert not await world.db.fetch_all(
+        "SELECT * FROM battle_profiles WHERE pig_instance_id IS NOT NULL OR tool_id!='wristband'"
+    )
+    assert (await world.db.fetch_one("SELECT quantity FROM achievement_reward_inventory"))[0] == 1
+    assert await world.db.fetch_one("SELECT * FROM achievement_coupon_selection")
+    assert all(not s["snapshot"]["tool_id"] for s in loads((await world.match())["state_json"])["sides"])
+    with pytest.raises(BattleError, match="出招数"):
+        await world.send(section="move")
+    await world.send(section="count")
+    await world.send(section="move")
+
+
+async def test_temporary_battle_cannot_replace_candidate_without_new_consent(world):
+    await temporary_invite(world)
+    pig = loads((await world.match())["invitation_json"])[1]["pig_instance_id"]
+    async with world.db.transaction() as session:
+        await session.execute("UPDATE pig_instances SET is_favorite=1 WHERE pig_instance_id=?", (pig,))
+    with pytest.raises(BattleError, match="重新邀请"):
+        await world.send("接受", "challenge", actor=world.b)
+    assert not await world.db.fetch_all("SELECT * FROM battle_daily_uses")
+    assert not await world.db.fetch_all("SELECT * FROM asset_occupancies")
 
 
 async def test_group_mutex_roles_daily_quota_and_scopes(world):
@@ -660,9 +693,23 @@ async def test_duplicate_concurrent_accept_and_restart_resume(world):
 async def test_tools_reserve_refund_and_actual_numeric_use(world):
     await world.fund()
     await world.fund(world.b)
-    await world.send("制作 练习护腕 2")
+    assert "/猪猪商城 对战" in (await world.send("制作 练习护腕 2")).view.text()
+    assert "/猪猪商城 对战" in (await world.send("制作 应急绷带", actor=world.b)).view.text()
+    assert not await world.db.fetch_all("SELECT * FROM battle_tools")
+    assert (await world.db.fetch_one("SELECT SUM(coin_balance) FROM players"))[0] == 200000
+    async with world.db.transaction() as session:
+        for player, tool, quantity in ((world.a, "wristband", 2), (world.b, "bandage", 1)):
+            await world.service.repo.tool_change(
+                session,
+                player.player_id,
+                tool,
+                quantity,
+                reason="shop",
+                source="fixture",
+                key=tool,
+                now_ms=timestamp_ms(world.clock.now()),
+            )
     await world.send("器具 练习护腕")
-    await world.send("制作 应急绷带", actor=world.b)
     await world.send("器具 应急绷带", actor=world.b)
     await world.start()
     assert (await world.db.fetch_one("SELECT quantity FROM battle_tools WHERE player_id=?", (world.a.player_id,)))[

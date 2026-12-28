@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:36px;background:#fff;font-family:{{ font_family }};color:#553143}
+h1,h2,p,figure{margin:0}
+.card{
+  --main:{{ gifts[0].color }};--gold:#da9a51;--berry:#c33767;--wine:#8c315b;--warm:#fff9ec;
+  --soft:color-mix(in srgb,var(--main) 22%,#fff7f5);
+  position:relative;isolation:isolate;width:1128px;overflow:hidden;
+  padding:27px 39px 39px;background:
+    radial-gradient(circle,#fff9 2.3px,transparent 3px) 0 0/21px 21px,
+    linear-gradient(145deg,color-mix(in srgb,var(--main) 52%,white),#ffe6d5 46%,#ffa8bd);
+  border:3px solid #fff2d8;
+}
+.card:before{content:"";position:absolute;inset:13px;z-index:-1;border:3px solid #fff8ed;border-radius:31px;
+  box-shadow:0 0 0 3px #ae4d6b33,inset 0 0 0 3px #ae4d6b22}
+.paper{position:absolute;inset:44px 29px 28px;z-index:-1;border:4px solid #fff;box-shadow:0 4px 15px #9539482b;
+  border-radius:44% 44% 22px 22px / 138px 138px 22px 22px;
+  background:radial-gradient(ellipse at center 14%,#ffffff,transparent 42%),linear-gradient(#fff9e9,#fffdfa 65%,#fff7e8)}
+.coins{position:absolute;z-index:-1;top:0;left:0;width:100%}
+header{position:relative;text-align:center;padding-top:42px}
+header .happy{display:flex;align-items:center;justify-content:center;gap:16px;line-height:1.3;color:var(--berry);
+  font:bold italic 46px "Segoe Print","Comic Sans MS",cursive;letter-spacing:1px;transform:rotate(-3deg)}
+.happy:before,.happy:after{content:"";display:inline-block;width:65px;height:3px;background:currentColor;
+  box-shadow:0 6px 0 #f2c88e}
+h1{position:relative;margin:3px 0 22px;font-weight:900;font-size:78px;line-height:1.23;color:#ce3964;
+  -webkit-text-stroke:10px white;paint-order:stroke fill;text-shadow:0 7px 0 #fcd3b2;letter-spacing:2px}
+.twin h1{font-size:63px}
+.date{position:absolute;left:103px;top:62px;color:#82405a;font:900 39px/1.1 "Segoe Print","Comic Sans MS",sans-serif;
+  letter-spacing:-1px;transform:rotate(-6deg)}
+.day{position:absolute;right:76px;top:70px;font-weight:800;font-size:29px;letter-spacing:2px;color:#914560;
+  transform:rotate(5deg)}
+.gifts{margin:0 19px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:19px;position:relative}
+.gifts:before{content:"";position:absolute;inset:2% 0;z-index:-1;border-radius:80px;
+  background:radial-gradient(ellipse at 72% 37%,var(--soft),transparent 57%)}
+.gift{text-align:center;min-width:0;position:relative}
+.pig,.cake{display:block;object-fit:contain;max-width:100%}
+.pig{width:440px;height:440px;padding:9px;margin:8px auto;background:white;border-radius:37px;
+  border:2px solid #ecd6c9;box-shadow:0 9px 13px #a943602b;transform:rotate(-3.5deg)}
+.cake{margin:4px auto;width:457px;height:457px;filter:drop-shadow(0 12px 6px #88355f1a)}
+.card:not(.twin) .pig{margin:14px auto 27px}
+.gift figcaption{font-weight:900;font-size:40px;line-height:1.3;margin-top:20px;letter-spacing:-.5px}
+.gift figcaption b{color:var(--berry);white-space:nowrap}
+.twin .pig{width:360px;height:360px;transform:rotate(-2.5deg)}
+.twin .gift:last-child .pig{transform:rotate(2.5deg)}
+.twin .gift figcaption{margin-top:14px;font-size:39px}
+.twin .serving{display:flex;align-items:center;justify-content:center;gap:6px;padding:10px 2px 2px}
+.twin .serving .cake{width:192px;height:192px;margin:0;flex-shrink:0}
+.twin .serving span{display:flex;flex-direction:column;align-items:start;font-size:37px;font-weight:800}
+.twin .serving strong{color:var(--berry);font-size:32px;line-height:1.4}
+.ribbon{position:relative;margin:27px auto 30px;height:92px}
+.ribbon span{display:flex;align-items:center;justify-content:center;gap:25px;
+  width:calc(100% - 78px);margin:0 auto;height:79px;border-radius:10px;font-size:38px;font-weight:800;
+  color:white;text-shadow:0 2px 1px #992143;background:linear-gradient(100deg,#d53362,#f36386 54%,#cf2e59);
+  box-shadow:0 4px 0 #a52751,inset 0 8px 0 #fff2,inset 0 -7px 0 #ffffff14}
+.ribbon:before,.ribbon:after{content:"";position:absolute;z-index:-1;background:#ae2253;
+  height:78px;width:88px;left:0;top:13px;clip-path:polygon(0 0,100% 0,100% 100%,0 100%,29% 50%)}
+.ribbon:after{left:auto;right:0;transform:scaleX(-1)}
+.ribbon i{height:11px;width:11px;transform:rotate(45deg);background:#ffe098}
+.letter{padding:4px 42px 8px;position:relative;color:#542c42;font-size:42px;line-height:1.47;
+  font-weight:550;letter-spacing:.35px;overflow-wrap:anywhere;line-break:strict;text-wrap:pretty}
+.letter p+p{margin-top:14px}
+.letter p:last-child:not(:first-child){color:#ac325a;font-weight:700;text-wrap:balance}
+footer{margin:24px 18px 14px;border-radius:26px;border:3px solid #f6c9ad;position:relative;
+  background:linear-gradient(125deg,#fff2de,#ffe3ec);padding:26px 14px 22px;text-align:center;font-size:37px;
+  font-weight:700;line-height:1.4;box-shadow:inset 0 0 0 6px #fff9ee}
+footer strong{color:#bd2750;font-size:42px}
+footer div{display:flex;align-items:center;justify-content:center;gap:18px;flex-wrap:wrap}
+footer .eat{font-size:40px;display:inline-block;font-weight:900;padding:5px 25px 9px;border-radius:49px;
+  color:white;background:#a52b54;letter-spacing:1px}
+footer p{margin-top:10px;font-size:38px}
+footer p b{color:#993263}
+.twin footer p{font-size:32px}
+</style></head><body>
+<main class="card{% if twin %} twin{% endif %}" data-pig-catcher-root data-render-ready="true">
+  <div class="paper"></div>
+  <svg class="coins" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1128 780">
+    <defs>
+      <g id="shimmer"><path d="M0 -29Q3 -4 21 0Q3 4 0 29Q-3 4 -21 0Q-3 -4 0 -29Z" fill="#ffda65"
+        stroke="#e9a346" stroke-width="3"/></g>
+      <g id="love"><path d="M0 15C-41 -8 -8 -28 0 -11C8 -28 41 -8 0 15Z" fill="#ff8fa7"/></g>
+      <g id="garland">
+        <path d="M-8 185Q117 37 372 15" fill="none" stroke="#d98f67" stroke-width="3"/>
+        <path d="M12 162 49 127 63 193Z" fill="#ffe99c" stroke="#e7b36d" stroke-width="3"/>
+        <path d="M63 117 108 89 107 145Z" fill="#ed678b" stroke="#fff3d9" stroke-width="3"/>
+        <path d="M123 80 168 62 167 108Z" fill="#76d6c7" stroke="#fff3d9" stroke-width="3"/>
+        <path d="M182 58 228 44 216 90Z" fill="#ffd352" stroke="#fff3d9" stroke-width="3"/>
+        <path d="M247 36 292 26 276 67Z" fill="#f98eac" stroke="#fff3d9" stroke-width="3"/>
+      </g>
+    </defs>
+    <use href="#garland"/><use href="#garland" transform="translate(1128 0) scale(-1 1)"/>
+    {% for x,y,scale in [(85,236,0.83),(1067,262,0.73),(564,338,0.85),(590,532,0.69),(1054,528,0.91),(70,534,0.72),(525,652,0.56)] %}
+    <use href="#shimmer" transform="translate({{ x }} {{ y }}) scale({{ scale }})"/>{% endfor %}
+    {% for x,y,angle in [(202,241,-20),(959,231,18),(569,421,14),(1065,365,15),(547,598,-25),(72,361,16)] %}
+    <use href="#love" transform="translate({{ x }} {{ y }}) rotate({{ angle }})"/>{% endfor %}
+  </svg>
+  <header>
+    <div class="happy">Happy Birthday</div><div class="date">{{ date }}</div><div class="day">乐队生日祭</div>
+    <h1>{{ names }}，生日快乐！</h1>
+  </header>
+  <section class="gifts">
+    {% for gift in gifts %}
+    <figure class="gift" style="--icing:{{ gift.color }}">
+      <img class="pig" src="{{ gift.pig }}" alt="{{ gift.who.pig_name }}">
+      <figcaption>{{ gift.who.pig_name }} <b>×1</b></figcaption>
+      {% if twin %}
+      <div class="serving"><img class="cake" src="{{ gift.cake }}" alt="{{ gift.who.cake_name }}">
+        <span>{{ gift.who.cake_name[:-4] }}<strong>生日蛋糕 ×1</strong></span>
+      </div>
+      {% else %}
+    </figure>
+    <figure class="gift">
+      <img class="cake" src="{{ gift.cake }}" alt="{{ gift.who.cake_name }}">
+      <figcaption>{{ gift.who.cake_name }} <b>×1</b></figcaption>
+      {% endif %}
+    </figure>
+    {% endfor %}
+  </section>
+  <div class="ribbon"><span>无需转发<i></i>全群玩家直接到账，今天首次加入也有份</span></div>
+  <section class="letter">{% for para in paragraphs %}<p>{{ para }}</p>{% endfor %}</section>
+  <footer>
+    <div><span class="eat">/吃菜 {{ "生日蛋糕" if twin else gifts[0].who.cake_name }}</span><span>每份 <strong>10 次</strong>，每次 <strong>2%</strong></span></div>
+    <p>用 /抓猪 邂逅 {% for gift in gifts %}<b>{{ gift.sp }}</b>{% if not loop.last %} 或 {% endif %}{% endfor %}</p>
+  </footer>
+</main></body></html>

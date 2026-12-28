@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from math import isfinite
 
 from .enums import Rarity
 from .errors import DomainValidationError
@@ -55,11 +56,18 @@ def normalize_weights(weights: Sequence[float]) -> tuple[float, ...]:
     if len(weights) != 6:
         raise DomainValidationError("品质权重必须正好包含六项。")
     normalized = tuple(float(value) for value in weights)
+    if not all(map(isfinite, normalized)):
+        raise DomainValidationError("品质权重必须为有限数字。")
     if any(value < 0 for value in normalized):
         raise DomainValidationError("品质权重不能为负数。")
     total = sum(normalized)
+    if not isfinite(total):
+        raise DomainValidationError("品质权重总和超出有效范围。")
     if total <= 0:
         raise DomainValidationError("品质权重总和必须大于零。")
+    # 常用分布沿用历史舍入次序；只有临近浮点上限时才先归一化，避免中间积溢出。
+    if total > 1e306:
+        return tuple(value / total * 100.0 for value in normalized)
     return tuple(value * 100.0 / total for value in normalized)
 
 
@@ -132,7 +140,7 @@ def apply_monotonic_high_rarity_multipliers(
     factors = tuple(float(value) for value in multipliers)
     if len(factors) != 6:
         raise DomainValidationError("品质乘数必须正好包含六项。")
-    if any(value < 1.0 for value in factors):
+    if any(not isfinite(value) or value < 1.0 for value in factors):
         raise DomainValidationError("品质提升乘数不能小于 1。")
 
     candidate = normalize_weights(
@@ -174,7 +182,7 @@ def lift_target_rarity_from_lower(
     except (TypeError, ValueError) as exc:
         raise DomainValidationError("目标品质必须位于 1 至 6。") from exc
     factor = float(multiplier)
-    if factor < 1.0:
+    if not isfinite(factor) or factor < 1.0:
         raise DomainValidationError("目标品质提升乘数不能小于 1。")
 
     target = normalized[target_index]

@@ -252,6 +252,9 @@ def command_kwargs(
 def configure_plugin(plugin: Any) -> None:
     config = plugin.get_default_config()
     config["maintenance"]["enabled"] = False
+    # Isolate command delivery from optional unlock and leaderboard notifications.
+    config["features"]["achievements_enabled"] = False
+    config["features"]["weekly_competitions_enabled"] = False
     config["catching"]["cooldown_seconds"] = 0
     config["catching"]["daily_limit"] = 100
     plugin.set_plugin_config(config)
@@ -367,7 +370,12 @@ async def run_uat(args: argparse.Namespace) -> dict[str, object]:
                 stream_id=stream_a,
                 message_id="uat-a-catch-six",
             )
-            gameplay.random_source = FixedRandom([0.999] * 7)
+            # Select a real animated template from this scope, independent of catalog order.
+            async with database.transaction() as session:
+                rows = await gameplay.repository.list_drawable_pig_templates(session, scope_id=f"qq:{group_a}")
+            six = [row for row in rows if int(row["rarity"]) == 6]
+            slot = next(i for i, row in enumerate(six) if int(row["frame_count"]) > 1)
+            gameplay.random_source = FixedRandom([0.999, (slot + 0.5) / len(six)] + [0.999] * 5)
             await invoke(
                 command_records,
                 collector,

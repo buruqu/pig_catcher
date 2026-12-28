@@ -12,22 +12,38 @@
     .pig-card__stars-row{display:flex;align-items:center;justify-content:flex-end;gap:8px;white-space:nowrap}
     .midautumn-stamp-next-to-stars{width:58px;height:58px;display:grid;place-items:center;flex:none}
     .midautumn-stamp-next-to-stars img{width:58px;height:58px;object-fit:contain;filter:drop-shadow(0 2px 4px #9a64704d)}
+    .mirror-wardrobe{position:relative;display:grid;grid-template-columns:minmax(0,1fr) 320px;align-items:center;gap:10px 20px;margin:0 38px 24px;padding:20px 32px;border-radius:24px;border:2px solid color-mix(in srgb,var(--live) 44%,white);background:linear-gradient(114deg,color-mix(in srgb,var(--live) 9%,white),#fffffff7);color:color-mix(in srgb,var(--live) 60%,#112)}
+    .mirror-wardrobe h2{font-size:28px;margin:0 0 7px}
+    .mirror-wardrobe p{font-size:18px;margin:0 0 10px}
+    .mirror-wardrobe__copy b{display:block;font-size:23px;line-height:1.6}
+    .mirror-wardrobe__plates{display:grid;justify-items:center}
+    .mirror-wardrobe__plates .cosmetic-plate{width:100%;margin:0}
+    .mirror-wardrobe__modes{grid-column:1/-1;padding-top:14px;border-top:1px solid color-mix(in srgb,var(--live) 25%,white);font-size:22px;text-align:center}
   </style>
 </head>
 <body>
-  {% from 'cosmetic_components.html' import cosmetic_plate, cosmetic_badges, cosmetic_frame %}
-  <main class="game-sheet pig-card rarity-{{ view.rarity }}{% if view.description|length > 160 %} pig-card--long{% endif %}{% if view.probability_line %} pig-card--probability{% endif %}{% if view.display_tags and view.media_visible %} pig-card--tagged{% endif %}" data-achievement-frame="{{ view.achievement_frame }}" data-pig-catcher-root data-render-ready="true">
-    {{ cosmetic_frame(view.achievement_frame, result_media=True) }}
+  {% from 'cosmetic_components.html' import cosmetic_plate, cosmetic_badges, cosmetic_frame, concert_scene %}
+  {% set mirror_id = view.mirror_series|default('')|replace('mirror:', '') if view.media_visible else '' %}
+  {% set outfit = mirror_sets.get(mirror_id) %}
+  {% set main_sp = cosmetic_detail('frame-mirror-' ~ mirror_id if outfit else 'frame-sp-' ~ (view.sp_band|default('')), kind='frame', revealed=view.media_visible) %}
+  {% set bonus = view.sp_bonus|default(none) %}
+  <main {% if main_sp.stage_band|default('') %}style="--live:{{ main_sp.color }};--live-sky:url('{{ main_sp.stage_data_url }}');--live-border:url('{{ main_sp.frame_data_url }}')" data-sp-band="{{ main_sp.stage_band }}" {% endif %}class="game-sheet pig-card rarity-{{ view.rarity }}{% if view.description|length > 160 %} pig-card--long{% endif %}{% if view.probability_line %} pig-card--probability{% endif %}{% if view.display_tags and view.media_visible %} pig-card--tagged{% endif %}" data-achievement-frame="{{ view.achievement_frame }}" data-pig-catcher-root data-render-ready="true">
+    {% if outfit %}
+      {{ cosmetic_frame(main_sp, result_media=True, classic=classic) }}
+    {% else %}
+      {{ cosmetic_frame(view.achievement_frame, result_media=True, classic=classic) }}
+      {% if view.media_visible and not view.achievement_frame and main_sp and main_sp.stage_band|default('') %}{{ concert_scene(main_sp, classic=classic) }}{% endif %}
+    {% endif %}
     {% if view.achievement_firework %}<div class="achievement-firework"><span>✦ ✧ ✦</span><span>PiG Dream!</span><span>✦ ✧ ✦</span></div>{% endif %}
     {% set has_moon_stamp = 'weekly-003-mooncake-stamp' in view.achievement_badges or view.achievement_badge == 'weekly-003-mooncake-stamp' %}
     {% if has_moon_stamp %}{% set moon_stamp = cosmetic_detail('weekly-003-mooncake-stamp', kind='badge') %}{% endif %}
     <header class="game-header pig-card__header">
       <div class="game-header__copy">
-        <p class="game-header__eyebrow">{{ view.mode_label }} · {{ view.owner_display_name }}</p>
+        <p class="game-header__eyebrow{% if view.owner_display_name|length > 62 %} game-header__eyebrow--extra{% elif view.owner_display_name|length > 30 %} game-header__eyebrow--long{% endif %}">{{ view.mode_label }} · {{ view.owner_display_name }}</p>
         <h1 style="font-size: {% if view.display_name|length > 50 %}21{% elif view.display_name|length > 30 %}27{% elif view.display_name|length > 18 %}34{% else %}42{% endif %}px">{{ view.display_name }}</h1>
       </div>
       <div class="game-header__meta pig-card__rarity-meta{% if has_moon_stamp and moon_stamp.image_data_url %} pig-card__rarity-meta--stamped{% endif %}">
-        <span style="font-size:18px;font-weight:800">{{ view.rarity_name }}</span>
+        <span style="font-size:18px;font-weight:800">{% if not outfit and main_sp.stage_band|default('') %}SP LIVE　·　{% endif %}{{ view.rarity_name }}</span>
         <div class="pig-card__stars-row">
           <strong style="font-size:38px;line-height:1.1">{{ "★" * view.rarity }}</strong>
           {% if has_moon_stamp and moon_stamp.image_data_url %}<span class="midautumn-stamp-next-to-stars" aria-label="月下三味成就印章"><img src="{{ moon_stamp.image_data_url }}" alt="月下三味"></span>{% endif %}
@@ -35,21 +51,24 @@
       </div>
     </header>
 
+    {% if main_sp.stage_band|default('') %}<div class="stage-spotlight" aria-hidden="true"></div>{% endif %}
     <section class="pig-card__media" aria-label="猪猪素材">
       {% if media_data_url %}
       <img src="{{ media_data_url }}" alt="{{ view.display_name }}" style="object-fit: {{ view.image_fit }}">
       {% elif not view.media_visible %}
       <div class="pig-card__media-placeholder">历史实例仍然保留<br>素材授权已撤回</div>
-      {% else %}
-      <div class="pig-card__media-placeholder">素材文件暂时不可用<br>业务数据仍然安全保留</div>
+      {% elif not composite_media|default(false) %}
+      <div class="pig-card__media-placeholder">素材文件暂时不可用</div>
       {% endif %}
     </section>
 
     <section class="pig-card__detail">
       <div class="pill-row" style="margin-bottom: 16px">
-        <span class="pill pill--strong">#{{ view.short_code }}</span>
+        {% if view.edition_code %}<span class="pill pill--gold" style="font-weight:900;font-size:21px">本群收藏号 {{ view.edition_code }}</span>
+        {% else %}<span class="pill pill--strong result-code">#{{ view.short_code }}</span>{% endif %}
+        {% if view.is_favorite %}<span class="pill pill--gold">已收藏保护</span>{% endif %}
         {% if view.activity_label %}<span class="pill pill--mint">{{ view.activity_label }} · 已保护</span>{% endif %}
-        <span class="pill">{{ view.media_format }}{% if view.is_animated %} · 动态{% endif %}</span>
+        {% if view.is_animated and (media_data_url or composite_media|default(false)) %}<span class="pill">动态</span>{% endif %}
         {% if view.catalog_new %}<span class="pill pill--mint">NEW · 首次收集</span>{% endif %}
         {% if view.body_label %}<span class="pill pill--strong">{{ view.body_label }}</span>{% endif %}
         {% if view.size_record %}<span class="pill pill--blue">体型新纪录</span>{% endif %}
@@ -58,7 +77,6 @@
         {% if view.global_weight_record %}<span class="pill pill--gold">全群重量最高</span>{% endif %}
         {% if view.giant_sighting %}<span class="pill pill--pink">巨物目击留档</span>{% endif %}
       </div>
-      {% if view.achievement_title or view.achievement_badge or view.achievement_badges|reject('equalto', '')|list or view.achievement_badge_capacity == 3 %}<div class="result-cosmetics">{{ cosmetic_plate(view.achievement_title) }}{{ cosmetic_badges(view.achievement_badges, view.achievement_badge, view.achievement_badge_capacity) }}</div>{% endif %}
       {% if view.display_tags and view.media_visible %}
       <div class="asset-display-tags" aria-label="猪猪主题标签">
         {% for tag in view.display_tags %}<span class="asset-display-tag">{{ tag }}</span>{% endfor %}
@@ -86,13 +104,13 @@
       </div>
       {% if view.body_label %}
       <div class="pig-card__body-note">
-        <strong>{{ view.body_label }} · {{ "%.1f"|format(view.giant_score) }} 分</strong>
+        <strong>{{ view.body_label }}{% if view.body_label != "奇镜小体型" %} · {{ "%.1f"|format(view.giant_score) }} 分{% endif %}</strong>
         <span>{{ view.body_description }}</span>
       </div>
       {% endif %}
       <p class="pig-card__description" style="font-size: {% if view.description|length > 350 %}13{% elif view.description|length > 250 %}14{% elif view.description|length > 160 %}15{% elif view.description|length > 115 %}16{% elif view.description|length > 80 %}17{% else %}19{% endif %}px;line-height:{% if view.description|length > 160 %}1.45{% else %}1.55{% endif %}">{{ view.description }}</p>
       {% if view.tutorial_text %}
-      <p class="pig-card__tutorial" style="margin-top:10px;padding:8px 12px;background:rgba(255,105,180,0.12);border-radius:8px;color:#c2185b;font-size:14px;font-weight:600">{{ view.tutorial_text }}</p>
+      <p class="pig-card__tutorial" style="margin-top:10px;padding:8px 12px;border-radius:8px;font-weight:600;{% if view.mirror_series == 'mirror:alice' %}background:#dcf7ff;color:#144582;font-size:17px{% else %}background:rgba(255,105,180,0.12);color:#c2185b;font-size:14px{% endif %}">{{ view.tutorial_text }}</p>
       {% endif %}
       <p class="pig-card__subline">
         {% if view.collection_name %}{{ view.collection_name }}{% if view.character_name %} · {{ view.character_name }}{% endif %} · {% endif %}
@@ -100,7 +118,8 @@
       </p>
     </section>
 
-    <section class="pig-card__receipt">
+    {% if view.achievement_title or view.achievement_badge or view.achievement_badges|reject('equalto', '')|list or view.achievement_badge_capacity == 3 %}<div class="result-cosmetics achievement-strip result-stage-shelf">{{ cosmetic_plate(view.achievement_title) }}{{ cosmetic_badges(view.achievement_badges, view.achievement_badge, view.achievement_badge_capacity) }}</div>{% endif %}
+    <section class="pig-card__receipt"{% if outfit and view.coin_reward is none %} style="grid-template-columns:1.2fr 1fr 1.2fr"{% endif %}>
       {% if view.coin_reward is not none %}
       <div class="pig-card__receipt-item">
         <span>本次奖励</span>
@@ -111,7 +130,7 @@
         {% if view.player_level is not none %}
         <span>等级阶段</span>
         <strong>Lv.{{ view.player_level }} · {{ view.level_title }}</strong>
-        <small>+{{ view.experience_reward }} EXP · {{ view.total_experience }}/{{ view.next_level_experience }}</small>
+        <small>+{{ view.experience_reward }} EXP · {% if view.next_level_experience is none %}已满级{% else %}{{ view.total_experience }}/{{ view.next_level_experience }}{% endif %}</small>
         <div class="receipt-level-progress" aria-label="等级进度">
           <i style="width: {{ "%.2f"|format(view.level_progress_percent) }}%"></i>
         </div>
@@ -125,8 +144,9 @@
         <strong>{{ view.coin_balance }} 猪币</strong>
       </div>
       <div class="pig-card__receipt-item">
-        <span>本时段 / 道具</span>
-        <strong>{{ view.daily_count }}/{{ view.daily_limit }} · {{ (view.item_name ~ "（剩 " ~ view.item_remaining_uses ~ " 次）") if view.item_name else "无" }}</strong>
+        <span>本时段已用</span>
+        <strong>{{ view.daily_count }}/{{ view.daily_limit }} 次</strong>
+        {% if view.item_name %}<small>{{ view.item_name }} · 剩 {{ view.item_remaining_uses }} 次</small>{% endif %}
         {% if view.quota_exempt_catch %}<small>六星菜专属次数 · 本次未扣正常额度</small>{% endif %}
       </div>
       {% if view.probability_line %}
@@ -138,9 +158,26 @@
       {% endif %}
       {% else %}
       <div class="pig-card__receipt-item">
-        <span>实例编号</span>
-        <strong>{{ view.display_name }}#{{ view.short_code }}</strong>
+        <span>{{ '收藏号' if view.edition_code else '实例编号' }}</span>
+        <strong{% if outfit %} style="font-size:24px"{% endif %}>{{ view.display_name }}#{{ view.edition_code or view.short_code }}</strong>
       </div>
+      {% if outfit %}
+      <div class="pig-card__receipt-item">
+        <span>专属主题</span><strong>{{ outfit.theme }}</strong>
+      </div>
+      <div class="pig-card__receipt-item">
+        <span>套装成就</span><strong style="font-size:26px">{{ outfit.achievement }}</strong>
+      </div>
+      {% elif main_sp.stage_band|default('') %}
+      <div class="pig-card__receipt-item">
+        <span>首获者本团巡演</span>
+        <strong>粉丝、猪币 +10%</strong>
+      </div>
+      <div class="pig-card__receipt-item">
+        <span>套装成就</span>
+        <strong>{{ main_sp.stage_achievement }}</strong>
+      </div>
+      {% else %}
       <div class="pig-card__receipt-item">
         <span>体型纪录</span>
         <strong>{{ "本群纪录" if view.size_record else "未持有" }}</strong>
@@ -149,17 +186,86 @@
         <span>重量纪录</span>
         <strong>{{ "本群纪录" if view.weight_record else "未持有" }}</strong>
       </div>
+      {% endif %}
+      {% if not outfit %}
       <div class="pig-card__receipt-item">
         <span>素材状态</span>
-        <strong>{{ "可见" if media_data_url else ("授权已撤回" if not view.media_visible else "文件暂缺") }}</strong>
+        <strong>{{ "可见" if media_data_url or composite_media|default(false) else ("授权已撤回" if not view.media_visible else "文件暂缺") }}</strong>
       </div>
       {% endif %}
+      {% endif %}
+      {% if view.mirror_cost|default('') %}<div class="result-audit" style="color:#266759"><span>奇镜线索</span><p>{{ view.mirror_cost }}</p></div>{% endif %}
       {% if view.effect_summaries %}<div class="result-audit"><span>本次加成与剩余次数</span><p>{{ view.effect_summaries | join("；") }}</p></div>{% endif %}
       {% if view.excluded_summaries %}<div class="result-audit result-audit--muted"><span>互斥未叠加</span><p>{{ view.excluded_summaries | join("；") }}</p></div>{% endif %}
     </section>
 
+    {% if outfit %}
+    <section class="mirror-wardrobe" style="--live:{{ outfit.color }}" data-mirror-outfit="{{ mirror_id }}">
+      <div class="mirror-wardrobe__copy">
+        <h2>{{ outfit.theme if view.coin_reward is not none else '专属装扮' }}　·　{{ outfit.frame }}</h2>
+        <p>亲自抓到或收到猪管赠礼后，可换上这套装扮。</p>
+        <b>/佩戴成就 {{ outfit.pig }}</b>
+        <b>/成就徽章 1 {{ outfit.badge }}　只换铭牌</b>
+        <b>/设置展示 猪猪 {{ outfit.pig }}{% if view.edition_code %}#{{ view.edition_code }}{% endif %}</b>
+      </div>
+      <div class="mirror-wardrobe__plates">
+        {{ cosmetic_plate('title-mirror-' ~ mirror_id) }}{{ cosmetic_plate('badge-mirror-' ~ mirror_id) }}
+      </div>
+      <div class="mirror-wardrobe__modes">切换背景　<b>/主题背景 经典</b>　<b>/主题背景 舞台</b>　<b>/主题背景 自动</b></div>
+    </section>
+    {% endif %}
+    {% set mirror = view.mirror_bonus|default(none) %}
+    {% if mirror %}
+    {% set extra_set = mirror_sets.get(mirror.key) %}
+    {% if extra_set %}
+    {% set drop = cosmetic_detail('frame-mirror-' ~ mirror.key, kind='frame') %}
+    <section class="sp-encore mirror-drop" data-mirror-bonus="{{ mirror.key }}" style="--live:{{ mirror.color }};--live-sky:url('{{ drop.stage_data_url }}');--live-border:url('{{ drop.frame_data_url }}')">
+    {% else %}
+    <section class="sp-encore mirror-drop" style="--live:{{ mirror.color }};--live-sky:none;--live-border:none;background:linear-gradient(114deg,color-mix(in srgb,var(--live) 19%,white),#fff 55%,color-mix(in srgb,var(--live) 9%,white));box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--live) 44%,white);border-radius:28px">
+    {% endif %}
+      <div class="sp-encore__stage">
+        {% if mirror.image_data_url %}<img src="{{ mirror.image_data_url }}" alt="{{ mirror.name }}">
+        {% else %}<span>{{ mirror.name }}<br>已收入背包</span>{% endif %}
+      </div>
+      <div class="sp-encore__body">
+        <div class="sp-encore__line"><strong>奇镜来客 · 收藏号 {{ mirror.edition_code }}</strong><span>★★★★★★</span></div>
+        <h2 style="color:var(--live)">{{ mirror.name }}</h2>
+        {% if mirror.key == 'clock' %}<p style="font-size:26px;font-weight:800;color:var(--live)">「现在是 9：47！」</p>{% endif %}
+        <p style="font-size:22px;line-height:1.45">{{ mirror.description }}</p>
+        <p>已收藏保护　{% if mirror.used_clue %}{{ mirror.clue }} −1 · 剩余 {{ mirror.left }} 件{% else %}自然邂逅{% endif %}</p>
+        {% if extra_set %}
+        <p><b>{{ '首次解锁' if mirror.first|default(false) else '专属套装' }} · {{ extra_set.theme }}　{{ extra_set.frame }}</b></p>
+        <div class="sp-encore__awards">{{ cosmetic_plate('title-mirror-' ~ mirror.key) }}{{ cosmetic_plate('badge-mirror-' ~ mirror.key) }}</div>
+        <div class="sp-encore__wear"><b>/佩戴成就 {{ mirror.name }}</b><b>/展示猪猪 {{ mirror.name }}#{{ mirror.edition_code }}</b></div>
+        <p>切换背景　/主题背景 经典　·　/主题背景 舞台　·　/主题背景 自动</p>
+        {% else %}
+        <div class="sp-encore__wear"><b>/展示猪猪 {{ mirror.name }}#{{ mirror.edition_code }}</b></div>
+        {% endif %}
+      </div>
+    </section>
+    {% endif %}
+    {% if bonus %}
+    {% set extra = cosmetic_detail('frame-sp-' ~ bonus.band, kind='frame') %}
+    {% if extra.stage_band|default('') %}
+    <section class="sp-encore" data-sp-bonus="{{ extra.stage_band }}" style="--live:{{ extra.color }};--live-sky:url('{{ extra.stage_data_url }}');--live-border:url('{{ extra.frame_data_url }}')">
+      <div class="sp-encore__stage">
+        {% if bonus.image_data_url %}<img src="{{ bonus.image_data_url }}" alt="{{ bonus.name }}">
+        {% else %}<span>{{ bonus.name }}<br>已收入背包</span>{% endif %}
+      </div>
+      <div class="sp-encore__body">
+        <div class="sp-encore__line"><strong>乐队安可{% if bonus.edition_code|default('') %} · 收藏号 {{ bonus.edition_code }}{% else %} · 额外收获{% endif %}</strong><span>★★★★★★</span></div>
+        <h2>{{ bonus.name }}{% if not bonus.edition_code|default('') %}<small>#{{ bonus.short_code }}</small>{% endif %}</h2>
+        <p>{{ '首次解锁' if bonus.first else '已拥有套装' }} · {{ bonus.achievement }}　{{ bonus.frame }}边框与背景</p>
+        <div class="sp-encore__awards">{{ cosmetic_plate('title-sp-' ~ bonus.band) }}{{ cosmetic_plate('badge-sp-' ~ bonus.band) }}</div>
+        {% if bonus.effect|default('') %}<p>{{ bonus.effect }}</p>{% endif %}
+        {% if bonus.dessert|default('') %}<p class="sp-encore__gift">首获赠礼 · 藏品美食「{{ bonus.dessert }}」 ×1 已放入美食背包</p>{% endif %}
+        <div class="sp-encore__wear"><b>/佩戴成就 {{ bonus.achievement }}</b><span>邂逅还剩 {{ bonus.remaining }} 次</span></div>
+      </div>
+    </section>
+    {% endif %}
+    {% endif %}
     <footer class="game-footer" style="position:absolute;left:0;right:0;bottom:0">
-      <span>名称与短编号共同定位这只猪猪</span>
+      <span>{% if view.edition_code %}/展示猪猪 {{ view.display_name }}#{{ view.edition_code }}{% else %}名称与短编号共同定位这只猪猪{% endif %}</span>
       <strong>{{ view.mode_label }}</strong>
     </footer>
   </main>

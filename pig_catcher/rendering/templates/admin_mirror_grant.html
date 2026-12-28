@@ -1,0 +1,132 @@
+<!doctype html>
+{% set outfit = outfits.get(lead.key) %}
+{% set colors = {'mist':'#248675','storm':'#7653BF'} %}
+{% set backdrop = decorations.frame %}
+{% set code = lead.name ~ '#' ~ lead.edition %}
+{% set phrases = {'clock': '现在是 9：47！', 'storm': '雷声一响，水晶就亮了。', 'mist': '一场晨雾，长出两片新芽。', 'alice': '冒险进度已保存。'} %}
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    :root{--font-family:{{ font_family }};--tone:{{ outfit.color if outfit else colors.get(lead.key, '#3267D9') }};
+      --ink:color-mix(in srgb,var(--tone) 36%,#13182f);--accent:color-mix(in srgb,var(--tone) 75%,#101932);
+      --pale:color-mix(in srgb,var(--tone) 8%,white);--rule:color-mix(in srgb,var(--tone) 21%,white)}
+    {{ theme_css | safe }}
+    .mirror-gift{width:1128px;background:#fff;color:var(--ink);font-size:30px;line-height:1.35}
+    .mirror-gift h1,.mirror-gift p,.mirror-gift h2,.mirror-gift h3,.mirror-gift figure{margin:0}
+    .mirror-gift header{isolation:isolate;position:relative;display:flex;flex-direction:column;justify-content:center;gap:12px;
+      padding:32px 32px 32px 520px;min-height:512px;color:white;
+      background:radial-gradient(ellipse at 25% 25%,var(--tone),transparent 65%),linear-gradient(125deg,var(--tone),var(--ink) 84%)}
+    .mirror-gift header::before{content:"";position:absolute;inset:0;z-index:-1;opacity:.68;
+      {% if backdrop %}background:url('{{ backdrop }}') center / cover no-repeat;
+      {% else %}background:radial-gradient(#fff6 2px,transparent 3px) center / 30px 30px;{% endif %}}
+    .mirror-gift header::after{content:"";position:absolute;inset:12px;border:2px solid #fff5;z-index:-1;
+      background:linear-gradient(90deg,transparent 35%,#11173344 85%)}
+    .mirror-gift .portrait{position:absolute;display:grid;place-items:center;background:white;color:var(--accent);
+      outline:3px solid #ffecae;outline-offset:6px;box-shadow:0 12px 22px #1415375c}
+    .mirror-gift .portrait img{width:100%;height:100%;object-fit:contain}
+    .mirror-gift .ribbon,.mirror-gift .serial,.mirror-gift .gift,.mirror-gift .owner,.mirror-gift .award-head,
+    .mirror-gift .more h3{display:flex;align-items:center;gap:20px}
+    .mirror-gift .ribbon{font-size:28px;font-weight:700;letter-spacing:3px;color:#fff7db}
+    .mirror-gift .stars{letter-spacing:4px;color:#ffdd6b;font-size:32px}
+    .mirror-gift h1{color:#fff;font-size:76px;line-height:1.18;letter-spacing:3px;text-shadow:0 4px 12px #14163255}
+    .mirror-gift code{font:700 1.18em Consolas,monospace;letter-spacing:1px}
+    .mirror-gift .serial{font-size:33px;gap:16px}
+    .mirror-gift .tag{display:inline-block;font-size:25px;line-height:1.4;border:2px solid currentColor;
+      border-radius:8px;font-weight:700;letter-spacing:0;padding:3px 12px}
+    .mirror-gift .first{background:#ffe391;color:#784016;border-color:#fff1c6}
+    .mirror-gift .gift{padding:12px 18px;background:#11163566;border:1px solid #ffffff66;border-radius:18px;margin-top:10px}
+    .mirror-gift .gift img{width:104px;height:104px;object-fit:contain;background:white;border-radius:12px}
+    .mirror-gift .gift p{font-size:27px;color:#ffefbb}
+    .mirror-gift .gift strong{font-size:32px}
+    .mirror-gift .line{margin-top:18px;font-size:32px;color:#ffefbb}
+    .mirror-gift .owner{background:var(--pale);border-bottom:2px solid var(--rule);padding:19px 40px;justify-content:space-between}
+    .mirror-gift .owner b{overflow-wrap:anywhere}
+    .mirror-gift .owner span{white-space:nowrap;font-weight:700;color:var(--accent)}
+    .mirror-gift .more{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin:28px 36px 0}
+    .mirror-gift .more article{background:linear-gradient(180deg,#fff 42%,color-mix(in srgb,var(--sub) 9%,white));
+      text-align:center;border:2px solid color-mix(in srgb,var(--sub) 26%,white);border-radius:18px;padding:12px 8px 18px}
+    .mirror-gift .more img,.mirror-gift .missing{display:block;width:218px;height:218px;margin:0 auto 8px;object-fit:contain}
+    .mirror-gift .more h3{justify-content:center;gap:12px;font-size:34px}
+    .mirror-gift .more .tag{font-size:22px;padding:2px 8px}
+    .mirror-gift .more p{font-size:27px;margin:5px 0}
+    .mirror-gift .more strong{font-size:26px;color:color-mix(in srgb,var(--sub) 78%,#141738)}
+    .mirror-gift .more + footer{margin-top:28px}
+    .mirror-gift .awards{padding:30px 40px 24px}
+    .mirror-gift .award-head{justify-content:space-between;flex-wrap:wrap;gap:8px}
+    .mirror-gift .award-head h2{font-size:34px}
+    .mirror-gift .award-head span{font-size:27px;color:var(--accent)}
+    .mirror-gift .plates{display:grid;grid-template-columns:1fr 1fr;gap:32px;margin:15px 0 0}
+    .mirror-gift figure{display:grid;place-items:center;color:var(--accent);font-size:26px}
+    .mirror-gift figure img{display:block;object-fit:contain;width:100%;height:160px}
+    .mirror-gift footer{display:block;color:var(--ink);padding:22px 40px 28px;background:var(--pale);border-top:2px solid var(--rule)}
+    .mirror-gift .guide{display:grid;grid-template-columns:154px 1fr;column-gap:16px;row-gap:11px;align-items:baseline}
+    .mirror-gift .guide span{color:var(--accent);font-weight:700;font-size:29px}
+    .mirror-gift .guide b{font-size:34px}
+    .mirror-gift .themes{display:flex;justify-content:space-between;flex-wrap:wrap;margin-top:18px;
+      padding-top:16px;border-top:2px dashed var(--rule);font-weight:700;font-size:28px;color:var(--accent)}
+  </style>
+</head>
+<body>
+<main class="mirror-gift" data-pig-catcher-root data-render-ready="true">
+  <header data-mirror="{{ lead.key }}">
+    <div class="portrait" data-stage="{{ lead.key }}"
+         style="left:{{ slot.x }}px;top:{{ slot.y }}px;width:{{ slot.width }}px;height:{{ slot.height }}px">
+      {% if previews.get(lead.key) %}<img src="{{ previews[lead.key] }}" alt="{{ lead.name }}">{% else %}立绘暂缺{% endif %}
+    </div>
+    <div class="ribbon">猪管赠礼 · 奇镜<span class="stars">★★★★★★</span></div>
+    <h1>{{ lead.name }}</h1>
+    <div class="serial">收藏号 <code>{{ lead.edition }}</code>
+      <span class="tag{{ ' first' if lead.first else '' }}">{{ '首次获得' if lead.first else '再次获得' }}</span>
+    </div>
+    {% if lead.dessert_code %}
+    <div class="gift">
+      {% if previews.get("dish") %}<img src="{{ previews.dish }}" alt="{{ dish_name }}">{% endif %}
+      <div><strong>附赠 {{ dish_name }}</strong><p>藏品美食 <code>#{{ lead.dessert_code }}</code></p></div>
+    </div>
+    {% else %}<p class="line">{{ phrases.get(lead.key, '') }}</p>{% endif %}
+  </header>
+  <section class="owner"><b>送给 <bdi>{{ player }}</bdi></b><span>{{ 1 + others|length }} 只奇镜猪 · 已收藏</span></section>
+  {% if others %}
+  <section class="more">
+    {% for row in others %}
+    {% set other = outfits.get(row.key) %}
+    <article data-mirror="{{ row.key }}" style="--sub:{{ other.color if other else colors.get(row.key, '#3267D9') }}">
+      {% if previews.get(row.key) %}<img src="{{ previews[row.key] }}" alt="{{ row.name }}">{% else %}<div class="missing">立绘暂缺</div>{% endif %}
+      <h3>{{ row.name }} <span class="tag{{ ' first' if row.first else '' }}">{{ '首次获得' if row.first else '再次获得' }}</span></h3>
+      <p>收藏号 <code>{{ row.edition }}</code></p>
+      <strong>{{ '/佩戴成就' if other else '/展示猪猪' }} {{ row.name }}</strong>
+    </article>
+    {% endfor %}
+  </section>
+  {% endif %}
+  {% if outfit %}
+  <section class="awards">
+    <div class="award-head">
+      <h2>{{ '解锁成就' if lead.first else '专属成就' }} · {{ outfit.achievement }}</h2>
+      <span>{{ outfit.frame }} · {{ outfit.theme }}</span>
+    </div>
+    <div class="plates">
+      {% for kind,label,name in [('title','称号',outfit.title),('badge','铭牌',outfit.badge)] %}
+      {% set art = decorations[kind] %}
+      <figure>
+        {% if art %}<img src="{{ art }}" alt="{{ name }}">{% endif %}
+        <figcaption>{{ label }} · {{ name }}</figcaption>
+      </figure>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+  <footer>
+    <div class="guide">
+      <span>重播登场</span><b>/展示猪猪 {{ code }}</b>
+      <span>放上主页</span><b>/设置展示 猪猪 {{ code }}</b>
+      {% if outfit %}<span>整套佩戴</span><b>/佩戴成就 {{ outfit.pig }}</b>{% endif %}
+    </div>
+    {% if wearable %}
+    <div class="themes"><span>/主题背景 经典</span><span>/主题背景 舞台</span><span>/主题背景 自动</span><span>/取消佩戴成就</span></div>
+    {% endif %}
+  </footer>
+</main>
+</body>
+</html>

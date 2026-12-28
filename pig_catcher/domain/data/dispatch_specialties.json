@@ -294,6 +294,46 @@
       "机械",
       "研究"
     ],
+    "pig-bandori-millsage-hotaru": [
+      "音乐器材",
+      "后勤"
+    ],
+    "pig-bandori-millsage-natsume": [
+      "音乐器材",
+      "灵巧"
+    ],
+    "pig-bandori-millsage-nagi": [
+      "音乐器材",
+      "研究"
+    ],
+    "pig-bandori-millsage-mahoro": [
+      "音乐器材",
+      "交涉"
+    ],
+    "pig-bandori-millsage-houka": [
+      "音乐器材",
+      "灵巧"
+    ],
+    "pig-bandori-ikka-dumb-rock-raika": [
+      "音乐器材",
+      "探路"
+    ],
+    "pig-bandori-ikka-dumb-rock-miku": [
+      "音乐器材",
+      "后勤"
+    ],
+    "pig-bandori-ikka-dumb-rock-yomogi": [
+      "音乐器材",
+      "研究"
+    ],
+    "pig-bandori-ikka-dumb-rock-chieri": [
+      "音乐器材",
+      "交涉"
+    ],
+    "pig-bandori-ikka-dumb-rock-shizuku": [
+      "音乐器材",
+      "灵巧"
+    ],
     "pig-bandori-saya-bread-drum": [
       "音乐器材",
       "后勤"
@@ -938,6 +978,7 @@
       "搜寻",
       "灵巧"
     ],
+    "pig-christmas-2026-santa": ["后勤", "探路"],
     "pig-midautumn-2026-lantern": [
       "探路",
       "搜寻"

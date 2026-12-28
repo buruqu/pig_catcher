@@ -14,19 +14,24 @@ from typing import Any
 from ...domain.dispatch import (
     BLOCK_MS,
     DISPATCH_VERSION,
+    DUPLICATE_SOUVENIR_COINS,
     MATERIAL_SCALE,
     REGIONS_BY_ID,
+    RETIRED_TOOL_PRICES,
     DispatchError,
     block_yield,
     encounter_options,
     exploration_step,
+    option_coins,
     proficiency,
     random_at,
     specialties,
+    travel_coins,
 )
 from ...domain.display import display_tags_from_json
 from ..database import DatabaseSession
-from .materials import MaterialRepository
+from .economy import EconomyRepository
+from .mirror_clues import credit_return_clue, return_clue
 
 
 def encode(value: Any) -> str:
@@ -46,7 +51,7 @@ def iso_ms(value: int) -> str:
 
 class DispatchRepository:
     def __init__(self) -> None:
-        self.materials = MaterialRepository()
+        self.economy = EconomyRepository()
 
     async def profile(self, session: DatabaseSession, player_id: str) -> dict[str, Any]:
         await session.execute("INSERT OR IGNORE INTO dispatch_profiles(player_id) VALUES(?)", (player_id,))
@@ -79,7 +84,7 @@ class DispatchRepository:
 
     async def member(self, session: DatabaseSession, player_id: str, pig_id: str) -> dict[str, Any]:
         row = await session.fetch_one(
-            """SELECT p.*,t.length_min,t.length_max,t.weight_min,t.weight_max,t.image_relpath,
+            """SELECT p.*,ed.edition_number,t.length_min,t.length_max,t.weight_min,t.weight_max,t.image_relpath,
             t.alternate_image_relpath,t.scope_type,t.display_tags_json,
             COALESCE(d.hours,0) AS dispatch_hours,o.purpose AS busy_purpose,o.activity_id,
             CASE WHEN t.scope_type='common' THEN 1 ELSE EXISTS(
@@ -88,6 +93,7 @@ class DispatchRepository:
             FROM pig_instances p JOIN pig_templates t ON t.template_id=p.template_id
             LEFT JOIN dispatch_proficiency d ON d.pig_instance_id=p.pig_instance_id
             LEFT JOIN asset_occupancies o ON o.pig_instance_id=p.pig_instance_id
+            LEFT JOIN pig_editions ed ON ed.pig_instance_id=p.pig_instance_id AND ed.scope_id=p.scope_id
             WHERE p.pig_instance_id=? AND p.owner_player_id=?""",
             (pig_id, player_id),
         )
@@ -101,6 +107,7 @@ class DispatchRepository:
             "template_id": row["template_id"],
             "name": row["display_name_snapshot"],
             "short_code": row["short_code"],
+            "edition_code": f"{row['edition_number']:08d}" if row["edition_number"] else "",
             "rarity": row["rarity"],
             "official_value": row["official_value"],
             "size_value": row["size_value"],
@@ -111,8 +118,7 @@ class DispatchRepository:
             "size_q": float(row["size_percentile"]),
             "weight_q": float(row["weight_percentile"]),
             "tags": list(specialties(row["template_id"])),
-            "display_tags": list(display_tags_from_json(row["display_tags_json"]))
-            if row["media_visible"] else [],
+            "display_tags": list(display_tags_from_json(row["display_tags_json"])) if row["media_visible"] else [],
             "proficiency": proficiency(row["dispatch_hours"]),
             "hours": row["dispatch_hours"],
             "favorite": bool(row["is_favorite"]),
@@ -154,7 +160,7 @@ class DispatchRepository:
         due = []
         for trip in trips:
             snapshot = json.loads(trip["snapshot_json"])
-            if snapshot["definition_version"] != DISPATCH_VERSION:
+            if snapshot["definition_version"] not in (1, DISPATCH_VERSION):
                 raise DispatchError("旅行规则版本无法识别，已保留原旅程等待维护。")
             state = json.loads(trip["progress_json"])
             states[trip["trip_id"]] = state
@@ -199,6 +205,7 @@ class DispatchRepository:
                     camera=snapshot["tool_id"] == "souvenir-camera",
                     known=known,
                     count=2 if use_compass else 1,
+                    version=snapshot["definition_version"],
                 )
                 state["events"].append({"block": block, "at_ms": end_ms, "forced": forced, "options": options})
                 if use_compass:
@@ -260,33 +267,44 @@ class DispatchRepository:
         self,
         session: DatabaseSession,
         trip: dict[str, Any],
-        material: str,
-        units: int,
+        coins: int,
         kind: str,
         suffix: str,
         now: str,
     ) -> dict[str, Any]:
-        key = f"dispatch:{trip['trip_id']}:{suffix}:{material}"
-        await self.materials.change(
-            session,
-            player_id=trip["player_id"],
-            scope_id=trip["scope_id"],
-            material_id=material,
-            delta_units=units,
-            source_kind=kind,
-            source_id=trip["trip_id"],
-            entry_key=key,
-            now=now,
+        if coins <= 0:
+            raise DispatchError("旅行奖励数量异常，未结算。")
+        key = f"dispatch:{trip['trip_id']}:{suffix}"
+        label = {
+            "dispatch-return": "猪猪派遣返程",
+            "dispatch-encounter": "派遣奇遇",
+            "dispatch-souvenir-duplicate": "重复纪念品",
+            "material-retirement": "旧旅行器具折算",
+        }[kind]
+        previous = await session.fetch_one(
+            "SELECT player_id,scope_id,amount,reason_code FROM currency_ledger WHERE idempotency_key=?",
+            (key,),
         )
-        ledger = await session.fetch_one("SELECT balance_units FROM material_ledger WHERE entry_key=?", (key,))
-        assert ledger is not None
-        after = int(ledger[0])
-        return {
-            "material_id": material,
-            "delta_units": units,
-            "whole_delta": after // MATERIAL_SCALE - (after - units) // MATERIAL_SCALE,
-            "source_kind": kind,
-        }
+        if previous is not None:
+            if tuple(previous) != (trip["player_id"], trip["scope_id"], coins, kind):
+                raise DispatchError("旅行收益与原记录不一致，未重复发奖。")
+        else:
+            balance = await self.economy.apply_currency_change(
+                session,
+                player_id=trip["player_id"],
+                scope_id=trip["scope_id"],
+                amount=coins,
+                reason_code=kind,
+                reason_text=label,
+                source_object_type="dispatch",
+                source_object_id=trip["trip_id"],
+                ledger_entry_id=hashlib.sha256(key.encode()).hexdigest(),
+                idempotency_key=key,
+                now=now,
+            )
+            if balance is None:
+                raise DispatchError("未找到对应群的玩家，旅行收益未入账。")
+        return {"coins": coins, "name": label, "source_kind": kind}
 
     async def award_event(
         self,
@@ -298,22 +316,25 @@ class DispatchRepository:
         at_ms: int,
         credited_ms: int | None = None,
     ) -> list[dict[str, Any]]:
+        # 先核对同一事件的事实，避免重放首次获得的纪念品时被误当作第二件，或重复发器具。
+        existing = await session.fetch_one(
+            """SELECT scope_id,payload_json FROM activity_facts WHERE player_id=? AND source_type='dispatch'
+            AND source_id=? AND subevent_id=?""",
+            (trip["player_id"], trip["trip_id"], suffix),
+        )
+        if existing is not None:
+            payload = json.loads(existing["payload_json"])
+            if existing["scope_id"] != trip["scope_id"] or payload.get("option") != option:
+                raise DispatchError("奇遇收获与原记录不一致，未重复发奖。")
+            return payload["rewards"]
         rows = []
-        # 奇遇发生于途中，材料到返程/召回才可用；不要把实际入库倒记到途中。
+        # 奇遇发生于途中，收益到返程/召回才可用；不要把实际入库倒记到途中。
         credited_ms = at_ms if credited_ms is None else credited_ms
         now = iso_ms(credited_ms)
-        if option["kind"] in ("materials", "notes"):
-            rows.append(
-                await self.credit(
-                    session,
-                    trip,
-                    option["material_id"],
-                    option["quantity"] * MATERIAL_SCALE,
-                    "dispatch-encounter",
-                    suffix,
-                    now,
-                )
-            )
+        coins = option_coins(option)
+        if coins:
+            kind = "material-retirement" if option.get("tool_id") in RETIRED_TOOL_PRICES else "dispatch-encounter"
+            rows.append(await self.credit(session, trip, coins, kind, suffix, now))
         elif option["kind"] == "souvenir":
             inserted = await session.execute(
                 "INSERT OR IGNORE INTO dispatch_souvenirs VALUES(?,?,?,?)",
@@ -324,8 +345,7 @@ class DispatchRepository:
                     await self.credit(
                         session,
                         trip,
-                        "travel-supplies",
-                        2 * MATERIAL_SCALE,
+                        DUPLICATE_SOUVENIR_COINS,
                         "dispatch-souvenir-duplicate",
                         suffix,
                         now,
@@ -333,7 +353,7 @@ class DispatchRepository:
                 )
             else:
                 rows.append({"souvenir_id": option["souvenir_id"], "name": option["name"], "whole_delta": 1})
-        elif option["kind"] == "recipe":
+        elif option["kind"] in ("recipe", "tool"):
             await session.execute(
                 """INSERT INTO dispatch_tools VALUES(?,?,1) ON CONFLICT(player_id,tool_id)
                 DO UPDATE SET quantity=quantity+1""",
@@ -366,36 +386,13 @@ class DispatchRepository:
         region = REGIONS_BY_ID[snapshot["region_id"]]
         now = iso_ms(now_ms)
         rewards: list[dict[str, Any]] = []
-        base_main, base_supply = block_yield(len(snapshot["members"]), 0)
-        base_main *= trip["processed_blocks"]
-        base_supply *= trip["processed_blocks"]
-        for kind, main, general in (
-            ("base", base_main, base_supply),
-            ("bonus", state["primary_units"] - base_main, state["supply_units"] - base_supply),
-        ):
-            amounts = {region.material: main}
-            amounts["travel-supplies"] = amounts.get("travel-supplies", 0) + general
-            for material, units in amounts.items():
-                if units:
-                    rewards.append(await self.credit(session, trip, material, units, f"dispatch-{kind}", kind, now))
-        if snapshot["tool_id"] == "region-map" and state["supply_units"]:
-            amount = min(4 * MATERIAL_SCALE, state["supply_units"])
-            rewards.append(
-                await self.credit(
-                    session, trip, "travel-supplies", -amount, "dispatch-tool-conversion", "map-debit", now
-                )
-            )
-            rewards.append(
-                await self.credit(
-                    session,
-                    trip,
-                    snapshot["tool_options"]["target"],
-                    amount,
-                    "dispatch-tool-conversion",
-                    "map-credit",
-                    now,
-                )
-            )
+        total = travel_coins(state["primary_units"], state["supply_units"])
+        if total:
+            rewards.append(await self.credit(session, trip, total, "dispatch-return", "return", now))
+        # 旧在途器具已经从背包扣掉，未计入切换批次的库存折币。
+        retired_price = RETIRED_TOOL_PRICES.get(snapshot["tool_id"])
+        if retired_price:
+            rewards.append(await self.credit(session, trip, retired_price, "material-retirement", "retired", now))
         for event in state["events"]:
             suffix = f"event:{event['block']}"
             if len(event["options"]) == 2:
@@ -415,42 +412,16 @@ class DispatchRepository:
                     credited_ms=now_ms,
                 )
                 rewards.extend(event["rewards"])
-        if snapshot["tool_id"] == "sorting-box":
-            options = snapshot["tool_options"]
-            balance = await self.materials.balances(session, trip["player_id"])
-            quantity = max(0, balance.get(options["source"], 0) - options["keep"]) // 3
-            if quantity:
-                rewards.append(
-                    await self.credit(
-                        session,
-                        trip,
-                        options["source"],
-                        -3 * quantity * MATERIAL_SCALE,
-                        "dispatch-tool-conversion",
-                        "sort-debit",
-                        now,
-                    )
-                )
-                rewards.append(
-                    await self.credit(
-                        session,
-                        trip,
-                        options["target"],
-                        quantity * MATERIAL_SCALE,
-                        "dispatch-tool-conversion",
-                        "sort-credit",
-                        now,
-                    )
-                )
         hours = trip["processed_blocks"] * 4
         if not recalled and hours >= 4:
             for usage in snapshot.get("coupon_uses", []):
                 if usage["ticket_id"] == "dispatch-luggage":
-                    rewards.append(
-                        await self.credit(
-                            session, trip, region.material, 3 * MATERIAL_SCALE, "achievement-coupon", "luggage", now
-                        )
-                    )
+                    state["luggage_card"] = {
+                        "title": f"{region.name} · 旅行纪念卡",
+                        "text": region.story,
+                        "members": "、".join(m["name"] for m in snapshot["members"]),
+                        "visual_only": True,
+                    }
                 elif usage["ticket_id"] == "dispatch-story":
                     state["achievement_story"] = {
                         "title": "口袋里的第六张明信片",
@@ -470,15 +441,33 @@ class DispatchRepository:
                 DO UPDATE SET hours=hours+excluded.hours,normal_hours=normal_hours+excluded.normal_hours""",
                 (trip["player_id"], member["pig_instance_id"], hours, 0 if recalled else hours),
             )
+        clue = None
+        if not recalled and snapshot.get("mirror_key") and hours == snapshot["hours"]:
+            clue = await return_clue(
+                session,
+                scope_id=trip["scope_id"],
+                player_id=trip["player_id"],
+                key=snapshot["mirror_key"],
+                blocks=trip["processed_blocks"],
+                now=datetime.fromtimestamp(now_ms / 1000, UTC),
+            )
+            rewards.append(clue)
         state["rewards"] = rewards
-        state["balances"] = await self.materials.balances(session, trip["player_id"])
         state["settled_hours"] = hours
         state["recorded_ms"] = recorded_ms if recorded_ms is not None else now_ms
         trip.update(status="recalled" if recalled else "completed", progress_json=encode(state), settled_ms=now_ms)
-        await session.execute(
-            """UPDATE dispatch_trips SET status=?,progress_json=?,settled_ms=?,processed_blocks=? WHERE trip_id=?""",
+        saved = await session.execute(
+            """UPDATE dispatch_trips SET status=?,progress_json=?,settled_ms=?,processed_blocks=?
+               WHERE trip_id=? AND status='traveling'""",
             (trip["status"], trip["progress_json"], now_ms, trip["processed_blocks"], trip["trip_id"]),
         )
+        if saved.rowcount != 1:
+            raise DispatchError("这趟旅行已经结算，不能再次领取。")
+        if clue is not None:
+            await credit_return_clue(
+                session, scope_id=trip["scope_id"], player_id=trip["player_id"], trip_id=trip["trip_id"],
+                reward=clue, settled_ms=now_ms,
+            )
         await session.execute(
             "DELETE FROM asset_occupancies WHERE purpose='dispatch' AND activity_id=?",
             (trip["trip_id"],),
@@ -528,10 +517,12 @@ class DispatchRepository:
         rewards = await self.award_event(
             session, trip, options[selected - 1], suffix=f"choice:{choice_id}", at_ms=now_ms
         )
-        await session.execute(
+        saved = await session.execute(
             "UPDATE dispatch_choices SET selected=?,claimed_at=? WHERE choice_id=? AND selected IS NULL",
             (selected, iso_ms(now_ms), choice_id),
         )
+        if saved.rowcount != 1:
+            raise DispatchError("此奇遇已结算，不会重复获得奖励。")
         return {
             "choice_id": choice_id,
             "selected": selected,

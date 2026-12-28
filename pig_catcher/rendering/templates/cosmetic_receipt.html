@@ -1,18 +1,49 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><style>:root{--font-family:{{ font_family }};}{{ theme_css|safe }}</style></head><body>
 {% from 'feature_components.html' import header, stats, panels, hints %}
-{% from 'cosmetic_components.html' import cosmetic_preview, cosmetic_badges %}
-<main class="game-sheet feature-cosmetics" data-achievement-frame="{{ view.achievement_frame }}" data-pig-catcher-root data-render-ready="true">
+{% from 'cosmetic_components.html' import cosmetic_preview, cosmetic_badges, cosmetic_frame, outfit_style %}
+{% set frame = cosmetic_detail(view.achievement_frame, kind='frame') %}
+{% set scene = frame.concert|default(none) %}
+{% set cover = outfit_cover(frame.stage_band|default('')) %}
+<main class="game-sheet feature-cosmetics{% if cover %} sp-fitting{% endif %}"{% if cover %} style="{{ outfit_style(cover) }}"{% endif %} data-achievement-frame="{{ view.achievement_frame }}" data-pig-catcher-root data-render-ready="true">
 {{ header('collection', 'PiG Dream! · 外观陈列室', view.title, view.player_name, '外观收藏家', 'crown') }}
-{% include 'achievement_strip.html' %}
+{{ cosmetic_frame(frame, classic=classic) }}
 <div class="feature-body">
-{% if view.banner %}<div class="feature-banner">{{ view.banner }}</div>{% endif %}
+{% if scene and not classic %}
+  <section class="encore-room" style="--ink:{{ scene.ink }};--accent:{{ frame.color }};--ice:{{ scene.light }}">
+    <div class="encore-room__marquee">
+      <span>{{ scene.group }}</span><strong>{{ frame.name }}</strong><span>{{ 'SAVE · 01' if frame.stage_band == 'mirror-alice' else scene.theme if frame.stage_band == 'mirror-clock' else '★ ★ ★ ★ ★ ★' }}</span>
+    </div>
+    <div class="encore-room__grid">
+      <div class="encore-room__sleeve">
+        {% if cover %}<div class="sp-fitting__portrait"><img src="{{ cover.portrait }}" alt="{{ scene.group }}"></div>{% endif %}
+        {% if previews.get('__stage_pig__') %}
+        <img src="{{ previews['__stage_pig__'] }}" alt="{{ scene.mascot }}">
+        {% else %}{{ cosmetic_preview(frame) }}{% endif %}
+        <strong>{{ scene.mascot }}</strong>
+      </div>
+      <div class="encore-room__wear">
+        <h2>当前佩戴</h2>
+        {% if view.achievement_title %}{{ cosmetic_preview(view.achievement_title) }}{% endif %}
+        {{ cosmetic_badges(view.achievement_badges, view.achievement_badge, view.achievement_badge_capacity, show_empty=True) }}
+      </div>
+    </div>
+    {% if view.banner %}<p class="encore-room__note">{{ view.banner }}</p>{% endif %}
+  </section>
+{% else %}
+  {% if view.banner %}<div class="feature-banner">{{ view.banner }}</div>{% endif %}
+  {% if view.achievement_title or view.achievement_frame or view.achievement_badge or view.achievement_badges|reject('equalto', '')|list or view.achievement_badge_capacity == 3 %}
+  <section class="dressing-room"><h2>当前佩戴</h2><div class="dressing-room__collection">
+    {% if view.achievement_title %}{{ cosmetic_preview(view.achievement_title) }}{% endif %}
+    {% if view.achievement_frame %}{{ cosmetic_preview(frame) }}{% endif %}
+    {{ cosmetic_badges(view.achievement_badges, view.achievement_badge, view.achievement_badge_capacity, show_empty=True) }}
+  </div></section>
+  {% else %}
+  <section class="dressing-room"><h2>还没佩戴装扮</h2><p>/猪猪成就 装扮　查看能佩戴的成就</p></section>
+  {% endif %}
+{% endif %}
 {{ stats(view.stats) }}
-{% if view.achievement_title or view.achievement_frame or view.achievement_badge or view.achievement_badges|reject('equalto', '')|list or view.achievement_badge_capacity == 3 %}<section class="feature-cosmetic-showcase"><h2>当前佩戴 · 实际外观</h2>
-{% if view.achievement_title %}{{ cosmetic_preview(view.achievement_title) }}{% endif %}
-{% if view.achievement_frame %}{{ cosmetic_preview(view.achievement_frame) }}{% endif %}
-{{ cosmetic_badges(view.achievement_badges, view.achievement_badge, view.achievement_badge_capacity, show_empty=True) }}
-</section>{% endif %}
-{{ panels(view.panels) }}{{ hints(view.hints) }}
-</div><footer class="game-footer"><span>外观只改变展示，不改变抓猪或做菜概率</span><strong>PiG Dream! COLLECTION</strong></footer>
+{% if view.panels %}{{ panels(view.panels) }}{% endif %}
+{{ hints(view.hints) }}
+</div><footer class="game-footer"><span>/猪猪成就 装扮　选套装　·　/成就徽章　换徽章　·　/取消佩戴成就　卸下</span><strong>PiG Dream! COLLECTION</strong></footer>
 </main></body></html>

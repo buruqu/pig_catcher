@@ -1,4 +1,4 @@
-"""派遣纯规则、原子材料、占用、重启和所有关键操作的隔离离线验收。"""
+"""派遣纯规则、原子奖励、占用、重启和所有关键操作的隔离离线验收。"""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from pig_catcher.domain.dispatch import (
     team_slots,
 )
 from pig_catcher.domain.enums import AssetKind
-from pig_catcher.domain.errors import AssetStateConflictError, MigrationError, ReceiptConflictError
+from pig_catcher.domain.errors import AssetStateConflictError, MigrationError
 from pig_catcher.domain.models import AssetSelector, CommandIdentity, ScopeKey
 from pig_catcher.infrastructure.database import PigCatcherDatabase
 from pig_catcher.infrastructure.migrations import MIGRATIONS
@@ -79,6 +79,10 @@ class World:
     async def advance(self, hours: float) -> None:
         self.clock.value += timedelta(hours=hours)
         await self.send()
+
+    async def hold_tool(self, tool_id: str) -> None:
+        async with self.db.transaction() as session:
+            await session.execute("INSERT INTO dispatch_tools VALUES(?,?,1)", (self.identity.player_id, tool_id))
 
     async def material(self, key: str, quantity: int) -> None:
         async with self.db.transaction() as session:
@@ -176,7 +180,7 @@ def test_formal_specialties_cover_all_pigs_and_low_star_templates():
     path = Path(__file__).resolve().parents[1] / "catalogs/formal/pig-and-food-definitions.json"
     pigs = [entry for entry in json.loads(path.read_text(encoding="utf-8"))["entries"] if entry["kind"] == "pig"]
     assert set(SPECIALTIES) == {entry["template_id"] for entry in pigs}
-    assert len(pigs) == 246 and sum(entry["rarity"] <= 3 for entry in pigs) == 91
+    assert len(pigs) == 257 and sum(entry["rarity"] <= 3 for entry in pigs) == 91
     assert specialties("future-unknown-template") == ("后勤",)
 
 
@@ -262,6 +266,8 @@ async def test_auto_dispatch_selects_best_idle_team_and_needs_only_one_confirmat
         await session.execute("UPDATE pig_instances SET is_favorite=1 WHERE pig_instance_id=?", (favorite[0],))
     preview = await world.send("自动 回声矿洞")
     assert "自动配队" in preview.view.title and "只需确认这一次" in preview.view.text()
+    assert "矿洞邮戳" in preview.view.text() and "猪币费用：40" in preview.view.text()
+    assert "预计返程奖励：180 猪币" in preview.view.text()
     assert (await world.db.fetch_one("SELECT COUNT(*) FROM dispatch_teams"))[0] == 0
     assert (await world.db.fetch_one("SELECT COUNT(*) FROM dispatch_trips"))[0] == 0
 
@@ -288,9 +294,10 @@ async def test_complete_trip_is_atomic_persistent_and_no_gameplay_effects_consum
     async with world.db.transaction(immediate=False) as session:
         balances = await MaterialRepository().balances(session, world.identity.player_id)
         assert await MaterialRepository().reconcile(session) == []
-    assert balances == {"training-ore": 13, "travel-supplies": 4}
+    assert balances == {}
     assert await world.db.fetch_all("SELECT * FROM asset_occupancies") == []
-    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 9960
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 10_000 - 40 + 180
+    assert (await world.db.fetch_one("SELECT SUM(amount) FROM currency_ledger"))[0] == 10_140
     assert (
         dict(await world.db.fetch_one("SELECT * FROM player_statistics WHERE player_id=?", (world.identity.player_id,)))
         == before
@@ -337,14 +344,14 @@ async def test_same_message_and_concurrent_confirm_charge_once(world: World):
     assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 9980
     await world.advance(4)
     first = await world.send("返程", message_id="return-once")
-    ledger = await world.db.fetch_all("SELECT * FROM material_ledger")
+    ledger = await world.db.fetch_all("SELECT * FROM currency_ledger")
     await world.send("返程", message_id="return-once")
-    assert len(await world.db.fetch_all("SELECT * FROM material_ledger")) == len(ledger)
+    assert len(await world.db.fetch_all("SELECT * FROM currency_ledger")) == len(ledger)
     assert len(first.view.panels) == 1
     assert not (await world.send("返程")).view.panels
 
 
-async def test_restart_replay_keeps_random_and_return_materials(world: World):
+async def test_restart_replay_keeps_random_and_return_coins(world: World):
     await world.team()
     trip = await world.start(hours=24)
     await world.advance(8)
@@ -358,11 +365,8 @@ async def test_restart_replay_keeps_random_and_return_materials(world: World):
     row = await world.db.fetch_one("SELECT * FROM dispatch_trips WHERE trip_id=?", (trip["trip_id"],))
     assert row["status"] == "completed" and row["processed_blocks"] == 6
     assert (await world.db.fetch_one("SELECT effective_seconds FROM dispatch_profiles"))[0] == 24 * 3600
-    assert (
-        await world.db.fetch_one(
-            "SELECT quantity,remainder_units FROM material_balances WHERE material_id='travel-supplies'"
-        )
-    )[:] == (56, 4_000_000)
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 10_564
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
 
 
 async def test_recall_keeps_full_blocks_does_not_refund_and_unlocks(world: World):
@@ -374,7 +378,7 @@ async def test_recall_keeps_full_blocks_does_not_refund_and_unlocks(world: World
     assert "已召回" in result.view.title
     row = await world.db.fetch_one("SELECT * FROM dispatch_trips WHERE trip_id=?", (trip["trip_id"],))
     assert row["processed_blocks"] == 1 and row["status"] == "recalled"
-    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 9880
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 10_000 - 120 + 90
     assert await world.db.fetch_all("SELECT * FROM asset_occupancies") == []
     assert (await world.db.fetch_one("SELECT effective_seconds FROM dispatch_profiles"))[0] == 4 * 3600
     assert all(
@@ -443,56 +447,112 @@ async def test_favorite_and_busy_selection_and_six_star_composition(world: World
     await world.start()
 
 
-async def test_craft_and_conversion_are_atomic_idempotent_and_ledgered(world: World):
-    await world.material("travel-supplies", 20)
-    with pytest.raises(DispatchError, match="不足"):
-        await world.send("制作 区域地图 2", "bag")
-    assert (await world.db.fetch_one("SELECT quantity FROM material_balances WHERE material_id='travel-supplies'"))[
-        0
-    ] == 20
-    await world.material("machine-parts", 10)
-    first = await world.send("制作 区域地图 2", "bag", message_id="craft")
-    second = await world.send("制作 区域地图 2", "bag", message_id="craft")
-    assert first.receipt.receipt_id == second.receipt.receipt_id
-    assert (await world.db.fetch_one("SELECT quantity FROM dispatch_tools"))[0] == 2
-    await world.send("转换 机关零件 灵巧纤维 2", "bag")
-    async with world.db.transaction(immediate=False) as session:
-        balances = await MaterialRepository().balances(session, world.identity.player_id)
-        assert await MaterialRepository().reconcile(session) == []
-    assert balances["machine-parts"] == 2 and balances["agility-fiber"] == 2
-    with pytest.raises(ReceiptConflictError):
-        await world.send("制作 区域地图 1", "bag", message_id="craft")
-
-
-async def test_map_replaces_only_general_supplies_not_grass_primary(world: World):
-    await world.material("travel-supplies", 3)
-    await world.material("machine-parts", 1)
-    await world.send("制作 区域地图", "bag")
+async def test_retired_material_commands_are_informational_and_no_spend(world: World):
+    for command in ("配方", "制作 区域地图 2", "制作 奇遇罗盘", "转换 机关零件 灵巧纤维 2"):
+        first = await world.send(command, "bag", message_id=command)
+        assert "/猪猪商城 派遣" in first.view.text()
+        assert "已停用" in first.view.text()
+        assert first.view == (await world.send(command, "bag", message_id=command)).view
     await world.team()
-    await world.start(hours=24, tool="区域地图 训练矿石")
-    await world.advance(24)
-    async with world.db.transaction(immediate=False) as session:
-        balances = await MaterialRepository().balances(session, world.identity.player_id)
-    assert balances["training-ore"] == 4 and balances["travel-supplies"] == 52
-    assert (await world.db.fetch_one("SELECT quantity FROM dispatch_tools"))[0] == 0
+    for spec in ("区域地图 训练矿石", "整理箱 机关零件 5 灵巧纤维"):
+        with pytest.raises(DispatchError, match="已停用"):
+            await world.send("出发 1 回声矿洞 4小时 " + spec)
+    assert not await world.db.fetch_all("SELECT * FROM dispatch_pending")
+    assert not await world.db.fetch_all("SELECT * FROM dispatch_tools")
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 10_000
 
 
-async def test_sorting_box_honors_keep_and_three_to_one(world: World):
-    await world.material("travel-supplies", 2)
-    await world.material("machine-parts", 16)
-    await world.send("制作 整理箱", "bag")
+@pytest.mark.parametrize(("tool", "refund"), [("region-map", 460), ("sorting-box", 370)])
+async def test_old_trip_converts_retired_tool_without_material_credit(world: World, tool, refund):
     await world.team()
-    await world.start(tool="整理箱 机关零件 5 灵巧纤维")
+    trip = await world.start()
+    snapshot = dict(json.loads(trip["snapshot_json"]), definition_version=1, tool_id=tool)
+    async with world.db.transaction() as session:
+        await session.execute("UPDATE dispatch_trips SET snapshot_json=?", (json.dumps(snapshot),))
     await world.advance(4)
-    async with world.db.transaction(immediate=False) as session:
-        balance = await MaterialRepository().balances(session, world.identity.player_id)
-    assert balance["machine-parts"] == 6 and balance["agility-fiber"] == 3
+    await world.advance(4)
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 10_094 + refund
+    assert (await world.db.fetch_one("SELECT COUNT(*) FROM currency_ledger WHERE reason_code='material-retirement'"))[
+        0
+    ] == 1
+
+
+@pytest.mark.parametrize(
+    ("reward", "coins"),
+    [
+        ({"kind": "materials", "material_id": "training-ore", "quantity": 2}, 20),
+        ({"kind": "notes", "material_id": "travel-notes", "quantity": 1}, 100),
+        ({"kind": "recipe", "tool_id": "sorting-box", "name": "整理箱", "quantity": 1}, 370),
+    ],
+)
+async def test_old_pending_choice_converts_once_and_journal_matches_actual_reward(world: World, reward, coins):
+    await world.team()
+    trip = await world.start()
+    await world.advance(4)
+    choice_id = f"{trip['trip_id']}-1"
+    options = [dict(reward, story="岔路口"), {"kind": "story", "story": "另一条小路"}]
+    event = {"choice_id": choice_id, "block": 1, "at_ms": trip["ends_ms"], "forced": False, "options": options}
+    async with world.db.transaction() as session:
+        row = await session.fetch_one("SELECT progress_json FROM dispatch_trips")
+        state = dict(json.loads(row[0]), balances={}, events=[event])
+        snapshot = dict(json.loads(trip["snapshot_json"]), definition_version=1)
+        await session.execute(
+            "UPDATE dispatch_trips SET snapshot_json=?,progress_json=?", (json.dumps(snapshot), json.dumps(state))
+        )
+        await session.execute(
+            "INSERT INTO dispatch_choices(choice_id,player_id,scope_id,trip_id,options_json) VALUES(?,?,?,?,?)",
+            (choice_id, trip["player_id"], trip["scope_id"], trip["trip_id"], json.dumps(options)),
+        )
+    assert f"猪币 ×{coins}" in (await world.send("", "encounters")).view.text()
+    await world.send(f"{choice_id} 1", "encounters")
+    await world.send(f"{choice_id} 2", "encounters")
+    detail = (await world.send(trip["trip_id"], "journal")).view.text()
+    assert f"猪币 ×{coins}" in detail and "候选1（已选）" in detail
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 10_094 + coins
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
+    assert not await world.db.fetch_all("SELECT * FROM dispatch_tools")
+
+
+async def test_second_souvenir_earns_coins_once(world: World):
+    await world.team()
+    trip = await world.start()
+    option = {"kind": "souvenir", "souvenir_id": "dispatch-souvenir-grassland-1", "name": "青草纪念品"}
+    async with world.db.transaction() as session:
+        repo = DispatchRepository()
+        for index in (1, 1, 2, 2):
+            await repo.award_event(session, trip, option, suffix=f"event:{index}", at_ms=trip["starts_ms"])
+        with pytest.raises(DispatchError, match="不一致"):
+            await repo.award_event(
+                session, trip, {"kind": "coins", "coins": 90}, suffix="event:2", at_ms=trip["starts_ms"]
+            )
+    assert (await world.db.fetch_one("SELECT COUNT(*) FROM dispatch_souvenirs"))[0] == 1
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 10_020
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
+
+
+@pytest.mark.parametrize("recalled", [True, False])
+async def test_old_luggage_coupon_card_requires_natural_return(world: World, recalled):
+    await world.team()
+    trip = await world.start(hours=8)
+    coupon = {"ticket_id": "dispatch-luggage", "name": "口袋行李券", "remaining": 0}
+    snapshot = dict(json.loads(trip["snapshot_json"]), definition_version=1, coupon_uses=[coupon])
+    async with world.db.transaction() as session:
+        await session.execute("UPDATE dispatch_trips SET snapshot_json=?", (json.dumps(snapshot),))
+    await world.advance(4 if recalled else 8)
+    if recalled:
+        await world.send("召回 1")
+        result = await world.send("确认")
+    else:
+        result = await world.send("返程")
+    assert ("旅行纪念卡" in result.view.text()) is not recalled
+    assert ("旅行纪念卡" in (await world.send(trip["trip_id"], "journal")).view.text()) is not recalled
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
 
 
 async def test_compass_choice_is_persistent_not_blocking_and_auto_follows_preference(world: World):
-    for key, quantity in (("travel-supplies", 8), ("machine-parts", 4), ("travel-notes", 1)):
-        await world.material(key, quantity)
-    await world.send("制作 奇遇罗盘", "bag")
+    await world.hold_tool("encounter-compass")
     await world.team()
     async with world.db.transaction() as session:
         await session.execute(
@@ -510,9 +570,9 @@ async def test_compass_choice_is_persistent_not_blocking_and_auto_follows_prefer
     assert "候选2" in (await world.send("", "encounters")).view.text()
     await world.start()
     assert (await world.db.fetch_one("SELECT selected FROM dispatch_choices"))[0] == 2
-    before = len(await world.db.fetch_all("SELECT * FROM material_ledger"))
+    before = len(await world.db.fetch_all("SELECT * FROM currency_ledger"))
     await world.send(f"{choice['choice_id']} 1", "encounters")
-    assert len(await world.db.fetch_all("SELECT * FROM material_ledger")) == before
+    assert len(await world.db.fetch_all("SELECT * FROM currency_ledger")) == before
     assert "已选" in (await world.send(trip["trip_id"], "journal")).view.text()
 
 
@@ -718,8 +778,7 @@ async def test_late_claim_order_cannot_change_multi_team_pity_or_rewards(world: 
         await world.send(second["trip_id"], "journal")
         await other.execute(world.identity, DispatchRequest("detail", {"trip_id": first["trip_id"]}))
         for table in (
-            "material_balances",
-            "material_ledger",
+            "currency_ledger",
             "dispatch_route_progress",
             "dispatch_profiles",
             "activity_facts",
@@ -746,9 +805,7 @@ async def test_staggered_teams_count_union_not_sum(world: World):
 
 
 async def test_duplicate_compass_selection_from_independent_connections_grants_once(world: World):
-    for key, qty in (("travel-supplies", 8), ("machine-parts", 4), ("travel-notes", 1)):
-        await world.material(key, qty)
-    await world.send("制作 奇遇罗盘", "bag")
+    await world.hold_tool("encounter-compass")
     await world.team()
     async with world.db.transaction() as session:
         await session.execute(
@@ -773,11 +830,9 @@ async def test_duplicate_compass_selection_from_independent_connections_grants_o
 
 
 async def test_departure_failure_after_debit_rolls_back_every_resource(world: World):
-    await world.material("travel-supplies", 3)
-    await world.material("machine-parts", 1)
-    await world.send("制作 区域地图", "bag")
+    await world.hold_tool("souvenir-camera")
     await world.team()
-    await world.send("出发 1 回声矿洞 24小时 区域地图 训练矿石")
+    await world.send("出发 1 回声矿洞 24小时 纪念相机")
 
     def broken_seed():
         raise RuntimeError("simulate crash after payment before trip insert")
@@ -857,16 +912,16 @@ async def test_historical_and_replayed_card_hides_revoked_six_star_media(world: 
     assert not detail.view.pigs[0].image_relpath
 
 
-async def test_new_facts_separate_base_bonus_conversion_and_no_new_achievements(world: World):
+async def test_new_facts_separate_base_bonus_and_grant_once(world: World):
     await world.team()
     trip = await world.start("回声矿洞", 4)
     await world.advance(4)
-    ledgers = await world.db.fetch_all("SELECT * FROM material_ledger WHERE source_id=?", (trip["trip_id"],))
-    by_kind = {}
-    for row in ledgers:
-        by_kind[row["source_kind"]] = by_kind.get(row["source_kind"], 0) + row["delta_units"]
-    assert by_kind["dispatch-base"] == 8 * MATERIAL_SCALE
-    assert by_kind["dispatch-bonus"] == MATERIAL_SCALE
+    ledgers = await world.db.fetch_all(
+        "SELECT amount FROM currency_ledger WHERE source_object_id=? AND reason_code='dispatch-return'",
+        (trip["trip_id"],),
+    )
+    assert [r[0] for r in ledgers] == [90]
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
     block = json.loads(
         (
             await world.db.fetch_one(
@@ -876,6 +931,8 @@ async def test_new_facts_separate_base_bonus_conversion_and_no_new_achievements(
         )[0]
     )
     assert block["base_primary_units"] + block["bonus_primary_units"] == block["primary_units"]
+    assert block["base_primary_units"] + block["base_supply_units"] == 8 * MATERIAL_SCALE
+    assert block["bonus_primary_units"] + block["bonus_supply_units"] == MATERIAL_SCALE
     assert "exploration_before" in block and "forced" in block
     assert (await world.db.fetch_one("SELECT COUNT(*) FROM achievement_unlocks"))[0] == 0
 
@@ -908,11 +965,11 @@ async def test_all_four_target_group_scopes_use_same_dispatch_rules(world: World
     await group.start()
     await group.advance(4)
     row = await world.db.fetch_one(
-        "SELECT quantity,remainder_units FROM material_balances WHERE player_id=?", (identity.player_id,)
+        "SELECT amount FROM currency_ledger WHERE player_id=? AND reason_code='dispatch-return'", (identity.player_id,)
     )
-    assert tuple(row) == (9, 4_000_000)
+    assert row[0] == 94
     assert not await world.db.fetch_all(
-        "SELECT * FROM material_balances WHERE player_id=?", (world.identity.player_id,)
+        "SELECT * FROM currency_ledger WHERE player_id=? AND reason_code='dispatch-return'", (world.identity.player_id,)
     )
 
 
@@ -1011,8 +1068,7 @@ async def test_encounter_reward_ledger_posts_at_return_but_keeps_travel_event_ti
         f"material-hit-{i}"
         for i in range(10_000)
         if random_at(f"material-hit-{i}", 1, "encounter") < 0.1
-        and encounter_options(region, f"material-hit-{i}", 1, {"后勤"}, camera=False, known=set())[0]["kind"]
-        == "materials"
+        and encounter_options(region, f"material-hit-{i}", 1, {"后勤"}, camera=False, known=set())[0]["kind"] == "coins"
     )
     world.service.seed_factory = lambda: seed
     await world.team()
@@ -1020,7 +1076,10 @@ async def test_encounter_reward_ledger_posts_at_return_but_keeps_travel_event_ti
     await world.advance(4)
     assert not await world.db.fetch_all("SELECT * FROM material_ledger")
     await world.advance(8)
-    entries = await world.db.fetch_all("SELECT occurred_at FROM material_ledger WHERE source_id=?", (trip["trip_id"],))
+    entries = await world.db.fetch_all(
+        "SELECT created_at FROM currency_ledger WHERE source_object_id=? AND reason_code='dispatch-encounter'",
+        (trip["trip_id"],),
+    )
     assert entries and all(row[0] == iso_ms(trip["ends_ms"]) for row in entries)
     fact = await world.db.fetch_one(
         "SELECT occurred_ms,payload_json FROM activity_facts WHERE source_id=? AND subevent_id='event:1'",

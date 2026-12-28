@@ -1,14 +1,30 @@
-"""战斗猪设置、逐级训练、保护解除及材料制作；预览绑定具体实例。"""
+"""战斗猪设置、逐级训练、保护解除及器具管理；预览绑定具体实例。"""
 
 from ..domain.battle import dumps, loads
-from ..domain.battle_catalog import CONFIRM_TTL_MS, MATERIAL_IDS, TOOLS_BY_ID, UPGRADE_COSTS, BattleError
-from ..domain.dispatch import MATERIAL_SCALE
+from ..domain.battle_catalog import (
+    CONFIRM_TTL_MS,
+    TOOLS_BY_ID,
+    UPGRADE_COSTS,
+    BattleError,
+    fighter_moves,
+)
 from ..domain.dispatch_views import DispatchLine as Line
 from ..domain.dispatch_views import DispatchPanel as Panel
+from ..domain.feature_shop import feature_shop_product_by_name
 from ..infrastructure.repositories.achievement_coupons import AchievementCouponRepository
 from ..infrastructure.repositories.battle import BattleRepository, beijing_day
 from ..infrastructure.repositories.dispatch import iso_ms
 from .battle_views import cost_text, pig_card, view
+
+
+def upgrade_summary(member: dict) -> str:
+    level, fighter = member["level"], member["fighter_id"]
+    before_moves = fighter_moves(fighter, level=level)
+    after_moves = fighter_moves(fighter, level=level + 1)
+    first, second = next((a, b) for a, b in zip(before_moves, after_moves, strict=True) if a.gain > 0)
+    sign = "对方−" if first.direction == "opponent" else "+"
+    return (f"强化+{level} → +{level + 1}；{first.name} {sign}{first.gain + level} → "
+            f"{sign}{second.gain + level + 1}，已含等级。")
 
 
 class BattleSetup:
@@ -42,6 +58,11 @@ class BattleSetup:
             if profile["pig_instance_id"]
             else None
         )
+        candidate = None
+        if not pig:
+            candidate_id = await self.repo.candidate(session, identity.player_id, identity.scope.value)
+            if candidate_id:
+                candidate = await self.repo.member(session, identity.player_id, candidate_id, available=True)
         protected = (
             await session.fetch_one(
                 "SELECT COUNT(*) FROM battle_protections WHERE player_id=? AND protected=1", (identity.player_id,)
@@ -57,7 +78,7 @@ class BattleSetup:
             identity,
             "我的战斗猪",
             banner="+0即可参战。强化仅提升数值招式收益，不提升抽中概率；战斗不会销毁参战猪。",
-            pigs=(pig_card(pig),) if pig else (),
+            pigs=(pig_card(pig),) if pig else (pig_card(candidate, "空闲候选"),) if candidate else (),
             stats=(
                 Line("今日主动", f"{max(0, 2-used['initiator'])}/2", "剩余次数"),
                 Line("今日应战", f"{max(0, 2-used['opponent'])}/2", "剩余次数"),
@@ -105,8 +126,12 @@ class BattleSetup:
                 ),
             ),
             hints=(
-                "/战斗猪 设置 名称 → /战斗猪 确认；/战斗猪 强化 → /战斗猪 确认。",
-                "/战斗猪 轮盘 达妮娅猪；/战斗猪 轮盘 阿萨姆猪；/战斗猪 轮盘 熠～噜猪；/比划比划 @群友。",
+                f"/战斗猪 设置 {candidate['name']}#{candidate['short_code']} → /战斗猪 确认"
+                if candidate
+                else "/战斗猪 设置 名称 → /战斗猪 确认；/战斗猪 强化 → /战斗猪 确认。",
+                "/比划比划 自动 @群友 · 临时选空闲非收藏猪，不改战斗位。",
+                "/战斗猪 轮盘 达妮娅猪；/战斗猪 轮盘 阿萨姆猪；"
+                "/战斗猪 轮盘 熠～噜猪；/战斗猪 轮盘 三月七猪；/比划比划 @群友。",
             ),
         )
 
@@ -117,23 +142,23 @@ class BattleSetup:
         inventory = {row[0]: row[1] for row in rows}
         return view(
             identity,
-            "对战器具工坊",
+            "对战器具",
             panels=(
                 Panel(
-                    "派遣材料制作",
+                    "对战商城",
                     tuple(
                         Line(
                             tool.name + f" · 持有{inventory.get(tool.tool_id, 0)}",
                             tool.description,
-                            cost_text(dict(tool.costs)),
+                            f"商城售价 {feature_shop_product_by_name(tool.name).unit_price} 猪币",
                         )
                         for tool in TOOLS_BY_ID.values()
                     ),
                 ),
             ),
             hints=(
-                "/战斗猪 制作 练习护腕 2；/战斗猪 器具 练习护腕；/战斗猪 器具 无。",
-                "制作直接扣材料；装备只作选择。接受时暂存一件，实际触发才消耗，未触发终局退回。",
+                "/猪猪商城 对战；/战斗猪 器具 练习护腕；/战斗猪 器具 无。",
+                "装备只作选择。接受时暂存一件，实际触发才消耗，未触发终局退回。",
             ),
         )
 
@@ -142,6 +167,13 @@ class BattleSetup:
             return await self.profile(session, identity, now_ms)
         if action == "tools":
             return await self.tools(session, identity)
+        if action == "craft":
+            return view(
+                identity,
+                "对战器具",
+                banner="材料制作已取消，没有扣费。可在 /猪猪商城 对战 购买器具。",
+                hints=("/战斗猪 器具 查看库存",),
+            )
         if action == "cancel_setup":
             await session.execute("DELETE FROM battle_pending WHERE player_id=?", (identity.player_id,))
             return view(identity, "已取消战斗猪确认", banner="未消耗资源；挑战邀请请用 /比划比划 取消。")
@@ -175,35 +207,11 @@ class BattleSetup:
                 "UPDATE battle_profiles SET tool_id=?,revision=revision+1 WHERE player_id=?", (tool, identity.player_id)
             )
             return await self.profile(session, identity, now_ms)
-        if action == "craft":
-            tool, quantity = TOOLS_BY_ID.get(args.get("tool_id")), args.get("quantity")
-            if not tool or type(quantity) is not int or not 1 <= quantity <= 99:
-                raise BattleError("制作数量必须在1至99之间。")
-            costs = {material: amount * quantity for material, amount in tool.costs}
-            await self.repo.spend(session, identity, costs, key, now_ms)
-            await self.repo.tool_change(
-                session, identity.player_id, tool.tool_id, quantity, reason="craft", source=key, key=key, now_ms=now_ms
-            )
-            await self.repo.fact(
-                session,
-                identity.player_id,
-                identity.scope.value,
-                key,
-                "tool-crafted",
-                now_ms,
-                {"tool_id": tool.tool_id, "quantity": quantity, "costs": costs},
-            )
-            return view(
-                identity,
-                "器具制作完成",
-                banner=f"获得{tool.name}×{quantity}；已消耗{cost_text(costs)}。",
-                hints=("/战斗猪 器具 " + tool.name,),
-            )
         if action.endswith("_preview"):
             member = await self.repo.select(session, identity, args.get("selector", ""))
             operation = action.removesuffix("_preview")
             if operation == "upgrade" and member["level"] >= 5:
-                raise BattleError("该猪已强化+5，不再消耗材料。")
+                raise BattleError("该猪已强化+5，不再消耗猪币。")
             coupon_plan = (
                 await AchievementCouponRepository().selected(session, identity.player_id, ("battle-training",))
                 if operation == "upgrade"
@@ -213,11 +221,25 @@ class BattleSetup:
             if coupon_plan:
                 costs["coins"] = max(0, costs["coins"] - 300)
             payload = {"member": member, "revision": profile["revision"], "coupons": coupon_plan}
+            balance_line = ()
+            if operation == "upgrade":
+                payload["costs"] = costs
+                balance = await session.fetch_one(
+                    "SELECT coin_balance FROM players WHERE player_id=?", (identity.player_id,)
+                )
+                remaining = balance[0] - costs["coins"]
+                balance_line = (
+                    Line(
+                        "当前余额",
+                        f"{balance[0]}猪币",
+                        f"还差{-remaining}猪币" if remaining < 0 else f"确认后剩{remaining}猪币",
+                    ),
+                )
             await self.pending(session, identity.player_id, operation, payload, now_ms)
             banner = {
                 "assign": "设为战斗猪并添加保护；原战斗猪的保护不会自动解除。",
                 "retire": "解除这只猪的战斗保护，并移出战斗位；保留全部强化等级，收藏/乐队保护不变。",
-                "upgrade": f"强化+{member['level']} → +{member['level'] + 1}；仅数值招式+1。",
+                "upgrade": upgrade_summary(member) if operation == "upgrade" else "",
             }[operation]
             return view(
                 identity,
@@ -231,8 +253,9 @@ class BattleSetup:
                             Line(
                                 "本次成本",
                                 cost_text(costs) if operation == "upgrade" else "无",
-                                "训练热身券减免最多300猪币，材料不减；确认成功才扣券。" if coupon_plan else "",
+                                "训练热身券抵扣300猪币；确认成功才扣券。" if coupon_plan else "",
                             ),
+                            *balance_line,
                         ),
                     ),
                 ),
@@ -277,9 +300,12 @@ class BattleSetup:
             selected = await coupons.selected(session, identity.player_id, ("battle-training",))
             if selected != payload.get("coupons", {}):
                 raise BattleError("训练成就券已变化，请重新预览。")
+            saving = min(300, costs["coins"]) if selected else 0
+            costs["coins"] -= saving
+            if payload.get("costs") != costs:
+                raise BattleError("强化费用已变化，请重新预览。")
             usage = {}
             if selected:
-                saving = min(300, costs["coins"])
                 usage = await coupons.consume(
                     session,
                     identity.player_id,
@@ -289,13 +315,6 @@ class BattleSetup:
                     expected=selected["battle-training"],
                     effect={"coin_saving": saving},
                 )
-                costs["coins"] -= saving
-            natural = await session.fetch_one(
-                """SELECT COALESCE(SUM(delta_units),0) FROM material_ledger
-                WHERE player_id=? AND material_id='training-ore' AND delta_units>0
-                AND source_kind IN('dispatch-base','dispatch-bonus','dispatch-encounter')""",
-                (identity.player_id,),
-            )
             await self.repo.spend(session, identity, costs, key, now_ms)
             await session.execute(
                 """INSERT INTO battle_training VALUES(?,?) ON CONFLICT(pig_instance_id)
@@ -319,9 +338,8 @@ class BattleSetup:
                     "pig_instance_id": pig_id,
                     "from_level": member["level"],
                     "to_level": member["level"] + 1,
-                    "costs": {MATERIAL_IDS[k]: v for k, v in costs.items()},
-                    "natural_ore_units_before": natural[0],
-                    "material_scale": MATERIAL_SCALE,
+                    "costs": costs,
+                    "paid": True,
                     "archetype": member["fighter_id"],
                     "achievement_coupon": usage,
                 },

@@ -30,6 +30,7 @@ class DispatchPigCard:
     summary: str
     favorite: bool = False
     template_id: str = ""
+    edition_code: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,7 @@ class DispatchView:
     # 仅影响模板路由和插画；不参与旅行、库存或经济结算。旧回执无字段仍可读。
     presentation: str = "dispatch"
     scene_key: str = ""
+    theme_mode: str = "stage"
 
     def payload(self) -> dict[str, Any]:
         return asdict(self)
@@ -83,6 +85,7 @@ class DispatchView:
             achievement_badge_capacity=data.get("achievement_badge_capacity", 1),
             presentation=data.get("presentation", "dispatch"),
             scene_key=data.get("scene_key", ""),
+            theme_mode=data.get("theme_mode", "stage"),
         )
 
     def text(self) -> str:
@@ -93,7 +96,8 @@ class DispatchView:
             lines.append(f"{item.label}：{item.value} {item.note}".strip())
         for pig in self.pigs:
             lines.append(
-                f"{'★' * pig.rarity} {pig.name}#{pig.short_code}｜{' / '.join(pig.tags)}｜{pig.summary}"
+                f"{'★' * pig.rarity} {pig.name}#{pig.edition_code or pig.short_code}｜"
+                f"{' / '.join(pig.tags)}｜{pig.summary}"
                 + ("｜已收藏" if pig.favorite else "")
             )
         for panel in self.panels:

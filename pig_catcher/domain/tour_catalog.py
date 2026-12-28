@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .errors import PigCatcherError
 
 TOUR_VERSION = 1
+TOUR_DAILY_TICKETS = 2
+TOUR_TICKET_CAP = 10
+TOUR_TICKET_RULE = f"每天补{TOUR_DAILY_TICKETS}张档期，最多存{TOUR_TICKET_CAP}张"
+TOUR_COUPON_HELP = f"巡演档期券使用即补1张档期，需已有乐队，满{TOUR_TICKET_CAP}张不扣券；旧成就券以激活回执为准。"
 SCORE_CAPS = {"ability": 35, "synergy": 25, "setlist": 25, "stage": 10, "equipment": 5}
 SCORE_NAMES = {
     "ability": "演出与职能",
@@ -48,20 +53,27 @@ COLORS = {
     "白": "#9b8d98",
 }
 EMBLEMS = {"星星": "★", "音符": "♪", "花瓣": "✿", "唱片": "◎", "翅膀": "◇", "假面": "◈"}
-EQUIPMENT_COSTS = (
-    {"stage-components": 20, "machine-parts": 10, "agility-fiber": 5, "coins": 100},
-    {"stage-components": 40, "machine-parts": 20, "agility-fiber": 10, "coins": 200},
-    {"stage-components": 80, "machine-parts": 30, "agility-fiber": 20, "coins": 400},
-    {"stage-components": 140, "machine-parts": 40, "agility-fiber": 30, "coins": 800},
-    {"stage-components": 220, "machine-parts": 60, "agility-fiber": 40, "coins": 1400},
-)
-PRACTICE_COST = {"stage-components": 5, "travel-supplies": 3, "coins": 50}
-BRANCH_COST = {"stage-components": 3, "travel-supplies": 2, "coins": 20}
+EQUIPMENT_COSTS = tuple({"coins": price} for price in (100, 200, 400, 800, 1400))
+PRACTICE_COST = {"coins": 50}
+BRANCH_COST = {"coins": 20}
 REWARDS = {"C": (40, 200), "B": (60, 260), "A": (80, 340), "S": (100, 420), "SS": (120, 500)}
 
 
 class TourError(PigCatcherError):
     """可直接向玩家展示的巡演验证错误。"""
+
+
+def equipment_upgrade_quote(level: int, args: dict) -> tuple[int, dict[str, int]]:
+    """按当前等级报价，预览和确认共用。旧版空参数始终只升一级。"""
+    if args == {}:
+        target = level + 1
+    elif isinstance(args, dict) and set(args) == {"to_max"} and args["to_max"] is True:
+        target = len(EQUIPMENT_COSTS)
+    else:
+        raise TourError("请选择 /升级器材 或 /器材一键满级。")
+    if level >= len(EQUIPMENT_COSTS):
+        raise TourError("舞台器材已满级。")
+    return target, {"coins": sum(cost["coins"] for cost in EQUIPMENT_COSTS[level:target])}
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +193,39 @@ THEMES = (
     ),
 )
 THEMES_BY_ID = {theme.theme_id: theme for theme in THEMES}
+# 只在主题目录内使用，玩家填写的队名、简介和成员名原样交给各自的解析器。
+THEME_ALIASES = {
+    "poppin": ("ppp", "popipa", "p团", "香团"),
+    "afterglow": ("ag", "a团", "红团"),
+    "pastel": ("pp", "pasupare", "ppal", "丸团", "帕团", "彩团"),
+    "roselia": ("r", "r团", "蔷薇团"),
+    "hhw": ("hhw", "h团", "哈罗团"),
+    "morfonica": ("m团", "蝶团"),
+    "ras": ("ras", "六团", "拉斯"),
+    "mygo": ("mygo", "go", "狗团"),
+    "mujica": ("ave", "母鸡卡", "母团", "鸡团"),
+    "yumemita": ("ymt", "梦团", "梦限大"),
+}
+
+
+def _band_key(name: str) -> str:
+    # 异体引号、星号、感叹号和英文间隔不参与乐队名识别。其他符号不做模糊猜测。
+    text = unicodedata.normalize("NFKC", name).casefold()
+    return "".join(char for char in text if char not in " \t.,!_-'’‘*·・/。、「」")
+
+
+def _band_names() -> dict[str, str]:
+    result: dict[str, str] = {}
+    for theme in THEMES:
+        for alias in (theme.theme_id, theme.name, theme.band_name, *THEME_ALIASES.get(theme.theme_id, ())):
+            key = _band_key(alias)
+            if not key or result.setdefault(key, theme.theme_id) != theme.theme_id:
+                raise ValueError(f"巡演乐队别名冲突：{alias}")
+    return result
+
+
+_BAND_NAMES = _band_names()
+
 # 原创 UI 符号，不复制官方团标；各主题解锁后有独立的卡面识别。
 THEME_EMBLEMS = {
     "poppin": "★",
@@ -372,25 +417,14 @@ ENSEMBLES_BY_ID = {ensemble.ensemble_id: ensemble for ensemble in ENSEMBLES}
 class TourTool:
     tool_id: str
     name: str
-    costs: tuple[tuple[str, int], ...]
     summary: str
 
 
 TOOLS = (
-    TourTool(
-        "cable",
-        "备用线缆",
-        (("machine-parts", 2), ("travel-supplies", 1)),
-        "抵消本站设备类负面现场波动；不改变其他分项",
-    ),
-    TourTool("cue", "提示卡", (("agility-fiber", 2), ("travel-supplies", 1)), "本站曲序与观众分项+2，不超过25分"),
-    TourTool(
-        "recorder",
-        "留声机",
-        (("stage-components", 2), ("travel-supplies", 1)),
-        "额外保存一位非高光成员的照片；不增加猪币或粉丝",
-    ),
-    TourTool("confetti", "礼花", (("travel-supplies", 2), ("agility-fiber", 1)), "原创礼花谢幕视觉，不增加评分"),
+    TourTool("cable", "备用线缆", "抵消本站设备类负面现场波动；不改变其他分项"),
+    TourTool("cue", "提示卡", "本站曲序与观众分项+2，不超过25分"),
+    TourTool("recorder", "留声机", "额外保存一位非高光成员的照片；不增加猪币或粉丝"),
+    TourTool("confetti", "礼花", "原创礼花谢幕视觉，不增加评分"),
 )
 TOOLS_BY_ID = {tool.tool_id: tool for tool in TOOLS}
 
@@ -444,6 +478,11 @@ GUESTS = {
 
 def resolve_definition(value: str, definitions: dict, *, label: str) -> str:
     normalized = str(value).strip().casefold()
+    if definitions is THEMES_BY_ID:
+        theme_id = _BAND_NAMES.get(_band_key(normalized))
+        if theme_id is None:
+            raise TourError(f"没有这个{label}：{value}。发 /猪猪巡演 帮助 查看乐队简称。")
+        return theme_id
     for key, definition in definitions.items():
         if normalized in {
             key.casefold(),

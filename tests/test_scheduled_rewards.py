@@ -188,3 +188,20 @@ async def test_stamped_database_missing_campaign_table_is_rejected(world):
         conn.execute("DROP TABLE scheduled_reward_grants")
     with pytest.raises(MigrationError, match="scheduled_reward_grants"):
         await PigCatcherDatabase(db.path).open()
+
+
+async def test_scheduled_scope_paused_before_grant_and_resumed_only_once(world):
+    db, service, clock, scopes = world
+    await service.schedule_birthday(scopes, numbering_confirmed=True)
+    clock.value = BIRTHDAY_AT
+    async with db.transaction() as session:
+        await session.execute("UPDATE scopes SET enabled=0 WHERE scope_id=?", (scopes[0],))
+    assert await service.process_due() == 6
+    assert await service.process_due() == 0
+    assert (await db.fetch_one("SELECT SUM(coin_balance) FROM players WHERE scope_id=?", (scopes[0],)))[0] == 0
+    assert (await db.fetch_one("SELECT COUNT(*) FROM pig_instances WHERE scope_id=?", (scopes[0],)))[0] == 0
+    async with db.transaction() as session:
+        await session.execute("UPDATE scopes SET enabled=1 WHERE scope_id=?", (scopes[0],))
+    assert await service.process_due() == 2
+    assert await service.process_due() == 0
+    assert (await db.fetch_one("SELECT SUM(coin_balance) FROM players"))[0] == 8 * 9600

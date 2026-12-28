@@ -229,10 +229,10 @@ async def test_bag_store_queues_legacy_activation_and_activity_selection_not_dou
     assert entries["lucky-whistle"].state == "已装备 1 · 排队 2"
     assert (entries["dispatch-luggage"].total, entries["dispatch-luggage"].available) == (3, 2)
     assert (entries["achievement-catch"].total, entries["achievement-catch"].available) == (4, 2)
-    assert (entries["materials-choice"].total, entries["materials-choice"].available) == (48, 48)
+    assert "materials-choice" not in entries
     view = (await w.service.bag(w.identity)).view
     assert "总数已包含" in view.text()
-    assert "口袋行李券" in view.text() and "基础材料自选份" in view.text()
+    assert "口袋行李券" in view.text() and "基础材料自选份" not in view.text()
 
 
 async def test_bag_empty_scope_isolation_page_clamp_and_tools(world):
@@ -245,7 +245,11 @@ async def test_bag_empty_scope_isolation_page_clamp_and_tools(world):
     other = _identity(group_id="101")
     assert "背包空空" in (await w.service.bag(other)).view.text()
     async with w.db.transaction() as session:
-        for table, tool in (("dispatch_tools", "region-map"), ("tour_tools", "cable"), ("battle_tools", "wristband")):
+        for table, tool in (
+            ("dispatch_tools", "souvenir-camera"),
+            ("tour_tools", "cable"),
+            ("battle_tools", "wristband"),
+        ):
             await session.execute(f"INSERT INTO {table} VALUES(?,?,2)", (w.identity.player_id, tool))
         for index in range(12):
             await AchievementRepository().grant_reward(
@@ -260,7 +264,7 @@ async def test_bag_empty_scope_isolation_page_clamp_and_tools(world):
     assert view.page == view.page_count == 2
     assert len(view.panels) == 8
     all_text = "\n".join([(await w.service.bag(w.identity, page)).view.text() for page in (1, 2)])
-    assert "区域地图" in all_text and "备用线缆" in all_text and "练习护腕" in all_text
+    assert "纪念相机" in all_text and "备用线缆" in all_text and "练习护腕" in all_text
 
 
 @pytest.mark.parametrize(

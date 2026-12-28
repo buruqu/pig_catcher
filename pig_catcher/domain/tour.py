@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from copy import deepcopy
 from typing import Any
 
+from .sp_bands import SP_BANDS
 from .tour_catalog import (
     CHARACTERS,
     ENSEMBLES,
@@ -35,6 +37,31 @@ def canonical_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
             result.append(member)
             identities.add(character.identity)
     return result
+
+
+def suggested_formation(rows: list) -> list:
+    """行已按价值排序。每个角色取一只，先选完整同团，再用至多三人补齐声部。"""
+    representatives = {}
+    for row in rows:
+        character = CHARACTERS[row["template_id"]]
+        representatives.setdefault(character.identity, row)
+    required = {"主旋律", "节奏", "伴奏"}
+    bands = {}
+    for row in representatives.values():
+        bands.setdefault(CHARACTERS[row["template_id"]].band, []).append(row)
+    for group in sorted(bands.values(), key=len, reverse=True):
+        if len(group) >= 3 and required <= set().union(*(CHARACTERS[r["template_id"]].roles for r in group)):
+            return group
+    pool = list(representatives.values())
+    if len(pool) < 3:
+        return []
+    chosen = []
+    for _ in range(3):
+        best = max(pool, key=lambda r: len(required & CHARACTERS[r["template_id"]].roles))
+        chosen.append(best)
+        required.difference_update(CHARACTERS[best["template_id"]].roles)
+        pool.remove(best)
+    return [] if required else chosen
 
 
 def validate_formation(members: list[dict[str, Any]], center: str = "") -> list[dict[str, Any]]:
@@ -94,6 +121,36 @@ def validate_plan(plan: dict, members: list[dict], *, fans: int) -> None:
 def _random_at(seed: str, stage: int, field: str) -> float:
     raw = hashlib.sha256(f"tour-v1|{seed}|{stage}|{field}".encode()).digest()
     return int.from_bytes(raw[:8], "big") / (1 << 64)
+
+
+SP_CAP = 35
+SP_BATCH_SIZE = 5
+SP_ENCORE_BPS = 200
+
+
+def sp_lineup(stages: list[dict]) -> tuple[str, int]:
+    """同一团三站都至少三人，以人数最少的一站为准。仅统计正式席位的不同角色。"""
+    if len(stages) != 3:
+        return "", 0
+    common = None
+    for stage in stages:
+        counts = Counter(CHARACTERS[m["template_id"]].band for m in canonical_members(stage["members"]))
+        common = counts if common is None else common & counts
+    # 每站最多五个音乐席位，不会有两支同时合格的乐队。
+    return next(((band, n) for band, n in common.items() if n >= 3 and band in SP_BANDS), ("", 0))
+
+
+def sp_base_rate(members: int, rating: str) -> int:
+    """单位为万分之一；三、四人均适用基础档。"""
+    rates = {"A": 20, "S": 30, "SS": 50}
+    if members < 3 or rating not in rates:
+        return 0
+    return rates[rating] if members == 5 else 10
+
+
+def sp_encore(seed: str) -> bool:
+    """同趟固定一次安可判定，不占用各站事故、波动或抓猪的随机序列。"""
+    return _random_at(seed, 4, "sp-encore") < 0.02
 
 
 def score_stage(

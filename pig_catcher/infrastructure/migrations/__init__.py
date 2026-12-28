@@ -74,6 +74,25 @@ from .v0070_feast_chains import MIGRATION_0070
 from .v0071_firefly_battle_v18 import MIGRATION_0071
 from .v0072_feast_balance import MIGRATION_0072
 from .v0073_battle_v19 import MIGRATION_0073
+from .v0074_battle_v20 import MIGRATION_0074
+from .v0075_battle_v21 import MIGRATION_0075
+from .v0076_battle_v22 import MIGRATION_0076
+from .v0077_battle_v23 import MIGRATION_0077
+from .v0078_battle_v24 import MIGRATION_0078
+from .v0079_battle_v25 import MIGRATION_0079
+from .v0080_retire_materials import MIGRATION_0080
+from .v0081_battle_v26 import MIGRATION_0081
+from .v0082_battle_v27 import MIGRATION_0082
+from .v0083_battle_v28 import MIGRATION_0083
+from .v0084_battle_v29 import MIGRATION_0084
+from .v0085_sp_tour import MIGRATION_0085
+from .v0086_tour_tickets import MIGRATION_0086
+from .v0087_sp_desserts import MIGRATION_0087
+from .v0088_admin_sp import MIGRATION_0088
+from .v0089_pig_editions import MIGRATION_0089
+from .v0090_mirrors import MIGRATION_0090
+from .v0091_mini_mirror import MIGRATION_0091
+from .v0092_band_birthdays import MIGRATION_0092
 
 MIGRATIONS: tuple[Migration, ...] = (
     MIGRATION_0001,
@@ -149,6 +168,25 @@ MIGRATIONS: tuple[Migration, ...] = (
     MIGRATION_0071,
     MIGRATION_0072,
     MIGRATION_0073,
+    MIGRATION_0074,
+    MIGRATION_0075,
+    MIGRATION_0076,
+    MIGRATION_0077,
+    MIGRATION_0078,
+    MIGRATION_0079,
+    MIGRATION_0080,
+    MIGRATION_0081,
+    MIGRATION_0082,
+    MIGRATION_0083,
+    MIGRATION_0084,
+    MIGRATION_0085,
+    MIGRATION_0086,
+    MIGRATION_0087,
+    MIGRATION_0088,
+    MIGRATION_0089,
+    MIGRATION_0090,
+    MIGRATION_0091,
+    MIGRATION_0092,
 )
 
 __all__ = ["MIGRATIONS", "Migration"]

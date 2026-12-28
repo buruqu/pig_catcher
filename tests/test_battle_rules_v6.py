@@ -26,10 +26,7 @@ V6 = 6
 
 def state(left: str = "juejue", right: str = "sukuna", *, seed: str = "v6") -> dict:
     current = new_state(
-        [
-            {"fighter_id": fighter_id, "level": 0, "trait_bonus": 0, "tool_id": ""}
-            for fighter_id in (left, right)
-        ],
+        [{"fighter_id": fighter_id, "level": 0, "trait_bonus": 0, "tool_id": ""} for fighter_id in (left, right)],
         seed=seed,
     )
     # 版本号由发布轮统一提升；本文件只验收提前落地的v6协议分支。
@@ -115,20 +112,13 @@ def frozen_entry(
 def test_current_catalog_gains_and_mimic_pool_exclude_zero_numeric_pure_functions():
     assert [move.gain for move in JUEJUE_VIRTUAL_MOVES[:3]] == [5, 15, 5]
     current = state()
-    entries = [
-        entry
-        for band in ("large", "small")
-        for entry in current["sides"][0]["juejue_mimic_pool"][band]
-    ]
+    entries = [entry for band in ("large", "small") for entry in current["sides"][0]["juejue_mimic_pool"][band]]
     ids = {(entry["fighter_id"], entry["move_id"]) for entry in entries}
     assert ("sukuna", "loan") not in ids
     assert ("daniya", "daniya-flawless") not in ids
     assert ("daniya", "daniya-unfinished-lie") not in ids
     assert ("daniya", "daniya-timed-collapse") not in ids
-    assert all(
-        max(abs(Fraction(entry["base"])), abs(Fraction(entry["opponent_reduction"]))) > 0
-        for entry in entries
-    )
+    assert all(max(abs(Fraction(entry["base"])), abs(Fraction(entry["opponent_reduction"]))) > 0 for entry in entries)
 
 
 def test_rewind_clears_one_whole_prior_acceleration_failure_but_not_other_debt():

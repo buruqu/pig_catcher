@@ -14,6 +14,9 @@ from types import MappingProxyType
 from typing import Any
 
 from .activity_achievements import definitions as _activity_definitions
+from .mirror_outfits import MIRROR_SETS
+from .sp_bands import SP_BANDS
+from .tour_catalog import THEMES_BY_ID
 
 UNLOCK_SUMMARY_LIMIT = 8
 
@@ -582,7 +585,44 @@ LEGACY_ACHIEVEMENT_DEFINITIONS: tuple[AchievementDefinition, ...] = tuple(
     _regular_definitions() + _stamp_definitions() + _hidden_definitions() + _ultimate_definitions()
     + _mid_autumn_definitions()
 )
-ACHIEVEMENT_DEFINITIONS = LEGACY_ACHIEVEMENT_DEFINITIONS + _activity_definitions()
+SP_ACHIEVEMENT_DEFINITIONS = tuple(
+    AchievementDefinition(
+        f"sp-{band}",
+        spec.achievement,
+        "SP乐队",
+        AchievementTier.LEGENDARY,
+        f"首次抓到{spec.pig_name}。巡演三站每站至少 3 名同团成员，总评 A 及以上可获 5 次 /抓猪 邂逅机会。",
+        f"/猪猪巡演 自动 {THEMES_BY_ID[band].band_name}",
+        AchievementCondition(AchievementConditionKind.EVENT, f"sp-{band}"),
+        tuple(_cosmetic(kind, f"{kind}-sp-{band}") for kind in ("title", "badge", "frame")),
+    )
+    for band, spec in SP_BANDS.items()
+)
+ALICE_OUTFIT = MappingProxyType({kind: getattr(MIRROR_SETS["alice"], kind) for kind in ("title", "badge", "frame")})
+ALICE_THEME = MIRROR_SETS["alice"].theme
+ALICE_ACHIEVEMENT = AchievementDefinition(
+    "mirror-alice",
+    MIRROR_SETS["alice"].achievement,
+    "奇镜",
+    AchievementTier.LEGENDARY,
+    f"首次抓到或由猪管发放爱丽丝猪，解锁「{ALICE_THEME}」套装，附赠藏品美食存档点苏打冻。转手和复制不计入。",
+    "/猪猪百科 爱丽丝猪",
+    AchievementCondition(AchievementConditionKind.EVENT, "mirror-alice"),
+    tuple(_cosmetic(kind, f"{kind}-mirror-alice") for kind in ALICE_OUTFIT),
+)
+CLOCK_ACHIEVEMENT = AchievementDefinition(
+    "mirror-clock",
+    MIRROR_SETS["clock"].achievement,
+    "奇镜",
+    AchievementTier.LEGENDARY,
+    f"首次抓到或由猪管发放报时猪，解锁「{MIRROR_SETS['clock'].theme}」套装。转手和复制不计入。",
+    "/猪猪百科 报时猪",
+    AchievementCondition(AchievementConditionKind.EVENT, "mirror-clock"),
+    tuple(_cosmetic(kind, f"{kind}-mirror-clock") for kind in ("title", "badge", "frame")),
+)
+MIRROR_ACHIEVEMENT_DEFINITIONS = (ALICE_ACHIEVEMENT, CLOCK_ACHIEVEMENT)
+OUTFIT_ACHIEVEMENTS = SP_ACHIEVEMENT_DEFINITIONS + MIRROR_ACHIEVEMENT_DEFINITIONS
+ACHIEVEMENT_DEFINITIONS = LEGACY_ACHIEVEMENT_DEFINITIONS + _activity_definitions() + OUTFIT_ACHIEVEMENTS
 ACHIEVEMENT_BY_ID: Mapping[str, AchievementDefinition] = MappingProxyType(
     {definition.achievement_id: definition for definition in ACHIEVEMENT_DEFINITIONS}
 )
@@ -594,6 +634,13 @@ if len(ACHIEVEMENT_BY_ID) != len(ACHIEVEMENT_DEFINITIONS):
 __all__ = [
     "ACHIEVEMENT_BY_ID",
     "ACHIEVEMENT_DEFINITIONS",
+    "ALICE_ACHIEVEMENT",
+    "ALICE_OUTFIT",
+    "ALICE_THEME",
+    "CLOCK_ACHIEVEMENT",
+    "MIRROR_ACHIEVEMENT_DEFINITIONS",
+    "OUTFIT_ACHIEVEMENTS",
+    "SP_ACHIEVEMENT_DEFINITIONS",
     "AchievementCondition",
     "AchievementConditionKind",
     "AchievementDefinition",

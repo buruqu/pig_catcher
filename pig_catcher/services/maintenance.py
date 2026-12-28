@@ -6,11 +6,14 @@ import asyncio
 import logging
 import re
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from ..assets import AssetCatalogStorage
+from ..domain.collectible_food import ALICE_IMAGE, BIRTHDAY_IMAGES
+from ..domain.mirrors import MIRRORS
 from ..domain.ports import Clock, SystemClock
 from ..infrastructure.database import PigCatcherDatabase
 from ..infrastructure.repositories import (
@@ -18,7 +21,11 @@ from ..infrastructure.repositories import (
     RegulationRepository,
     SocialRepository,
 )
+from ..infrastructure.repositories.operations import asset_paths_sql
 from .command_state import iso_timestamp
+from .mirror_catch import mirror_art
+
+_MIRROR_ASSETS = {f"mirror_art/{key}.png": f"pig-mirror-{key}" for key in MIRRORS}
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +290,15 @@ class MaintenanceRunner:
     def _missing_asset_file_count(self, relative_paths: tuple[str, ...]) -> int:
         missing = 0
         for relative_path in relative_paths:
+            # 包内赠品只识别已登记的甜品图。
+            if relative_path == ALICE_IMAGE or relative_path in BIRTHDAY_IMAGES:
+                path = Path(__file__).resolve().parents[1] / "rendering" / relative_path
+                missing += int(path.resolve() != path or not path.is_file())
+                continue
+            if template := _MIRROR_ASSETS.get(relative_path):
+                if mirror_art(template) is None:
+                    missing += 1
+                continue
             normalized = Path(relative_path)
             candidate = (self.data_dir / normalized).resolve()
             if (
@@ -338,14 +354,20 @@ class MaintenanceRunner:
         )
         stale = files[keep:]
         removed_bytes = 0
+        removed_count = 0
         for path in stale:
-            removed_bytes += self._safe_unlink_backup_file(path)
+            size = self._try_prune_file(path)
+            if size is None:
+                # 主文件仍存在时，其 WAL、SHM 和素材引用都必须保留。
+                continue
+            removed_count += 1
+            removed_bytes += size
             for suffix in ("-wal", "-shm"):
                 sidecar = path.with_name(f"{path.name}{suffix}")
                 if sidecar.is_file() and not sidecar.is_symlink():
-                    removed_bytes += self._safe_unlink_backup_file(sidecar)
+                    removed_bytes += self._try_prune_file(sidecar) or 0
         removed_bytes += self._prune_orphan_backup_sidecars()
-        return len(stale), removed_bytes
+        return removed_count, removed_bytes
 
     def _prune_orphan_backup_sidecars(self) -> int:
         """清理主备份已不存在的历史 WAL/SHM 小文件。"""
@@ -359,8 +381,15 @@ class MaintenanceRunner:
                     and not sidecar.is_symlink()
                     and not database_path.exists()
                 ):
-                    removed_bytes += self._safe_unlink_backup_file(sidecar)
+                    removed_bytes += self._try_prune_file(sidecar) or 0
         return removed_bytes
+
+    def _try_prune_file(self, path: Path) -> int | None:
+        try:
+            return self._safe_unlink_backup_file(path)
+        except PermissionError as exc:
+            self.logger.warning("备份文件暂时无法清理，保留到下次巡检：%s（%s）", path.name, exc)
+            return None
 
     def _safe_unlink_backup_file(self, path: Path) -> int:
         resolved_root = self.backups_dir.resolve()
@@ -385,15 +414,16 @@ class MaintenanceRunner:
         unreadable_count = 0
         for backup_path in backup_files:
             try:
+                # immutable 只读取主文件。有未合并日志时宁可延后清理，也不能漏掉刚写入的素材。
+                for suffix in ("-wal", "-journal"):
+                    journal = backup_path.with_name(backup_path.name + suffix)
+                    if journal.is_file() and journal.stat().st_size:
+                        raise sqlite3.OperationalError("备份仍有关联日志，暂缓清理")
                 uri = f"{backup_path.resolve().as_uri()}?mode=ro&immutable=1"
-                with sqlite3.connect(uri, uri=True, timeout=1.0) as connection:
-                    rows = connection.execute(
-                        """
-                        SELECT image_relpath FROM pig_templates
-                        UNION
-                        SELECT image_relpath FROM food_templates
-                        """
-                    ).fetchall()
+                with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as connection:
+                    columns = {row[1] for row in connection.execute("PRAGMA table_info(pig_templates)")}
+                    sql = asset_paths_sql(include_alternates="alternate_image_relpath" in columns)
+                    rows = connection.execute(sql).fetchall()
                 paths.update(str(row[0]) for row in rows if row and row[0])
             except (OSError, sqlite3.Error) as exc:
                 unreadable_count += 1

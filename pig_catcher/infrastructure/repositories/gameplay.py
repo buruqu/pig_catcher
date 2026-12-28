@@ -6,8 +6,11 @@ import json
 from collections.abc import Mapping, Sequence
 
 from ...domain.enums import RecordType
+from ...domain.errors import DomainValidationError
+from ...domain.mini_mirror import ALICE_TEMPLATE_ID
 from ...domain.models import AssetSelector
 from ..database import DatabaseSession
+from .asset_aliases import resolve_owned_selector
 from .asset_codes import AssetCodeRepository
 from .batch_safety import (
     highest_collaboration_pig_ids_per_template,
@@ -100,8 +103,9 @@ class GameplayRepository:
                 COALESCE(SUM(receipt.catch_quota_cost), 0) AS daily_count,
                 COUNT(*) AS total_count,
                 MAX(receipt.created_at) AS last_acquired_at
-            FROM command_receipts AS receipt
-            CROSS JOIN effective_window
+            -- 先得到重置时点，让收据覆盖索引同时使用起止时间，避免扫描玩家历史。
+            FROM effective_window
+            CROSS JOIN command_receipts AS receipt
             WHERE receipt.player_id = ?
               AND receipt.command_name IN ('pig-catcher.catch', 'pig-catcher.battle.loot')
               AND receipt.created_at >= effective_window.effective_start
@@ -208,6 +212,74 @@ class GameplayRepository:
             values,
         )
 
+    async def issue_edition(
+        self,
+        session: DatabaseSession,
+        *,
+        scope_id: str,
+        pig_instance_id: str,
+        series: str,
+    ) -> int:
+        """在获得事务内按群和款式发号。重复调用只读回原号，已处置的猪仍占号。"""
+        params = {"scope": scope_id, "pig": pig_instance_id, "series": series}
+        await session.execute(
+            """
+            WITH RECURSIVE candidate(n) AS (
+                SELECT COALESCE(MAX(edition_number),0)+1 FROM pig_edition_claims
+                WHERE scope_id=:scope AND series=:series AND initial=1
+                UNION ALL
+                SELECT n+1 FROM candidate JOIN pig_edition_claims
+                ON scope_id=:scope AND series=:series AND edition_number=n
+            )
+            INSERT INTO pig_editions(pig_instance_id,scope_id,series,edition_number)
+            SELECT :pig,:scope,:series,(SELECT MAX(n) FROM candidate)
+            WHERE NOT EXISTS(SELECT 1 FROM pig_editions WHERE pig_instance_id=:pig)
+            """,
+            params,
+        )
+        row = await session.fetch_one(
+            "SELECT edition_number FROM pig_editions WHERE pig_instance_id=:pig AND scope_id=:scope AND series=:series",
+            params,
+        )
+        if row is None:
+            raise DomainValidationError("该猪的收藏序号已归属其他群或款式。")
+        return int(row["edition_number"])
+
+    async def change_edition(
+        self,
+        session: DatabaseSession,
+        *,
+        scope_id: str,
+        pig_instance_id: str,
+        number: int,
+    ) -> int:
+        """改号与上层验券、扣券共用写事务。首发和历次改号均永久占号。"""
+        if type(number) is not int or not 1 <= number <= 99_999_999:
+            raise DomainValidationError("收藏序号须为 1 到 99999999 的整数。")
+        row = await session.fetch_one(
+            "SELECT edition_number FROM pig_editions WHERE pig_instance_id=? AND scope_id=?",
+            (pig_instance_id, scope_id),
+        )
+        if row is None:
+            raise DomainValidationError("这只猪没有本群的特殊收藏序号。")
+        previous = int(row["edition_number"])
+        if previous == number:
+            raise DomainValidationError("新收藏序号与当前序号相同。")
+        cursor = await session.execute(
+            """
+            UPDATE pig_editions SET edition_number=?
+            WHERE pig_instance_id=? AND scope_id=? AND edition_number=?
+              AND NOT EXISTS(
+                  SELECT 1 FROM pig_edition_claims c WHERE c.scope_id=pig_editions.scope_id
+                  AND c.series=pig_editions.series AND c.edition_number=?
+              )
+            """,
+            (number, pig_instance_id, scope_id, previous, number),
+        )
+        if cursor.rowcount != 1:
+            raise DomainValidationError("编号已被占用，请另外修改编号")
+        return previous
+
     async def apply_catch_rewards(
         self,
         session: DatabaseSession,
@@ -282,6 +354,9 @@ class GameplayRepository:
         weight_value: float,
         now: str,
     ) -> bool:
+        if template_id == ALICE_TEMPLATE_ID:
+            # 奇镜图鉴由实例发号与转手记录投影，不计入常规图鉴。
+            return False
         existing = await session.fetch_one(
             """
             SELECT 1
@@ -416,6 +491,8 @@ class GameplayRepository:
             """
             SELECT
                 instance.*,
+                edition.edition_number,
+                edition.series AS edition_series,
                 (SELECT purpose FROM asset_occupancies busy
                  WHERE busy.pig_instance_id=instance.pig_instance_id) AS busy_purpose,
                 EXISTS(SELECT 1 FROM tour_protections protected
@@ -482,6 +559,7 @@ class GameplayRepository:
                     ELSE 0
                 END AS media_visible
             FROM pig_instances AS instance
+            LEFT JOIN pig_editions AS edition ON edition.pig_instance_id = instance.pig_instance_id
             JOIN pig_templates AS template
               ON template.template_id = instance.template_id
             JOIN players AS player
@@ -501,10 +579,8 @@ class GameplayRepository:
         prefer_highest: bool = False,
         available_only: bool = False,
     ) -> list[dict[str, object]]:
-        # 精确匹配优先；若未命中再按“去空白 + 忽略英文大小写”的紧凑名兜底，
-        # 以兼容名称中含空格或英文大小写差异（如“白吃 Token 的猪”）。
-        compact_name = "".join(selector.name.split())
-        parameters: list[object] = [player_id, selector.name, compact_name]
+        selector = await resolve_owned_selector(session, player_id=player_id, selector=selector, pig=True)
+        parameters: list[object] = [player_id, selector.name]
         short_code_clause = ""
         if selector.short_code is not None:
             short_code_clause = "AND instance.short_code COLLATE NOCASE = ?"
@@ -532,11 +608,7 @@ class GameplayRepository:
             FROM pig_instances AS instance
             WHERE instance.owner_player_id = ?
               AND instance.state = 'active'
-              AND (
-                  instance.display_name_snapshot = ?
-                  OR REPLACE(REPLACE(instance.display_name_snapshot, ' ', ''), '　', '')
-                     = ? COLLATE NOCASE
-              )
+              AND instance.display_name_snapshot = ?
               {short_code_clause}
               {available_clause}
             ORDER BY {order_sql}
@@ -779,6 +851,8 @@ class GameplayRepository:
             f"""
             SELECT
                 instance.*,
+                edition.edition_number,
+                edition.series AS edition_series,
                 (SELECT purpose FROM asset_occupancies busy
                  WHERE busy.pig_instance_id=instance.pig_instance_id) AS busy_purpose,
                 EXISTS(SELECT 1 FROM tour_protections protected
@@ -826,6 +900,7 @@ class GameplayRepository:
                     ELSE 0
                 END AS media_visible
             FROM pig_instances AS instance
+            LEFT JOIN pig_editions AS edition ON edition.pig_instance_id = instance.pig_instance_id
             JOIN pig_templates AS template
               ON template.template_id = instance.template_id
             WHERE instance.owner_player_id = ?
@@ -889,6 +964,7 @@ class GameplayRepository:
                 template.display_name,
                 template.rarity,
                 template.description,
+                template.scope_type,
                 template.image_relpath,
                 template.image_fit,
                 template.media_format,

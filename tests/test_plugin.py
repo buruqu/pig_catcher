@@ -236,9 +236,9 @@ async def test_group_reset_command_rejects_unconfigured_user_before_backup(
 def test_plugin_registers_only_explicit_production_commands() -> None:
     plugin = create_plugin()
     components = plugin.get_components()
-    assert len(components) == 91
+    assert len(components) == 95
     commands = {component["name"] for component in components if component["type"] == "COMMAND"}
-    assert len(commands) == 90
+    assert len(commands) == 94
     assert commands == {
         "pig_catcher_achievement_badges",
         "pig_catcher_item_bag",
@@ -268,6 +268,9 @@ def test_plugin_registers_only_explicit_production_commands() -> None:
         "pig_catcher_admin_grant_coins_all",
         "pig_catcher_admin_deduct_coins_all",
         "pig_catcher_admin_grant_asset",
+        "pig_catcher_admin_grant_sp",
+        "pig_catcher_admin_grant_mirror",
+        "pig_catcher_admin_grant_collectible",
         "pig_catcher_admin_grant_resource",
         "pig_catcher_red_packet",
         "pig_catcher_admin_red_packet",
@@ -323,6 +326,7 @@ def test_plugin_registers_only_explicit_production_commands() -> None:
         "pig_catcher_achievements",
         "pig_catcher_achievement_detail",
         "pig_catcher_achievement_equip",
+        "pig_catcher_theme",
         "pig_catcher_achievement_unequip",
         "pig_catcher_achievement_chest",
         "pig_catcher_achievement_memorial_pig",
@@ -361,7 +365,9 @@ def test_empty_command_session_allowlist_keeps_normal_global_registration() -> N
     assert "自动监管" in str(home_card)
     assert "群公告" in str(home_card)
     assert "/plugin-config?plugin=local.pig-catcher" in str(home_card)
-    assert "以当前部署配置的作用域为准" in str(home_card)
+    assert str(home_card).count("打开运营控制") == 1
+    assert "/抓猪状态" in str(home_card)
+    assert "/猪管监管" in str(home_card)
     serialized = str(components)
     assert "EVENT_HANDLER" not in serialized
     assert "LLM" not in serialized
@@ -451,6 +457,9 @@ def test_admin_command_patterns_claim_only_the_documented_syntax() -> None:
             "/猪管发猪 @玩家 地球猪",
             "/猪管发菜 official-openid 彩彩修车饭 Pig9Fun",
         ),
+        "pig_catcher_admin_grant_mirror": ("/猪管发奇镜 @玩家 爱丽丝猪", "/猪管发奇镜 自己 全部"),
+        "pig_catcher_admin_grant_collectible": ("/猪管发藏品美食 自己 存档点苏打冻",),
+        "pig_catcher_admin_grant_sp": ("/猪管发SP @玩家 迷星企鹅猪", "/猪管发SP 自己 全部"),
         "pig_catcher_admin_remove_asset": (
             "/猪管删猪 @玩家 地球猪#A1B2C3D4",
             "/猪管删菜 official-openid 彩彩修车饭#1234ABCD",
@@ -1116,7 +1125,7 @@ async def test_major_food_events_publish_once_and_keep_full_text_fallback(
     actor = CommandIdentity(
         scope=ScopeKey("qq", "10001"),
         stream_id="stream-10001",
-        user_id="1455722694",
+        user_id="1000000001",
         display_name="千早の花火",
         message_id="seed-major-foods",
         group_name="官方群-CEAB3520",
@@ -1201,7 +1210,7 @@ async def test_major_food_events_publish_once_and_keep_full_text_fallback(
         message = build_message(
             group_id="10001",
             group_name="官方群-CEAB3520",
-            user_id="1455722694",
+            user_id="1000000001",
             display_name="千早の花火",
             message_id=message_id,
         )
@@ -1215,7 +1224,7 @@ async def test_major_food_events_publish_once_and_keep_full_text_fallback(
         assert "全群<br>通告" in html
         assert title in html and hero in html
         assert "千早の花火" in html
-        assert "1455722694" not in html
+        assert "1000000001" not in html
         assert options["allow_network"] is False
         duplicate = await plugin.handle_eat(
             stream_id="stream-10001",
@@ -1231,7 +1240,7 @@ async def test_major_food_events_publish_once_and_keep_full_text_fallback(
             build_message(
                 group_id="10001",
                 group_name="官方群-CEAB3520",
-                user_id="1455722694",
+                user_id="1000000001",
                 display_name="千早の花火",
                 message_id="eat-sugar-fallback",
             ),
@@ -1244,14 +1253,14 @@ async def test_major_food_events_publish_once_and_keep_full_text_fallback(
     assert "【全群大事件 · 糖醋排骨登场】" in sent_text
     assert "千早の花火" in sent_text
     assert "尚未重置额度" in sent_text
-    assert "1455722694" not in sent_text
+    assert "1000000001" not in sent_text
     cloud_fallback = await plugin.handle_eat(
         stream_id="stream-10001",
         **_command_kwargs(
             build_message(
                 group_id="10001",
                 group_name="官方群-CEAB3520",
-                user_id="1455722694",
+                user_id="1000000001",
                 display_name="千早の花火",
                 message_id="eat-cloud-fallback",
             ),
@@ -1264,7 +1273,7 @@ async def test_major_food_events_publish_once_and_keep_full_text_fallback(
     assert "【全群大事件 · 神龙临世】" in cloud_text
     assert "18,888" in cloud_text and "1,680" in cloud_text
     assert "五星、六星相对权重 ×8" in cloud_text
-    assert "1455722694" not in cloud_text
+    assert "1000000001" not in cloud_text
     await plugin.on_unload()
 
 
@@ -1957,7 +1966,7 @@ async def test_quota_reset_event_render_failure_uses_major_event_receipt_text(
     identity = CommandIdentity(
         scope=ScopeKey("qq", "10001"),
         stream_id="stream-10001",
-        user_id="1455722694",
+        user_id="1000000001",
         display_name="千早の花火",
         message_id="seed-reset-event-fallback",
         group_name="官方群-CEAB3520",
@@ -2039,7 +2048,7 @@ async def test_quota_reset_event_render_failure_uses_major_event_receipt_text(
             build_message(
                 group_id="10001",
                 group_name="官方群-CEAB3520",
-                user_id="1455722694",
+                user_id="1000000001",
                 display_name="千早の花火",
                 message_id="reset-event-fallback",
             )
@@ -2052,7 +2061,7 @@ async def test_quota_reset_event_render_failure_uses_major_event_receipt_text(
     assert "发动群友：千早の花火" in sent_text
     assert "各开启 10 次" in sent_text
     assert "×10.04" in sent_text
-    assert "1455722694" not in sent_text
+    assert "1000000001" not in sent_text
     await plugin.on_unload()
 
 

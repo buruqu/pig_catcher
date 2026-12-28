@@ -98,7 +98,8 @@ async def test_dispatch_mutations_render_and_failure_falls_back_without_rededuct
         )
         assert result[0] and "欢迎回家" in result[1]
         assert len(context.send.images) == 4
-        assert "旅行补给" in context.render.calls[-1][0]
+        assert "猪币" in context.render.calls[-1][0]
+        assert "旅行补给" not in context.render.calls[-1][0]
     finally:
         await plugin.on_unload()
 

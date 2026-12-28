@@ -11,7 +11,7 @@ from typing import Any
 
 from .errors import GameplayError
 
-DISPATCH_VERSION = 1
+DISPATCH_VERSION = 2
 BLOCK_MS = 4 * 60 * 60 * 1000
 MATERIAL_SCALE = 10_000_000
 DURATIONS = (4, 8, 12, 24)
@@ -25,6 +25,9 @@ MATERIALS = {
     "travel-notes": "远行手记",
 }
 BASIC_MATERIALS = tuple(MATERIALS)[:4]
+RETIRED_TOOL_PRICES = {"region-map": 460, "sorting-box": 370}
+COINS_PER_UNIT = 10
+DUPLICATE_SOUVENIR_COINS = 20
 TAGS = frozenset(("后勤", "搜寻", "搬运", "采掘", "机械", "研究", "灵巧", "探路", "音乐器材", "交涉"))
 
 
@@ -111,31 +114,31 @@ ENCOUNTER_STORIES = {
         "materials": "小队沿着车辙找到一处野餐旧营地，把散落的干净补给仔细装进了行囊。",
         "notes": "路口的老邮筒夹着一页路线手记，猪猪认真补画了容易走错的那条岔路。",
         "souvenir": "一阵风翻开草丛，露出一件小小的旅行纪念。它们决定把今天的好运带回家。",
-        "recipe": "巡路员教了它们一招收拾行李的办法，还把器具配方和一件样品交给了小队。",
+        "recipe": "巡路员教了它们一招收拾行李的办法，还把一件随身器具交给了小队。",
     },
     "echo-mine": {
         "materials": "小队循着清脆的敲击声找到一条浅矿脉，只采走松动的矿石，给岩壁留下了支撑。",
         "notes": "旧矿灯旁有一本防迷路笔记，猪猪照着回声的方向，补上了几处转弯标记。",
         "souvenir": "离开矿道前，它们在废弃值班亭找到一件旧纪念，像是矿洞寄来的一封回信。",
-        "recipe": "退休矿工演示了一件随身器具的用法，小队收下配方与样品，还多听了一段矿洞故事。",
+        "recipe": "退休矿工演示了一件随身器具的用法，小队收下器具，还多听了一段矿洞故事。",
     },
     "old-workshop": {
         "materials": "落满灰尘的抽屉终于拉开了。猪猪把还能使用的小零件分门别类，没带走生锈的废料。",
         "notes": "工作台下压着一页修理记录，小队把褪色的尺寸抄清，又在旁边画了一只满意的猪。",
         "souvenir": "旧机器吐出最后一张检修签，旁边还挂着一件小纪念。它们郑重收好了这次来访的证明。",
-        "recipe": "一本工具册没有被雨水打湿，猪猪照图装好样品，连同完整配方一起打包。",
+        "recipe": "一本工具册没有被雨水打湿，猪猪照图装好器具，小心地包好带回家。",
     },
     "windbell-forest": {
         "materials": "风吹下几束柔韧的纤维，小队只收集已经脱落的部分，让枝头的风铃继续歌唱。",
         "notes": "林间向导送来一页辨风手记，猪猪学会先听铃声，再决定下一段路往哪里走。",
         "souvenir": "树洞里安静躺着一件林地纪念，像是昨天的风特意留下的礼物。小队给树洞放回一片落叶。",
-        "recipe": "守林人分享了一张旅行器具配方，把试好的成品送给小队，叮嘱它们天黑前记好路标。",
+        "recipe": "守林人把试好的旅行器具送给小队，叮嘱它们天黑前记好路标。",
     },
     "old-stage-warehouse": {
-        "materials": "旧音箱旁还有一箱可用的舞台组件，小队逐件检查接口，给下一次演出攒下可靠的配件。",
+        "materials": "旧音箱旁还有一箱可用的舞台组件，小队逐件检查接口，帮仓库整理好了演出用的配件。",
         "notes": "调音台下留着一页演出手记，上面记的不是掌声，而是每一次按时亮起的灯。",
         "souvenir": "小队在票根盒里找到一件舞台纪念，虽然灯光已经熄灭，那晚的热闹好像还在。",
-        "recipe": "仓库管理员讲解了巡路器具的收纳办法，并交给它们完整配方和一件备用成品。",
+        "recipe": "仓库管理员讲解了巡路器具的收纳办法，并交给它们一件备用器具。",
     },
 }
 
@@ -144,35 +147,26 @@ ENCOUNTER_STORIES = {
 class TravelTool:
     tool_id: str
     name: str
-    costs: tuple[tuple[str, int], ...]
     summary: str
 
 
 TOOLS = (
     TravelTool(
-        "region-map",
-        "区域地图",
-        (("travel-supplies", 3), ("machine-parts", 1)),
-        "返程时最多将4份通用补给等量改成指定基础材料，不改近郊主产物。",
-    ),
-    TravelTool(
         "souvenir-camera",
         "纪念相机",
-        (("travel-supplies", 4), ("agility-fiber", 2)),
         "命中纪念品分支时优先未拥有的本区纪念品，不增加奇遇概率。",
     ),
     TravelTool(
         "encounter-compass",
         "奇遇罗盘",
-        (("travel-supplies", 8), ("machine-parts", 4), ("travel-notes", 1)),
         "本趟第一次奇遇提供两个固定候选；返程后选择，下次出发仍未选则按预设选择。",
     ),
-    TravelTool(
-        "sorting-box",
-        "整理箱",
-        (("travel-supplies", 2), ("machine-parts", 1)),
-        "返程后将指定材料超出保留量的整数部分按3:1整理成另一种基础材料。",
-    ),
+)
+# 旧版抽取顺序和命令输入仍可读，退役器具不再加入商城和玩家库存。
+LEGACY_TOOLS = (
+    TravelTool("region-map", "区域地图", "已停用"),
+    *TOOLS,
+    TravelTool("sorting-box", "整理箱", "已停用"),
 )
 TOOLS_BY_ID = {tool.tool_id: tool for tool in TOOLS}
 
@@ -187,10 +181,10 @@ def region_definition(value: str) -> Region:
 
 def tool_definition(value: str) -> TravelTool:
     normalized = str(value).strip().casefold()
-    for tool in TOOLS:
+    for tool in LEGACY_TOOLS:
         if normalized in (tool.name.casefold(), tool.tool_id):
             return tool
-    raise DispatchError(f"未找到器具“{value}”，请先查看 /派遣背包 配方。")
+    raise DispatchError(f"未找到器具“{value}”，请先查看 /猪猪商城 派遣。")
 
 
 def material_id(value: str, *, basic_only: bool = False) -> str:
@@ -198,7 +192,7 @@ def material_id(value: str, *, basic_only: bool = False) -> str:
     for key, name in MATERIALS.items():
         if normalized in (key, name.casefold()) and (not basic_only or key in BASIC_MATERIALS):
             return key
-    raise DispatchError("材料名称不正确；转换只支持矿石、机关零件、灵巧纤维和舞台组件的完整名称。")
+    raise DispatchError("材料名称不正确。材料转换已停用，未扣费。")
 
 
 def proficiency(hours: int) -> int:
@@ -250,6 +244,20 @@ def block_yield(member_count: int, bonus_ppm: int) -> tuple[int, int]:
     return 6 * tenths * (1_000_000 + bonus_ppm), 2 * tenths * (1_000_000 + bonus_ppm)
 
 
+def travel_coins(primary_units: int, supply_units: int) -> int:
+    """预览和结算共用同一换算。先合计全程有效块的定点收益，最后舍去不足一枚的部分。"""
+    return (primary_units + supply_units) * COINS_PER_UNIT // MATERIAL_SCALE
+
+
+def option_coins(option: dict[str, Any]) -> int:
+    """兼容已冻结的旧奇遇候选；它们仅在尚未结算时按新规则发币。"""
+    if option["kind"] in ("coins", "windfall"):
+        return int(option["coins"])
+    if option["kind"] in ("materials", "notes"):
+        return int(option["quantity"]) * (100 if option["material_id"] == "travel-notes" else COINS_PER_UNIT)
+    return RETIRED_TOOL_PRICES.get(option.get("tool_id", ""), 0)
+
+
 def exploration_step(tenths: int, member_count: int, misses: int, roll: float) -> tuple[int, int, bool, bool]:
     if not (0 <= roll < 1 and 0 <= misses <= 9 and 0 <= tenths <= 9 and 1 <= member_count <= 3):
         raise DispatchError("奇遇状态或随机数越界。")
@@ -280,6 +288,7 @@ def encounter_options(
     camera: bool,
     known: set[str],
     count: int = 1,
+    version: int = DISPATCH_VERSION,
 ) -> list[dict[str, Any]]:
     """区域事件是静态作者内容；特长只调整分支，不改10%判定或保底。"""
     branches = ["materials"] * 4 + ["notes"] * 2 + ["souvenir"] * 3 + ["recipe", "story"]
@@ -311,9 +320,20 @@ def encounter_options(
             index = indices[int(pick * len(indices))]
             option.update(souvenir_id=souvenir_id(region.region_id, index), name=region.souvenirs[index], quantity=1)
         elif branch == "recipe":
-            tool = TOOLS[int(pick * len(TOOLS))]
+            tools = LEGACY_TOOLS if version == 1 else TOOLS
+            tool = tools[int(pick * len(tools))]
             option.update(tool_id=tool.tool_id, name=tool.name, quantity=1)
         options.append(option)
+    if version == DISPATCH_VERSION:
+        for option in options:
+            if option["kind"] in ("materials", "notes"):
+                amount = option_coins(option)
+                kind = "coins" if option["kind"] == "materials" else "windfall"
+                option.pop("material_id")
+                option.pop("quantity")
+                option.update(kind=kind, coins=amount, event_id=f"{region.region_id}:{kind}")
+            elif option["kind"] == "recipe":
+                option.update(kind="tool", event_id=f"{region.region_id}:tool")
     return options
 
 

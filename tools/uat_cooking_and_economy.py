@@ -41,6 +41,9 @@ def parse_args() -> argparse.Namespace:
 def configure_plugin(plugin: Any) -> None:
     config = plugin.get_default_config()
     config["maintenance"]["enabled"] = False
+    # Isolate command delivery from optional unlock and leaderboard notifications.
+    config["features"]["achievements_enabled"] = False
+    config["features"]["weekly_competitions_enabled"] = False
     config["catching"]["cooldown_seconds"] = 0
     config["catching"]["daily_limit"] = 100
     config["cooking"]["cook_cooldown_seconds"] = 0

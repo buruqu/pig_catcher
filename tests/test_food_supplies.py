@@ -10,8 +10,8 @@ from uuid import uuid4
 
 import pytest
 
+from pig_catcher.config.model import CookingSection, EconomySection
 from pig_catcher.domain.activity_achievements import ACTIVITY_REWARDS
-from pig_catcher.domain.dispatch import MATERIAL_SCALE
 from pig_catcher.domain.errors import AssetStateConflictError, FoodEffectError, ReceiptConflictError
 from pig_catcher.domain.food_supplies import (
     FOOD_SUPPLY_PACK,
@@ -25,25 +25,33 @@ from pig_catcher.infrastructure.repositories.achievements import AchievementRepo
 from pig_catcher.infrastructure.repositories.economy import EconomyRepository
 from pig_catcher.infrastructure.repositories.framework import FrameworkRepository
 from pig_catcher.infrastructure.repositories.materials import MaterialRepository
+from pig_catcher.rendering.adapters import food_card_view, food_catalog_view
 from pig_catcher.services.achievement_rewards import AchievementRewardService
 from pig_catcher.services.achievements import AchievementService
+from pig_catcher.services.economy import (
+    EconomyService,
+    FoodCatalogEntry,
+    FoodCatalogPage,
+    food_view_from_row,
+    format_food_detail_summary,
+)
 from pig_catcher.services.food_supplies import FoodSupplyGrant, grant_food_supply_pack
 
 from .test_economy import FixedClock, _database_with_catalog
 
 NOW = "2026-07-28T04:00:00.000Z"
 EXPECTED = {
-    "sausage-pig": (4, {("material", "travel-supplies"): 18, ("ticket", "dispatch-bill"): 1}),
-    "pig-fries": (4, {("material", "training-ore"): 12, ("material", "machine-parts"): 8}),
-    "pig-cola": (4, {("material", "stage-components"): 12, ("ticket", "tour-steady-stage"): 1}),
+    "sausage-pig": (4, {("coin", "pig-coin"): 180, ("ticket", "dispatch-bill"): 1}),
+    "pig-fries": (4, {("coin", "pig-coin"): 200}),
+    "pig-cola": (4, {("coin", "pig-coin"): 120, ("ticket", "tour-steady-stage"): 1}),
     "pig-chocolate": (
         5,
-        {("material", "training-ore"): 40, ("material", "agility-fiber"): 24, ("ticket", "training-rebate"): 2},
+        {("coin", "pig-coin"): 640, ("ticket", "training-rebate"): 2},
     ),
     "pig-burger-meal": (
         5,
         {
-            ("chest", "materials-choice"): 48,
+            ("coin", "pig-coin"): 480,
             ("ticket", "dispatch-luggage"): 1,
             ("ticket", "tour-date"): 1,
             ("ticket", "training-rebate"): 1,
@@ -114,10 +122,11 @@ async def _grant(database, food_id, actor, pack_id, *, source="eat-key", consume
 
 async def _quantities(database, actor) -> dict[tuple[str, str], int]:
     async with database.transaction(immediate=False) as session:
-        materials = await MaterialRepository().balances(session, actor.player_id)
+        row = await session.fetch_one("SELECT coin_balance FROM players WHERE player_id=?", (actor.player_id,))
+        balance = row[0] if row else 0
         rewards = await AchievementRepository().reward_rows(session, player_id=actor.player_id)
     return {
-        **{("material", key): value for key, value in materials.items()},
+        **({("coin", "pig-coin"): balance} if balance else {}),
         **{(str(row["reward_type"]), str(row["reward_id"])): int(row["quantity"]) for row in rewards},
     }
 
@@ -151,7 +160,10 @@ def test_supply_params_reject_unknown_arbitrary_grants(params):
         ("material", "fake-material", 1),
         ("ticket", "fake-ticket", 1),
         ("chest", "dispatch-bill", 1),
-        ("coin", "pig-coin", 1),
+        ("coin", "fake-coin", 1),
+        ("coin", "pig-coin", 0),
+        ("chest", "materials-choice", 1),
+        ("material", "training-ore", 1),
     ],
 )
 def test_supply_declarations_reject_invalid_rewards(kind, key, quantity):
@@ -162,6 +174,32 @@ def test_supply_declarations_reject_invalid_rewards(kind, key, quantity):
 @pytest.mark.parametrize("pack_id", EXPECTED)
 async def test_supply_grants_existing_inventory_without_natural_activity(db, pack_id):
     food_id, actor = await _food(db, pack_id)
+    old = await db.fetch_one("SELECT * FROM food_instances WHERE food_instance_id=?", (food_id,))
+    food = food_view_from_row(dict(old))
+    catalog = FoodCatalogEntry(
+        template_id=food.template_id,
+        display_name=food.display_name,
+        rarity=food.rarity,
+        description="",
+        image_relpath="",
+        image_fit="contain",
+        media_format="PNG",
+        is_animated=False,
+        frame_count=1,
+        discovered=True,
+        acquired_count=1,
+        best_portion_weight=3,
+        first_acquired_at=NOW,
+        last_acquired_at=NOW,
+        recipe_tags=(),
+        effect_id=food.effect_id,
+        effect_params=food.effect_params,
+    )
+    page = FoodCatalogPage("补给玩家", 1, None, False, 1, 1, (catalog,))
+    summary = food_catalog_view(page).items[0].effect_summary
+    assert summary == food_card_view(food, mode_label="美食详情").effect_summary
+    assert summary in format_food_detail_summary(food)
+    assert f"猪币×{EXPECTED[pack_id][1]['coin', 'pig-coin']}" in summary and "材料" not in summary
     result = await _grant(db, food_id, actor, pack_id)
     assert not result.replayed
     assert await _quantities(db, actor) == EXPECTED[pack_id][1]
@@ -176,12 +214,13 @@ async def test_supply_grants_existing_inventory_without_natural_activity(db, pac
         "achievement_coupon_selection",
         "achievement_coupon_uses",
         "player_food_effects",
-        "currency_ledger",
+        "material_ledger",
     ):
         assert (await db.fetch_one(f"SELECT COUNT(*) FROM {table}"))[0] == 0
-    records = await db.fetch_all("SELECT * FROM material_ledger")
-    assert len(records) == sum(kind == "material" for kind, _ in EXPECTED[pack_id][1])
-    assert all(row["source_kind"] == FOOD_SUPPLY_PACK and row["source_id"] == food_id for row in records)
+    records = await db.fetch_all("SELECT * FROM currency_ledger")
+    assert len(records) == 1
+    assert records[0]["reason_code"] == FOOD_SUPPLY_PACK and records[0]["source_object_id"] == food_id
+    assert records[0]["amount"] == records[0]["balance_after"] == EXPECTED[pack_id][1]["coin", "pig-coin"]
     async with db.transaction(immediate=False) as session:
         assert await MaterialRepository().reconcile(session) == []
     operation = await db.fetch_one("SELECT * FROM achievement_operations")
@@ -198,7 +237,7 @@ async def test_supply_replay_survives_spending_and_restart(db):
     initial = await _grant(db, food_id, actor, "pig-burger-meal")
     async with db.transaction() as session:
         assert await AchievementRepository().consume_reward(
-            session, player_id=actor.player_id, reward_type="chest", reward_id="materials-choice", quantity=7, now=NOW
+            session, player_id=actor.player_id, reward_type="ticket", reward_id="tour-date", quantity=1, now=NOW
         )
     for restart in (False, True):
         if restart:
@@ -207,7 +246,8 @@ async def test_supply_replay_survives_spending_and_restart(db):
         replay = await _grant(db, food_id, actor, "pig-burger-meal", consume=False)
         assert replay.replayed
         assert replay.payload() == initial.payload()
-        assert (await _quantities(db, actor))["chest", "materials-choice"] == 41
+        assert (await _quantities(db, actor)).get(("ticket", "tour-date"), 0) == 0
+        assert (await _quantities(db, actor))["coin", "pig-coin"] == 480
     assert (await db.fetch_one("SELECT COUNT(*) FROM achievement_operations"))[0] == 1
     assert (await db.fetch_one("SELECT COUNT(*) FROM audit_events"))[0] == 1
 
@@ -252,15 +292,15 @@ async def test_supply_stacks_separate_foods_and_keeps_material_remainders(db):
         )
     await _grant(db, food_id, actor, "sausage-pig", source="first")
     second = await _grant(db, other_id, actor, "sausage-pig", source="second")
-    assert {item.reward_id: item.balance_after for item in second.items} == {"travel-supplies": 36, "dispatch-bill": 2}
+    assert {item.reward_id: item.balance_after for item in second.items} == {"pig-coin": 360, "dispatch-bill": 2}
     row = await db.fetch_one("SELECT * FROM material_balances WHERE player_id=?", (actor.player_id,))
-    assert row["quantity"] == 36 and row["remainder_units"] == 7_000_000
+    assert row["quantity"] == 0 and row["remainder_units"] == 7_000_000
     async with db.transaction(immediate=False) as session:
         assert await MaterialRepository().reconcile(session) == []
 
 
 @pytest.mark.parametrize("failure", ["in-reward", "after-helper"])
-async def test_supply_rolls_back_food_material_coupon_and_audit(db, monkeypatch, failure):
+async def test_supply_rolls_back_food_coins_coupon_and_audit(db, monkeypatch, failure):
     food_id, actor = await _food(db)
     original = AchievementRepository.grant_reward
 
@@ -279,7 +319,7 @@ async def test_supply_rolls_back_food_material_coupon_and_audit(db, monkeypatch,
             raise RuntimeError("injected post-helper failure")
     assert await _quantities(db, actor) == {}
     assert (await db.fetch_one("SELECT state FROM food_instances WHERE food_instance_id=?", (food_id,)))[0] == "active"
-    for table in ("material_ledger", "achievement_operations", "audit_events"):
+    for table in ("material_ledger", "currency_ledger", "achievement_operations", "audit_events"):
         assert (await db.fetch_one(f"SELECT COUNT(*) FROM {table}"))[0] == 0
     monkeypatch.setattr(AchievementRepository, "grant_reward", original)
     result = await _grant(db, food_id, actor, "sausage-pig")
@@ -378,20 +418,24 @@ async def test_supply_tickets_work_in_existing_selection_command(db, pack_id, ti
     assert row[0] == ticket_id
 
 
-async def test_supply_choice_reuses_exact_quantity_confirmation_and_bag(db):
-    food_id, actor = await _food(db, "pig-burger-meal")
-    await _grant(db, food_id, actor, "pig-burger-meal")
+async def test_old_burger_snapshot_grants_coins_and_tickets_without_chest_or_conversion(db):
+    _, actor = await _food(db, "pig-burger-meal")
+    economy = EconomyService(db, CookingSection(), EconomySection(), clock=FixedClock())
+    eaten = await economy.eat(actor, "猪堡套餐")
+    duplicate = await economy.eat(actor, "猪堡套餐")
+    assert eaten.coin_balance == duplicate.coin_balance == 480 and not duplicate.receipt_created
+    assert "猪币×480" in eaten.receipt.text_summary and "材料" not in eaten.receipt.text_summary
     service = AchievementRewardService(AchievementService(db, clock=FixedClock()))
     bag = await service.execute(actor, "查看")
-    assert all(ACTIVITY_REWARDS[key]["name"] in bag.view.text() for _, key in EXPECTED["pig-burger-meal"][1])
-    await service.execute(replace(actor, message_id="preview-material"), "材料 基础材料自选份 训练矿石 17")
-    assert (await _quantities(db, actor))["chest", "materials-choice"] == 48
-    confirmation = replace(actor, message_id="confirm-material")
-    await service.execute(confirmation, "确认")
-    await service.execute(confirmation, "确认")
-    current = await _quantities(db, actor)
-    assert current["chest", "materials-choice"] == 31
-    assert current["material", "training-ore"] == 17
-    ledger = await db.fetch_one("SELECT source_kind,delta_units FROM material_ledger")
-    assert ledger["source_kind"] == "achievement-choice" and ledger["delta_units"] == 17 * MATERIAL_SCALE
-    assert (await db.fetch_one("SELECT COUNT(*) FROM activity_facts"))[0] == 0
+    assert all(
+        ACTIVITY_REWARDS[key]["name"] in bag.view.text()
+        for kind, key in EXPECTED["pig-burger-meal"][1]
+        if kind == "ticket"
+    )
+    assert "材料自选" not in bag.view.text()
+    for cmd in ("材料 基础材料自选份 训练矿石 17", "确认", "取消"):
+        result = await service.execute(replace(actor, message_id=cmd), cmd)
+        assert "已停用" in result.view.banner
+    assert await _quantities(db, actor) == EXPECTED["pig-burger-meal"][1]
+    assert (await db.fetch_one("SELECT COUNT(*) FROM material_ledger"))[0] == 0
+    assert (await db.fetch_one("SELECT COUNT(*) FROM currency_ledger"))[0] == 1

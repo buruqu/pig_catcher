@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..config.model import RankingSection, TradingSection
+from ..domain.collectible_food import COLLECTIBLE_LABEL, COLLECTIBLE_PREFIX, parse_collectible_reference
 from ..domain.display import format_length, format_weight
 from ..domain.enums import AssetKind, ReceiptSendStatus, TradeStatus
 from ..domain.errors import (
@@ -46,6 +47,7 @@ from ..infrastructure.repositories import (
     SocialRepository,
 )
 from ..infrastructure.repositories.activity_locks import require_unoccupied
+from ..infrastructure.repositories.collectible_food import find_collectible
 from ..infrastructure.repositories.restrictions import (
     GIFT_TRANSFER_BAN,
     PLUGIN_ACCESS_BAN,
@@ -58,7 +60,7 @@ from .command_state import (
     validate_existing_receipt,
 )
 from .economy import FoodView, food_view_from_row
-from .gameplay import PigView, pig_view_from_row
+from .gameplay import PigView, ProfileExhibit, _profile_exhibit, pig_view_from_row
 from .receipts import request_fingerprint
 from .regulation import RegulationOutcome, RegulationService
 
@@ -81,10 +83,15 @@ class SocialAsset:
     rarity: int
     official_value: int
     detail_text: str
+    edition_code: str = ""
+
+    @property
+    def display_code(self) -> str:
+        return self.edition_code or self.short_code
 
     @property
     def selector(self) -> str:
-        return f"{self.display_name}#{self.short_code}"
+        return f"{self.display_name}#{self.display_code}"
 
     @property
     def kind_label(self) -> str:
@@ -221,6 +228,7 @@ def _asset_payload(asset: SocialAsset) -> dict[str, object]:
         "instance_id": asset.instance_id,
         "display_name": asset.display_name,
         "short_code": asset.short_code,
+        **({"edition_code": asset.edition_code} if asset.edition_code else {}),
         "rarity": asset.rarity,
         "official_value": asset.official_value,
         "detail_text": asset.detail_text,
@@ -233,6 +241,7 @@ def _asset_from_payload(payload: Mapping[str, object]) -> SocialAsset:
         instance_id=str(payload["instance_id"]),
         display_name=str(payload["display_name"]),
         short_code=str(payload["short_code"]),
+        edition_code=str(payload.get("edition_code") or ""),
         rarity=int(payload["rarity"]),
         official_value=int(payload["official_value"]),
         detail_text=str(payload.get("detail_text") or ""),
@@ -243,6 +252,7 @@ def _social_asset_from_pig(pig: PigView) -> SocialAsset:
     return SocialAsset(
         asset_kind=AssetKind.PIG,
         instance_id=pig.pig_instance_id,
+        edition_code=pig.edition_code,
         display_name=pig.display_name,
         short_code=pig.short_code,
         rarity=pig.rarity,
@@ -255,11 +265,13 @@ def _social_asset_from_food(food: FoodView) -> SocialAsset:
     return SocialAsset(
         asset_kind=AssetKind.FOOD,
         instance_id=food.food_instance_id,
-        display_name=food.display_name,
+        display_name=(COLLECTIBLE_PREFIX if food.is_collectible else "") + food.display_label,
         short_code=food.short_code,
         rarity=food.rarity,
         official_value=food.official_value,
-        detail_text=f"{format_weight(food.portion_weight)} · {food.fat_label}",
+        detail_text=(
+            COLLECTIBLE_LABEL if food.is_collectible else f"{format_weight(food.portion_weight)} · {food.fat_label}"
+        ),
     )
 
 
@@ -283,11 +295,13 @@ def _showcase_food(food: FoodView) -> ShowcaseAsset:
     return ShowcaseAsset(
         asset_kind=AssetKind.FOOD,
         instance_id=food.food_instance_id,
-        display_name=food.display_name,
+        display_name=(COLLECTIBLE_PREFIX if food.is_collectible else "") + food.display_label,
         short_code=food.short_code,
         rarity=food.rarity,
         official_value=food.official_value,
-        detail_text=f"{format_weight(food.portion_weight)} · {food.fat_label}",
+        detail_text=(
+            COLLECTIBLE_LABEL if food.is_collectible else f"{format_weight(food.portion_weight)} · {food.fat_label}"
+        ),
         image_relpath=food.image_relpath,
         image_fit=food.image_fit,
         media_visible=food.media_visible,
@@ -374,10 +388,16 @@ def format_showcase_summary(result: ShowcaseResult) -> str:
         return f"【展示设置】已取消{kind_label}展示位。"
     if result.asset is None:
         raise RuntimeError("展示设置结果缺少资产。")
-    return (
-        f"【展示设置】已将{kind_label}展示位设为 "
-        f"{'★' * result.asset.rarity} {result.asset.selector}。"
-    )
+    text = f"【展示设置】已将{kind_label}展示位设为 {'★' * result.asset.rarity} {result.asset.selector}。"
+    if result.asset_kind is AssetKind.PIG and result.asset.edition_code:
+        from ..domain.mirror_outfits import mirror_set_key
+
+        if mirror_set_key(result.asset.display_name):
+            text += (
+                f"\n/展示猪猪 {result.asset.selector} 重播登场。"
+                f"\n解锁后发 /佩戴成就 {result.asset.display_name}，用 /主题背景 切换。"
+            )
+    return text
 
 
 def format_ranking_summary(page: RankingPage) -> str:
@@ -1336,6 +1356,31 @@ class SocialService:
             entries=tuple(entries),
         )
 
+    async def showcase_receipt_exhibit(
+        self, identity: CommandIdentity, result: ShowcaseResult,
+    ) -> ProfileExhibit | None:
+        """发送前只读复核当前展示位，不按同名资产为旧回执补图。"""
+        asset = result.asset
+        receipt = result.receipt
+        if (
+            result.cleared or not asset or not asset.instance_id or asset.asset_kind != result.asset_kind
+            or receipt.player_id != identity.player_id or receipt.scope_id != identity.scope.value
+            or receipt.result_object_id != asset.instance_id
+        ):
+            return None
+        kind = result.asset_kind.value
+        async with self.database.transaction(immediate=False) as session:
+            row = await self.repository.showcase_row(session, player_id=identity.player_id)
+        if row.get(f"{kind}_instance_id") != asset.instance_id:
+            return None
+        current = _profile_exhibit(row, kind)
+        if (
+            not current or current.name != asset.display_name or current.rarity != asset.rarity
+            or current.short_code != asset.short_code or current.edition_code != asset.edition_code
+        ):
+            return None
+        return current
+
     async def showcase_names(
         self,
         identity: CommandIdentity,
@@ -1352,7 +1397,11 @@ class SocialService:
                 player_id=identity.player_id,
             )
         pig = str(row.get("pig_display_name") or "")
-        pig_code = str(row.get("pig_short_code") or "")
+        pig_code = (
+            f"{row['pig_edition_number']:08d}"
+            if row.get("pig_edition_number")
+            else str(row.get("pig_short_code") or "")
+        )
         food = str(row.get("food_display_name") or "")
         food_code = str(row.get("food_short_code") or "")
         return (
@@ -1502,8 +1551,12 @@ class SocialService:
         selector_text: str,
         allow_favorite: bool = False,
     ) -> tuple[SocialAsset, PigView | None, FoodView | None]:
-        selector = parse_asset_selector(selector_text)
+        reference = parse_collectible_reference(selector_text) if asset_kind is AssetKind.FOOD else None
+        if reference and not allow_favorite:
+            raise AssetStateConflictError("藏品美食已使用，只能查看和展示。")
+        selector = parse_asset_selector(selector_text) if reference is None else None
         if asset_kind is AssetKind.PIG:
+            assert selector is not None
             rows = await self.gameplay_repository.find_active_pigs(
                 session,
                 player_id=identity.player_id,
@@ -1548,15 +1601,21 @@ class SocialService:
                 )
             return _social_asset_from_pig(pig), pig, None
         rows = await self.economy_repository.find_active_foods(
-            session,
-            player_id=identity.player_id,
-            selector=selector,
-            prefer_highest=allow_favorite,
-        )
+            session, player_id=identity.player_id, selector=selector, prefer_highest=allow_favorite,
+        ) if selector is not None else []
+        if not rows and allow_favorite and (reference or (selector and not selector.short_code)):
+            name, code = reference or (selector.name, None)
+            archive = await find_collectible(session, player_id=identity.player_id, name=name, code=code)
+            if archive:
+                row = await self.economy_repository.get_food_by_instance_id(session, food_instance_id=archive)
+                if row and row.get("collectible_code"):
+                    collectible = food_view_from_row(row, show_collectible=True)
+                    return _social_asset_from_food(collectible), None, collectible
         if not rows:
             raise FoodNotFoundError(
                 f"你的美食背包中找不到“{selector_text.strip()}”。"
             )
+        assert selector is not None
         if selector.short_code is None:
             eligible = (
                 rows
@@ -1582,6 +1641,8 @@ class SocialService:
         else:
             row = rows[0]
         food = food_view_from_row(row)
+        if (food.is_birthday or food.admin_gift) and not allow_favorite:
+            raise AssetStateConflictError("这份赠品不能赠送或交易，食用后保留为藏品。")
         if food.is_favorite and not allow_favorite:
             raise AssetStateConflictError(
                 f"“{food.selector}”已收藏保护，请先使用 /取消收藏 美食 {food.selector}。"
@@ -1621,6 +1682,9 @@ class SocialService:
         now: str,
     ) -> None:
         if pig is not None:
+            # 奇镜图鉴由自然获得与转手事件合并，避免占用常规图鉴或排名。
+            if pig.edition_series.startswith("mirror:"):
+                return
             await self.gameplay_repository.upsert_pig_catalog(
                 session,
                 player_id=recipient_player_id,
@@ -1666,7 +1730,7 @@ class SocialService:
             session,
             food_instance_id=instance_id,
         )
-        return _showcase_food(food_view_from_row(row)) if row is not None else None
+        return _showcase_food(food_view_from_row(row, show_collectible=True)) if row is not None else None
 
     def _rank_rows(
         self,
@@ -1842,6 +1906,7 @@ class SocialService:
             instance_id=str(row["asset_instance_id"]),
             display_name=str(row["asset_display_name"]),
             short_code=str(row["asset_short_code"]),
+            edition_code=f"{row['asset_edition']:08d}" if row.get("asset_edition") else "",
             rarity=int(row["asset_rarity"]),
             official_value=int(row.get("asset_official_value") or 0),
             detail_text="",

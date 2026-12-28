@@ -13,15 +13,39 @@ XIXI_SIX_STAR_COOK = "xixi-six-star-cook"
 DANIYA_BIRTHDAY_FEAST = "daniya-birthday-feast"
 
 
-def choose_star_cheese_prize(roll: float) -> str:
+_CHEESE_PRIZES = ("five-star", "daniya-peach", "xixi-mandarin", "daniya-birthday-cake", "other-six-star")
+_CHEESE_WEIGHTS = {1: (15, 40, 40, 5, 0), 2: (30, 30, 30, 5, 5)}
+
+
+def star_cheese_pool_version(params: Mapping[str, object]) -> int:
+    """旧实例用空参数标识。只接受模板明确声明的新版奖池。"""
+    if not params:
+        return 1
+    version = params.get("pool_version")
+    if set(params) != {"pool_version"} or type(version) is not int or version != 2:
+        raise FoodEffectError("西西昭日星酪的奖池参数无效，美食未消耗。")
+    return version
+
+
+def star_cheese_summary(params: Mapping[str, object]) -> str:
+    five, peach, mandarin, cake, other = _CHEESE_WEIGHTS[star_cheese_pool_version(params)]
+    extra = f"、{other}%其他常规六星菜（不含星酪）" if other else ""
+    return (
+        f"食用后独立抽取5件美食，每件{five}%随机五星菜、{peach}%水蜜桃、"
+        f"{mandarin}%粑粑柑、{cake}%达妮娅的生日蛋糕{extra}。"
+    )
+
+
+def choose_star_cheese_prize(roll: float, *, pool_version: int = 1) -> str:
     value = validated_roll(roll)
-    if value < 0.1:
-        return "five-star"
-    if value < 0.5:
-        return "daniya-peach"
-    if value < 0.9:
-        return "xixi-mandarin"
-    return "daniya-birthday-cake"
+    if type(pool_version) is not int or pool_version not in _CHEESE_WEIGHTS:
+        raise FoodEffectError("西西昭日星酪的奖池版本无效。")
+    cumulative = 0
+    for prize, weight in zip(_CHEESE_PRIZES, _CHEESE_WEIGHTS[pool_version], strict=True):
+        cumulative += weight
+        if value < cumulative / 100:
+            return prize
+    raise FoodEffectError("星酪奖池没有覆盖当前随机落点。")
 
 
 def scoped_template_id(scope_id: str, kind: str, suffix: str) -> str:

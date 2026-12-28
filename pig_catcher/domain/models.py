@@ -69,7 +69,9 @@ class CommandIdentity:
     def __post_init__(self) -> None:
         object.__setattr__(self, "stream_id", _validate_identifier(self.stream_id, field_name="聊天流 ID"))
         object.__setattr__(self, "user_id", _validate_identifier(self.user_id, field_name="用户 ID"))
-        display_name = str(self.display_name or "").strip() or self.user_id
+        display_name = str(self.display_name or "").strip()
+        if not display_name or display_name in {self.user_id, self.player_id}:
+            display_name = "未命名群友"
         object.__setattr__(self, "display_name", display_name[:128])
         object.__setattr__(self, "message_id", str(self.message_id or "").strip()[:256])
         object.__setattr__(self, "group_name", str(self.group_name or "").strip()[:128])

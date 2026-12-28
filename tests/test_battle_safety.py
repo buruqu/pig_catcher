@@ -20,6 +20,9 @@ from pig_catcher.infrastructure.migrations.v0039_battles import GUARDS as BATTLE
 from pig_catcher.infrastructure.migrations.v0039_battles import TABLES
 from pig_catcher.infrastructure.migrations.v0049_battle_quota_reset import GUARDS as BATTLE_QUOTA_GUARDS
 from pig_catcher.infrastructure.migrations.v0060_battle_rule_v11 import GUARDS as BATTLE_LOOT_TOTAL_GUARDS
+from pig_catcher.infrastructure.migrations.v0081_battle_v26 import MIGRATION_0081
+from pig_catcher.infrastructure.migrations.v0082_battle_v27 import MIGRATION_0082
+from pig_catcher.infrastructure.migrations.v0083_battle_v28 import MIGRATION_0083
 from pig_catcher.infrastructure.repositories.dispatch import iso_ms, timestamp_ms
 from pig_catcher.infrastructure.repositories.economy import EconomyRepository
 from pig_catcher.infrastructure.repositories.gameplay import GameplayRepository
@@ -376,6 +379,13 @@ async def test_legacy_v1_loot_keeps_five_draw_random_sequence_and_distribution(w
         (11, 5),
         (12, 5),
         (13, 5),
+        (25, 5),
+        (26, 5),
+        (27, 5),
+        (28, 5),
+        (29, 5),
+        (30, 3),
+        (30, 5),
     ),
 )
 async def test_loot_total_must_match_battle_rule_version(world, definition_version, total_uses):
@@ -420,6 +430,20 @@ async def test_every_battle_guard_is_required(tmp_path, guard):
         await session.execute(f'DROP {kind} "{guard}"')
     await db.close()
     with pytest.raises(MigrationError, match="约束"):
+        await db.open()
+
+
+@pytest.mark.parametrize(
+    "stale", (MIGRATION_0081, MIGRATION_0082, MIGRATION_0083), ids=("v26", "v27", "v28")
+)
+async def test_current_schema_rejects_stale_battle_loot_guard(tmp_path, stale):
+    db = PigCatcherDatabase(tmp_path / "stale-guard.sqlite3")
+    await db.open()
+    async with db.transaction() as session:
+        for statement in stale.statements:
+            await session.execute(statement)
+    await db.close()
+    with pytest.raises(MigrationError, match="Battle v29"):
         await db.open()
 
 
@@ -495,12 +519,15 @@ async def test_schema49_migration_preserves_existing_loot_as_five_uses(tmp_path)
         await db.close()
 
 
-async def test_schema53_to_55_preserves_v5_loot_and_allows_v7_three_uses(tmp_path):
-    path = tmp_path / "battle-v6-migration.sqlite3"
+@pytest.mark.parametrize(
+    "schema,old_rule,new_rule", [(53, 5, 7), (81, 26, 27), (82, 27, 28), (83, 28, 29)]
+)
+async def test_battle_migration_preserves_loot_and_allows_new_three_uses(tmp_path, schema, old_rule, new_rule):
+    path = tmp_path / f"battle-schema-{schema}-migration.sqlite3"
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT UNIQUE,applied_at TEXT)")
     for migration in MIGRATIONS:
-        if migration.version > 53:
+        if migration.version > schema:
             break
         for sql in migration.statements:
             conn.execute(sql)
@@ -525,13 +552,13 @@ async def test_schema53_to_55_preserves_v5_loot_and_allows_v7_three_uses(tmp_pat
         ),
     )
     match_values = (
-        "BV5PRESERVED",
+        "BOLDPRESERVED",
         "qq:v6",
         "qq:v6:a",
         "qq:v6:b",
         "completed",
-        5,
-        "v5-seed",
+        old_rule,
+        "old-seed",
         "{}",
         "{}",
         "",
@@ -552,9 +579,9 @@ async def test_schema53_to_55_preserves_v5_loot_and_allows_v7_three_uses(tmp_pat
         """INSERT INTO battle_loot(
             battle_id,actor_id,recipient_id,scope_id,used,created_ms,total_uses
         ) VALUES(?,?,?,?,?,?,?)""",
-        ("BV5PRESERVED", "qq:v6:a", "qq:v6:b", "qq:v6", 1, 2, 3),
+        ("BOLDPRESERVED", "qq:v6:a", "qq:v6:b", "qq:v6", 1, 2, 3),
     )
-    conn.execute("PRAGMA user_version=53")
+    conn.execute(f"PRAGMA user_version={schema}")
     conn.commit()
     conn.close()
 
@@ -563,9 +590,10 @@ async def test_schema53_to_55_preserves_v5_loot_and_allows_v7_three_uses(tmp_pat
     try:
         assert await db.schema_version() == SCHEMA_VERSION
         preserved = await db.fetch_one(
-            "SELECT used,total_uses FROM battle_loot WHERE battle_id='BV5PRESERVED'"
+            """SELECT b.definition_version,l.used,l.total_uses FROM battle_loot l
+            JOIN battle_matches b USING(battle_id) WHERE l.battle_id='BOLDPRESERVED'"""
         )
-        assert tuple(preserved) == (1, 3)
+        assert tuple(preserved) == (old_rule, 1, 3)
         async with db.transaction() as session:
             await session.execute(
                 """INSERT INTO battle_matches(
@@ -573,13 +601,13 @@ async def test_schema53_to_55_preserves_v5_loot_and_allows_v7_three_uses(tmp_pat
                     random_seed,state_json,invitation_json,accepted_day,expires_ms,
                     created_ms,finished_ms,winner_id
                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                ("BV7ALLOWED", *match_values[1:5], 7, "v7-seed", *match_values[7:]),
+                ("BNEWALLOWED", *match_values[1:5], new_rule, "new-seed", *match_values[7:]),
             )
             await session.execute(
                 """INSERT INTO battle_loot(
                     battle_id,actor_id,recipient_id,scope_id,used,created_ms,total_uses
                 ) VALUES(?,?,?,?,?,?,?)""",
-                ("BV7ALLOWED", "qq:v6:a", "qq:v6:b", "qq:v6", 0, 3, 3),
+                ("BNEWALLOWED", "qq:v6:a", "qq:v6:b", "qq:v6", 0, 3, 3),
             )
         assert await db.fetch_all("PRAGMA foreign_key_check") == []
     finally:

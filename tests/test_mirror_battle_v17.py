@@ -6,21 +6,23 @@ from fractions import Fraction
 import pytest
 
 from pig_catcher.domain import battle, mirror_battle
-from pig_catcher.domain.battle_catalog import FIGHTERS, FIGHTERS_BY_ID, Move, fighter_moves
+from pig_catcher.domain.battle_catalog import FIGHTERS, Move, fighter_moves
 from tests.test_battle_miumiu import finish_moves
 
 
 def state(left="miumiu", right="luoli"):
     return battle.new_state(
-        [{"fighter_id": f, "level": 0, "trait_bonus": 0, "tool_id": ""} for f in (left, right)], seed="v17"
+        [{"fighter_id": f, "level": 0, "trait_bonus": 0, "tool_id": ""} for f in (left, right)],
+        seed="v17",
+        version=17 if fighter_moves(right, 17) else battle.BATTLE_VERSION,
     )
 
 
 def play(current, side, move_id):
     player = current["sides"][side]
     player["turn"].update(raw=1, effective=1, pending=1, done=False)
-    move = next(m for m in FIGHTERS_BY_ID[player["snapshot"]["fighter_id"]].moves if m.move_id == move_id)
-    event = battle.apply_move(player, move, side=side, round_number=current["round"])
+    move = next(m for m in fighter_moves(player["snapshot"]["fighter_id"], current["version"]) if m.move_id == move_id)
+    event = battle.apply_move(player, move, side=side, round_number=current["round"], version=17)
     event.update(side=side, round=current["round"], fighter_id=player["snapshot"]["fighter_id"])
     player["turn"]["events"].append(event)
     return event
@@ -29,7 +31,7 @@ def play(current, side, move_id):
 def plain(current, side, amount=200):
     player = current["sides"][side]
     player["turn"].update(raw=1, effective=1, pending=1, done=False)
-    event = battle.apply_move(player, Move("test-numeric", "测试数值", amount), side=side)
+    event = battle.apply_move(player, Move("test-numeric", "测试数值", amount), side=side, version=17)
     player["turn"]["events"].append(event)
     return event
 
@@ -51,8 +53,8 @@ def settle(current, monkeypatch, hit=True):
 
 
 def test_catalog_matches_both_sources_and_preserves_v16():
-    assert [m.gain for m in fighter_moves("miumiu")] == [20, 18, 16, 24, 20, 10, 0, 21, 26, 30]
-    assert [m.resolved_draw_weight_units for m in fighter_moves("miumiu")] == [
+    assert [m.gain for m in fighter_moves("miumiu", 17)] == [20, 18, 16, 24, 20, 10, 0, 21, 26, 30]
+    assert [m.resolved_draw_weight_units for m in fighter_moves("miumiu", 17)] == [
         10000,
         7000,
         10000,
@@ -64,7 +66,7 @@ def test_catalog_matches_both_sources_and_preserves_v16():
         7000,
         5000,
     ]
-    assert [m.resolved_draw_weight_units for m in fighter_moves("luoli")] == [10000] * 6 + [
+    assert [m.resolved_draw_weight_units for m in fighter_moves("luoli", 17)] == [10000] * 6 + [
         7000,
         6000,
         5000,

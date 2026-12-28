@@ -267,12 +267,13 @@ async def test_injected_unknown_long_help_topic_has_bounded_output(tmp_path: Pat
 
 
 @pytest.mark.parametrize("component", ["pig_catcher_catalog", "pig_catcher_food_catalog"])
-def test_undiscovered_catalog_example_requires_quality_prefix(registered_patterns, component):
+def test_undiscovered_catalog_accepts_shorthand_and_quality_prefix(registered_patterns, component):
     command = "/猪猪图鉴 品质=未收集" if component == "pig_catcher_catalog" else "/美食图鉴 品质=未收集"
     match = _registered_match(registered_patterns, command, component)
     assert parse_catalog_query(match.groupdict()["arguments"]).undiscovered_only
+    assert parse_catalog_query("未收集") == parse_catalog_query("品质=未收集")
     with pytest.raises(DomainValidationError, match="无法识别图鉴参数"):
-        parse_catalog_query("未收集")
+        parse_catalog_query("未收集其他")
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,7 @@ class SocialRewardsRunner:
         logger: Logger,
         deliver: Callable[[str, DispatchResult], Awaitable[object]],
         interval: float = 15,
+        birthday_tick: Callable[[], Awaitable[None]] | None = None,
         weekly_tick: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.packets = packets
@@ -25,6 +26,7 @@ class SocialRewardsRunner:
         self.logger = logger
         self.deliver = deliver
         self.interval = interval
+        self.birthday_tick = birthday_tick
         self.weekly_tick = weekly_tick
         self._stop = asyncio.Event()
         self.task: asyncio.Task | None = None
@@ -43,22 +45,42 @@ class SocialRewardsRunner:
     async def tick(self) -> None:
         errors = []
         # 独立运营任务互不阻塞：一项故障仍需让其他已提交的公告得到发送机会。
+        if self.birthday_tick is not None:
+            try:
+                await self.birthday_tick()
+            except Exception as exc:
+                self.logger.exception("抓猪乐队生日祭处理失败，已提交赠品将保留")
+                errors.append(exc)
         if self.weekly_tick is not None:
             try:
                 await self.weekly_tick()
             except Exception as exc:
                 self.logger.exception("抓猪周榜交接失败；已提交奖励不会重复发放")
                 errors.append(exc)
-        await self.packets.expire()
+        try:
+            await self.packets.expire()
+        except Exception as exc:
+            self.logger.exception("抓猪红包过期结算失败")
+            errors.append(exc)
         try:
             await self.campaigns.ensure_mid_autumn_scheduled()
+        except Exception as exc:
+            self.logger.exception("抓猪活动登记失败")
+            errors.append(exc)
+        try:
             count = await self.campaigns.process_due()
             if count:
                 self.logger.info("抓猪定时活动福利已入账：%s人", count)
-        finally:
-            # A failed scope cannot suppress already committed notices in other scopes.
-            for stream, result in await self.campaigns.pending_notices():
+        except Exception as exc:
+            self.logger.exception("抓猪活动结算失败")
+            errors.append(exc)
+        # 只取仍待投递的已提交回执，沿用发送端的原子领取；失败时不重置领取状态。
+        for stream, result in await self.campaigns.pending_notices():
+            try:
                 await self.deliver(stream, result)
+            except Exception as exc:
+                self.logger.exception("抓猪活动公告投递失败，继续处理其他群")
+                errors.append(exc)
         if errors:
             raise errors[0]
 

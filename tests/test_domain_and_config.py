@@ -564,6 +564,16 @@ def test_group_six_star_catch_effects_are_exclusive_and_show_activator_nickname(
         granted_uses=1,
     )
     masked = apply_group_catch_effects(BASE_CATCH_WEIGHTS, (identifier_only,))
+    alternate = _active_group_effect(
+        "other-pot",
+        "group-next-exclusive-high-star-catch",
+        {**cloud_pot.params, "source_label": "另一道独占菜"},
+        source_user_id="cook",
+        source_display_name="厨师",
+        granted_uses=1,
+    )
+    skipped = apply_group_catch_effects(BASE_CATCH_WEIGHTS, (alternate, weaker)).skipped_summaries
+    assert "本次由另一道独占菜独占" in skipped[0]
     assert "发动群友：未命名群友" in masked.summaries[0]
     assert "OFFICIAL_OPEN_ID" not in masked.summaries[0]
 
@@ -598,7 +608,7 @@ def test_group_window_effect_uses_strongest_multiplier_and_dedicated_quota() -> 
             "hidden_five_star_multiplier": 10.04,
             "hidden_six_star_multiplier": 10.04,
         },
-        source_user_id="1455722694",
+        source_user_id="1000000001",
         source_display_name="千早の花火",
         granted_uses=10,
         consumed_uses=3,
@@ -622,7 +632,7 @@ def test_group_window_effect_uses_strongest_multiplier_and_dedicated_quota() -> 
     assert applied.weights[4] >= ordinary_food.weights[4]
     assert applied.weights[5] >= ordinary_food.weights[5]
     assert "发动群友：千早の花火" in applied.summaries[0]
-    assert "1455722694" not in applied.summaries[0]
+    assert "1000000001" not in applied.summaries[0]
     assert "本次结算后专属抓猪额度剩余 6/10 次" in applied.summaries[0]
     assert any("只取最高倍率" in text for text in applied.skipped_summaries)
     assert group_hidden_boost_chance(applied, (omelette, ribs)) == pytest.approx(10)

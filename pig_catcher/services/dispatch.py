@@ -1,8 +1,9 @@
-"""猪猪派遣应用服务：原子结算、精确确认、独立材料和幂等回执。"""
+"""猪猪派遣应用服务：原子结算、精确确认、旅行收获和幂等回执。"""
 
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -14,24 +15,24 @@ from ..commands.dispatch import DispatchRequest
 from ..domain.dispatch import (
     DISPATCH_VERSION,
     DURATIONS,
-    MATERIAL_SCALE,
-    MATERIALS,
     REGIONS_BY_ID,
+    RETIRED_TOOL_PRICES,
     TOOLS_BY_ID,
     DispatchError,
     block_yield,
-    material_id,
     team_bonus,
     team_slots,
 )
 from ..domain.dispatch_views import DispatchLine as Line
 from ..domain.dispatch_views import DispatchPanel as Panel
 from ..domain.dispatch_views import DispatchView
+from ..domain.mirrors import MIRROR_BY_ROUTE
 from ..domain.models import CommandIdentity, CommandReceipt
 from ..domain.ports import Clock, MessageKeyFactory, SystemClock
 from ..domain.selectors import parse_asset_selector
 from ..infrastructure.database import DatabaseSession, PigCatcherDatabase
 from ..infrastructure.repositories.achievement_coupons import AchievementCouponRepository
+from ..infrastructure.repositories.asset_aliases import resolve_owned_selector
 from ..infrastructure.repositories.dispatch import DispatchRepository, encode, iso_ms, timestamp_ms
 from ..infrastructure.repositories.economy import EconomyRepository
 from ..infrastructure.repositories.framework import FrameworkRepository
@@ -50,6 +51,20 @@ _QUERIES = frozenset(("overview", "routes", "bag", "recipes", "journal", "detail
 class DispatchResult:
     view: DispatchView
     receipt: CommandReceipt | None = None
+
+    @classmethod
+    def from_notices(cls, notices: list[tuple[str, CommandReceipt]]) -> list[tuple[str, DispatchResult]]:
+        """单个历史视图破损时保留原回执待排查，不影响其他群的公告。"""
+
+        results = []
+        for stream, receipt in notices:
+            try:
+                view = DispatchView.from_payload(json.loads(receipt.result_json)["view"])
+            except (KeyError, TypeError, ValueError, AttributeError):
+                logging.getLogger(__name__).exception("抓猪群公告视图无法读取，回执 %s", receipt.receipt_id)
+                continue
+            results.append((stream, cls(view, receipt)))
+        return results
 
 
 class DispatchService:
@@ -120,8 +135,7 @@ class DispatchService:
         return replace(
             view,
             pigs=tuple(
-                pig if pig.template_id in permitted else replace(pig, image_relpath="", tags=())
-                for pig in view.pigs
+                pig if pig.template_id in permitted else replace(pig, image_relpath="", tags=()) for pig in view.pigs
             ),
         )
 
@@ -134,7 +148,7 @@ class DispatchService:
         if action == "routes":
             return self.queries.routes(identity)
         if action == "bag":
-            return await self.queries.bag(session, identity)
+            return await self.queries.bag(session, identity, now_ms)
         if action == "recipes":
             return self.queries.recipes(identity)
         if action == "journal":
@@ -149,6 +163,8 @@ class DispatchService:
         if action == "team":
             return await self._team_preview(session, identity, args, now_ms)
         if action == "start":
+            if args["tool_id"] in RETIRED_TOOL_PRICES:
+                raise DispatchError("区域地图和整理箱已停用。请去掉该器具后重新预览，没有扣费。")
             return await self._start_preview(session, identity, args, now_ms)
         if action == "auto":
             return await self._auto_preview(session, identity, args, now_ms)
@@ -164,10 +180,8 @@ class DispatchService:
                 banner="未扣除猪币或器具；已出发的旅行不受取消确认影响。",
                 hints=("/猪猪派遣 返回远行社；要中止在途旅行请使用 召回。",),
             )
-        if action == "craft":
-            return await self._craft(session, identity, args, now_ms, key)
-        if action == "convert":
-            return await self._convert(session, identity, args, now_ms, key)
+        if action in ("craft", "convert"):
+            return self.queries.recipes(identity)
         if action == "choose":
             chosen = await self.repository.claim_choice(
                 session,
@@ -183,7 +197,7 @@ class DispatchService:
                     "此奇遇已结算，不会重复获得奖励。" if chosen["already_claimed"] else option_text(chosen["option"])
                 ),
                 panels=(Panel(f"已选候选{chosen['selected']}", reward_lines(chosen["rewards"])),),
-                hints=("/派遣背包 查看当前材料；/派遣游记 查看旅程。",),
+                hints=("/派遣背包 查看当前器具；/派遣游记 查看旅程。",),
             )
         if action == "returns":
             return await self._returns(session, identity)
@@ -226,7 +240,9 @@ class DispatchService:
     async def _select_member(
         self, session: DatabaseSession, identity: CommandIdentity, text: str, selected: list[str]
     ) -> dict[str, Any]:
-        selector = parse_asset_selector(text)
+        selector = await resolve_owned_selector(
+            session, player_id=identity.player_id, selector=parse_asset_selector(text), pig=True,
+        )
         clause = "AND p.short_code=? COLLATE NOCASE" if selector.short_code else "AND p.is_favorite=0"
         parameters: list[object] = [
             identity.player_id,
@@ -455,7 +471,7 @@ class DispatchService:
                 "SELECT quantity FROM dispatch_tools WHERE player_id=? AND tool_id=?", (identity.player_id, tool_id)
             )
             if row is None or row[0] < 1:
-                raise DispatchError(f"没有{TOOLS_BY_ID[tool_id].name}，请先 /派遣背包 配方 查看制作材料。")
+                raise DispatchError(f"没有{TOOLS_BY_ID[tool_id].name}，请先 /猪猪商城 派遣 查看。")
 
     async def _recall_preview(
         self, session: DatabaseSession, identity: CommandIdentity, slot: int, now_ms: int
@@ -468,7 +484,7 @@ class DispatchService:
         return self.queries.view(
             identity,
             f"召回预览 · 第{slot}队",
-            banner="召回仅保留完整4小时块的材料、奇遇与熟练度；未满一块的进度丢弃。",
+            banner="召回仅保留完整4小时块的猪币、奇遇与熟练度；未满一块的进度丢弃。",
             panels=(
                 Panel(
                     REGIONS_BY_ID[snapshot["region_id"]].name,
@@ -514,6 +530,11 @@ class DispatchService:
                 hints=(f"/猪猪派遣 出发 {payload['slot']} 青草近郊 4小时",),
             )
         elif operation == "start":
+            if payload.get("definition_version") != DISPATCH_VERSION:
+                await session.execute("DELETE FROM dispatch_pending WHERE player_id=?", (identity.player_id,))
+                return self.queries.view(
+                    identity, "确认已过期", banner="旅行奖励已更新，请重新预览。未扣费或消耗器具。"
+                )
             if payload.get("automatic"):
                 await self._check_slot(session, identity, payload["slot"])
                 members = await self._fresh_members(session, identity, payload["members"])
@@ -613,6 +634,10 @@ class DispatchService:
             )
             if changed.rowcount != 1:
                 raise DispatchError("旅行器具已被其他操作使用，请重新预览。")
+        # 只给此次实际出发的行程冻结线索，历史在途和已返程记录保持原样。
+        mirror = MIRROR_BY_ROUTE.get(REGIONS_BY_ID[snapshot["region_id"]].name)
+        if mirror:
+            snapshot["mirror_key"] = mirror.key
         ends_ms = now_ms + snapshot["hours"] * 3600_000
         state = {"primary_units": 0, "supply_units": 0, "events": [], "compass_used": False}
         await session.execute(
@@ -657,104 +682,6 @@ class DispatchService:
             identity, snapshot, now_ms, started=True, trip_id=trip_id, auto_choices=len(old_choices)
         )
 
-    async def _material_change(
-        self,
-        session: DatabaseSession,
-        identity: CommandIdentity,
-        material: str,
-        amount: int,
-        *,
-        key: str,
-        kind: str,
-        now_ms: int,
-    ) -> None:
-        await self.repository.materials.change(
-            session,
-            player_id=identity.player_id,
-            scope_id=identity.scope.value,
-            material_id=material,
-            delta_units=amount * MATERIAL_SCALE,
-            source_kind=kind,
-            source_id=key,
-            entry_key=f"{key}:{material}",
-            now=iso_ms(now_ms),
-        )
-
-    async def _craft(
-        self, session: DatabaseSession, identity: CommandIdentity, args: dict[str, Any], now_ms: int, key: str
-    ) -> DispatchView:
-        tool = TOOLS_BY_ID.get(args["tool_id"])
-        quantity = args["quantity"]
-        if tool is None or not isinstance(quantity, int) or not 1 <= quantity <= 99:
-            raise DispatchError("制作数量应为1至99。")
-        for material, cost in tool.costs:
-            await self._material_change(
-                session, identity, material, -cost * quantity, key=key, kind="dispatch-tool-craft", now_ms=now_ms
-            )
-        await session.execute(
-            """INSERT INTO dispatch_tools VALUES(?,?,?) ON CONFLICT(player_id,tool_id)
-                              DO UPDATE SET quantity=quantity+excluded.quantity""",
-            (identity.player_id, tool.tool_id, quantity),
-        )
-        await self.repository.fact(
-            session,
-            player_id=identity.player_id,
-            scope_id=identity.scope.value,
-            source_id=key,
-            subevent="crafted",
-            source_type="material",
-            at_ms=now_ms,
-            payload={"tool_id": tool.tool_id, "quantity": quantity, "costs": tool.costs},
-        )
-        return self.queries.view(
-            identity,
-            "器具制作完成",
-            banner=f"{tool.name} ×{quantity}",
-            panels=(
-                Panel("消耗材料", tuple(Line(MATERIALS[m], f"-{c * quantity}") for m, c in tool.costs)),
-                Panel("使用说明", (Line(tool.name, tool.summary),)),
-            ),
-            hints=("出发命令末尾指定器具和参数；/猪猪派遣 帮助 查看示例。",),
-        )
-
-    async def _convert(
-        self, session: DatabaseSession, identity: CommandIdentity, args: dict[str, Any], now_ms: int, key: str
-    ) -> DispatchView:
-        source, target = material_id(args["source"], basic_only=True), material_id(args["target"], basic_only=True)
-        quantity = args["quantity"]
-        if source == target or not isinstance(quantity, int) or not 1 <= quantity <= 100_000:
-            raise DispatchError("转换材料或数量不合法。")
-        await self._material_change(
-            session, identity, source, -3 * quantity, key=key, kind="material-conversion", now_ms=now_ms
-        )
-        await self._material_change(
-            session, identity, target, quantity, key=key, kind="material-conversion", now_ms=now_ms
-        )
-        await self.repository.fact(
-            session,
-            player_id=identity.player_id,
-            scope_id=identity.scope.value,
-            source_id=key,
-            subevent="converted",
-            source_type="material",
-            at_ms=now_ms,
-            payload={"source": source, "target": target, "quantity": quantity, "rate": 3},
-        )
-        return self.queries.view(
-            identity,
-            "材料转换完成",
-            panels=(
-                Panel(
-                    "3:1基础材料转换",
-                    (
-                        Line(MATERIALS[source], f"-{3 * quantity}"),
-                        Line(MATERIALS[target], f"+{quantity}"),
-                    ),
-                ),
-            ),
-            hints=("/派遣背包 查看余额。转换不会计入自然采集成绩或生成旅行纪念品。",),
-        )
-
     async def _returns(self, session: DatabaseSession, identity: CommandIdentity) -> DispatchView:
         trips = await session.fetch_all(
             """SELECT * FROM dispatch_trips WHERE player_id=? AND scope_id=? AND status!='traveling' AND viewed=0
@@ -772,6 +699,8 @@ class DispatchService:
                     f"奇遇{len(state['events'])}次 · /派遣游记 {trip['trip_id']}",
                 )
             )
+            if state.get("luggage_card"):
+                panels.append(self.queries.luggage_card(state["luggage_card"]))
             if state.get("achievement_story"):
                 story = state["achievement_story"]
                 panels.append(Panel(story["title"], (Line(story["region"], story["text"], "原创旅行纪念"),)))
@@ -787,9 +716,9 @@ class DispatchService:
             identity,
             "欢迎回家！" if trips else "暂时没有新的返程",
             panels=tuple(panels),
-            banner="猪猪已解除占用，材料已自动入账。这里仅展示收获，不会再次发奖。",
+            banner="猪猪已解除占用，奖励已自动入账。这里仅展示收获，不会再次发奖。",
             hints=(
-                "/派遣奇遇 处理罗盘候选；/派遣背包 看当前余额。",
+                "/派遣奇遇 处理罗盘候选；/猪币账本 看猪币收支。",
                 "/猪猪派遣 返程 查看下一批；历史记录始终可在 /派遣游记 查阅。",
             ),
         )

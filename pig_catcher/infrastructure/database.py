@@ -100,13 +100,18 @@ class PigCatcherDatabase:
 
     async def _connect(self, *, query_only: bool = False) -> aiosqlite.Connection:
         connection = await aiosqlite.connect(self.path, isolation_level=None)
-        connection.row_factory = aiosqlite.Row
-        await connection.execute("PRAGMA foreign_keys = ON")
-        await connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
-        await connection.execute("PRAGMA synchronous = NORMAL")
-        if query_only:
-            await connection.execute("PRAGMA query_only = ON")
-        return connection
+        try:
+            connection.row_factory = aiosqlite.Row
+            await connection.execute("PRAGMA foreign_keys = ON")
+            await connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
+            await connection.execute("PRAGMA synchronous = NORMAL")
+            if query_only:
+                await connection.execute("PRAGMA query_only = ON")
+            return connection
+        except BaseException:
+            # 连接交给事务上下文之前，初始化失败或任务取消也必须释放 SQLite 工作线程。
+            await connection.close()
+            raise
 
     async def open(self) -> None:
         """创建目录、启用 WAL 并执行全部待处理迁移。"""
@@ -251,6 +256,7 @@ class PigCatcherDatabase:
             "weekly_competition_settlements",
             "weekly_competition_awards",
             "material_balances",
+            "material_retirement_items",
             "material_ledger",
             "asset_occupancies",
             "dispatch_profiles",
@@ -290,6 +296,24 @@ class PigCatcherDatabase:
         required_tables.add("achievement_badge_slots")
         required_tables.add("battle_daily_second_uses")
         required_tables.update({"water_mirror_targets", "water_mirror_claims"})
+        if SCHEMA_VERSION >= 85:
+            required_tables.update({"sp_tour_batches", "sp_tour_draws", "sp_band_unlocks"})
+        if SCHEMA_VERSION >= 87:
+            required_tables.add("sp_dessert_grants")
+        if SCHEMA_VERSION >= 88:
+            required_tables.add("sp_admin_grants")
+        if SCHEMA_VERSION >= 89:
+            required_tables.update({"pig_editions", "pig_edition_claims"})
+        if SCHEMA_VERSION >= 90:
+            required_tables.update({"mirror_clue_grants", "mirror_draws"})
+        if SCHEMA_VERSION >= 91:
+            required_tables.update({"alice_dessert_grants", "alice_feasts"})
+        if SCHEMA_VERSION >= 92:
+            from .migrations.admin_collectibles import ADMIN_COLLECTIBLE_TABLES
+
+            required_tables.update({*ADMIN_COLLECTIBLE_TABLES, "birthday_gifts", "birthday_notices",
+                                    "birthday_calendar_state",
+                                    "birthday_sp_batches", "birthday_sp_draws"})
         table_rows = await (
             await connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name IN ("
@@ -327,8 +351,8 @@ class PigCatcherDatabase:
             await connection.execute("SELECT sql FROM sqlite_master WHERE name='battle_loot_total_insert'")
         ).fetchone()
         normalized_loot_sql = "".join(str(battle_loot_guard[0]).lower().split()) if battle_loot_guard else ""
-        if "definition_versionbetween2and19" not in normalized_loot_sql:
-            raise MigrationError("数据库战利品约束未支持 Battle v19，请先完成 Schema 73 迁移。")
+        if "definition_versionbetween2and29andnew.total_uses=3)" not in normalized_loot_sql:
+            raise MigrationError("数据库战利品约束未支持 Battle v29，请先完成 Schema 84 迁移。")
 
         upgrade_definition = await (
             await connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='upgrades'")
@@ -396,7 +420,47 @@ class PigCatcherDatabase:
             {"battle_second_use_guard", "battle_second_use_no_update", "battle_second_use_no_delete"}
         )
         required_guards.update({"catch_transfer_cap_insert", "catch_transfer_cap_update"})
-        required_guards.add("water_mirror_scope_guard")
+        required_guards.update({"water_mirror_scope_guard", "retirement_items_no_update", "retirement_items_no_delete"})
+        if SCHEMA_VERSION >= 85:
+            required_guards.update({
+                "sp_unlock_owner", "idx_sp_tour_queue", "sp_tour_grant", "sp_tour_spend",
+                "sp_band_unlocks_no_update", "sp_band_unlocks_no_delete",
+                "sp_tour_draws_no_update", "sp_tour_draws_no_delete",
+            })
+        if SCHEMA_VERSION >= 87:
+            required_guards.update({"sp_dessert_owner", "sp_dessert_grants_no_update", "sp_dessert_grants_no_delete"})
+        if SCHEMA_VERSION >= 88:
+            required_guards.update({
+                "sp_admin_owner", "idx_sp_admin_owner", "sp_admin_grants_no_update", "sp_admin_grants_no_delete",
+            })
+        if SCHEMA_VERSION >= 89:
+            required_guards.update({
+                "pig_edition_insert", "pig_edition_update", "pig_editions_no_delete", "idx_pig_initial_edition",
+                "pig_edition_record_insert", "pig_edition_record_update", "pig_edition_claim_insert",
+                "pig_edition_claims_no_update", "pig_edition_claims_no_delete",
+            })
+        if SCHEMA_VERSION >= 90:
+            required_guards.update({
+                "idx_mirror_grants", "idx_mirror_uses", "idx_mirror_wins", "mirror_grant_guard", "mirror_draw_guard",
+                "mirror_clue_grants_no_update", "mirror_clue_grants_no_delete",
+                "mirror_draws_no_update", "mirror_draws_no_delete",
+            })
+        if SCHEMA_VERSION >= 91:
+            required_guards.update({
+                "idx_alice_owners", "idx_alice_times", "alice_grant_guard", "alice_feast_guard",
+                "alice_dessert_grants_no_update", "alice_dessert_grants_no_delete",
+                "alice_feasts_no_update", "alice_feasts_no_delete",
+            })
+        if SCHEMA_VERSION >= 92:
+            from .migrations.admin_collectibles import ADMIN_COLLECTIBLE_GUARDS, ADMIN_COLLECTIBLE_INDEXES
+            from .migrations.birthday_sp import BIRTHDAY_SP_GUARDS, BIRTHDAY_SP_INDEXES
+
+            required_guards.update({
+                "birthday_gift_owner", "birthday_notice_owner",
+                "birthday_gifts_no_update", "birthday_gifts_no_delete",
+                "birthday_notices_no_update", "birthday_notices_no_delete",
+                *BIRTHDAY_SP_GUARDS, *BIRTHDAY_SP_INDEXES, *ADMIN_COLLECTIBLE_GUARDS, *ADMIN_COLLECTIBLE_INDEXES,
+            })
         guard_rows = await (
             await connection.execute("SELECT name FROM sqlite_master WHERE type IN ('trigger','index')")
         ).fetchall()

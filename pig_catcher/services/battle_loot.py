@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from ..domain.battle import dumps, loot_weights, randbelow
 from ..domain.battle_catalog import BattleError
+from ..domain.christmas import SANTA_CHANCE, SANTA_PIG_ID, christmas_active
 from ..domain.dispatch import safe_display_name
 from ..domain.dispatch_views import DispatchLine as Line
 from ..domain.dispatch_views import DispatchPanel as Panel
@@ -73,6 +74,8 @@ async def claim_loot(service, session, identity, now_ms: int, key: str):
     templates = await game.list_drawable_pig_templates(session, scope_id=identity.scope.value)
     if not is_crazy_thursday(now_dt, timezone_name=service.catching.daily_reset_timezone):
         templates = [t for t in templates if t["template_id"] != KFC_PIG_TEMPLATE_ID]
+    santa = next((t for t in templates if t["template_id"] == SANTA_PIG_ID and t["rarity"] == 5), None)
+    templates = [t for t in templates if t["template_id"] != SANTA_PIG_ID]
     buckets = {star: [t for t in templates if t["rarity"] == star] for star in range(1, 7)}
     rule_version = int(grant["definition_version"])
     weights = loot_weights(
@@ -92,6 +95,11 @@ async def claim_loot(service, session, identity, now_ms: int, key: str):
     candidates = buckets[int(rarity)]
     template_roll = randbelow(seed, prefix + ":template", len(candidates), version=rule_version)
     template = candidates[template_roll]
+    christmas_roll = None
+    if int(rarity) == 5 and santa is not None and christmas_active(now_dt):
+        christmas_roll = randbelow(seed, prefix + ":christmas", 1 << 53, version=rule_version) / (1 << 53)
+        if christmas_roll < SANTA_CHANCE:
+            template = santa
     attribute_rolls = tuple(
         randbelow(seed, prefix + f":attribute:{index}", 1 << 53, version=rule_version) / (1 << 53) for index in range(5)
     )
@@ -125,6 +133,8 @@ async def claim_loot(service, session, identity, now_ms: int, key: str):
         "cloud": cloud,
         "rarity_roll": rarity_roll,
         "template_roll": template_roll,
+        "christmas_up_roll": christmas_roll,
+        "christmas_up_template_id": SANTA_PIG_ID if template is santa else "",
         "attribute_rolls": attribute_rolls,
         "total_uses": int(grant["total_uses"]),
         "remaining": int(grant["total_uses"]) - ordinal,

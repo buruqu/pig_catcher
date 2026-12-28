@@ -12,7 +12,9 @@ from pig_catcher.domain.firefly_battle import collapse_risk_units
 
 def state(right="sukuna"):
     return battle.new_state(
-        [{"fighter_id": f, "level": 0, "trait_bonus": 0, "tool_id": ""} for f in ("firefly", right)], seed="v18"
+        [{"fighter_id": f, "level": 0, "trait_bonus": 0, "tool_id": ""} for f in ("firefly", right)],
+        seed="v18",
+        version=18,
     )
 
 
@@ -62,11 +64,11 @@ def test_nine_slots_preserve_the_old_eight_slot_definition():
     assert [m.resolved_draw_weight_units for m in moves] == [10000, 10000, 8500, 8500, 10000, 10000, 9000, 9000, 8000]
     assert fighter_form_moves("firefly", "sam", 17) == fighter_moves("firefly", 17)
     p = state()["sides"][0]
-    assert battle.move_weight_units(p, moves[4]) == 9000
+    assert battle.move_weight_units(p, moves[4], version=18) == 9000
     p["firefly_fuel"] = 3
-    assert battle.move_weight_units(p, moves[4]) == 12000
+    assert battle.move_weight_units(p, moves[4], version=18) == 12000
     p["firefly_form"] = "sam"
-    assert battle.move_weight_units(p, moves[4]) == 13000
+    assert battle.move_weight_units(p, moves[4], version=18) == 13000
 
 
 def test_cocoon_bombardment_fuel_and_extra_transform_collapse():

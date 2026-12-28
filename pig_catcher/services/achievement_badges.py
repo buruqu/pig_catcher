@@ -159,18 +159,19 @@ class AchievementBadgeService:
                         )
                         for row in rows[(page - 1) * 8 : page * 8]
                     ),
-                    "没有徽章时，可从成就或周冲榜获得；此处不会显示未解锁隐藏奖励。",
+                    "完成成就、参加周冲榜或首次抓到乐队 SP，都能获得徽章。",
                 ),
             ),
             hints=(
                 "/成就徽章 1 徽章名（或徽章ID）；第二、三位同理。",
                 "/成就徽章 卸下 1；/成就徽章 查看 2 翻页。",
-                "旧 /佩戴成就 更新徽章第1位；/取消佩戴成就 卸下全部外观。",
+                "/佩戴成就 成就名 穿整套，/取消佩戴成就 卸下全部外观。",
             ),
             page=page,
             page_count=page_count,
             achievement_title=cosmetics.title_id,
             achievement_frame=cosmetics.frame_id,
+            theme_mode=cosmetics.theme_mode,
             achievement_badge=cosmetics.badge_name,
             achievement_badges=cosmetics.badge_ids,
             achievement_badge_capacity=cosmetics.badge_capacity,

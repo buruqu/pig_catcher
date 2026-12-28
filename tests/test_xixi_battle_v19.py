@@ -293,6 +293,7 @@ def integrated_state(right="sukuna"):
     return battle.new_state(
         [{"fighter_id": f, "level": 0, "trait_bonus": 0, "tool_id": ""} for f in ("xixi", right)],
         seed="xixi-v19",
+        version=19,
     )
 
 

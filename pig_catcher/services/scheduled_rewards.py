@@ -193,7 +193,9 @@ class ScheduledRewardService:
         errors: list[Exception] = []
         for campaign in due:
             scopes = await self.database.fetch_all(
-                "SELECT scope_id FROM scheduled_reward_scopes WHERE campaign_id=? AND completed_at IS NULL",
+                "SELECT s.scope_id FROM scheduled_reward_scopes s "
+                "JOIN scopes active ON active.scope_id=s.scope_id AND active.enabled=1 "
+                "WHERE s.campaign_id=? AND s.completed_at IS NULL",
                 (campaign["campaign_id"],),
             )
             # Do not silently skip a group on errors; the runner retries durable state.
@@ -220,7 +222,9 @@ class ScheduledRewardService:
         async with self.database.transaction() as session:
             row = await session.fetch_one(
                 "SELECT c.*,s.completed_at AS scope_completed FROM scheduled_reward_campaigns c "
-                "JOIN scheduled_reward_scopes s ON s.campaign_id=c.campaign_id WHERE c.campaign_id=? AND s.scope_id=?",
+                "JOIN scheduled_reward_scopes s ON s.campaign_id=c.campaign_id "
+                "JOIN scopes active ON active.scope_id=s.scope_id AND active.enabled=1 "
+                "WHERE c.campaign_id=? AND s.scope_id=?",
                 (campaign_id, scope_id),
             )
             if not row or row["scope_completed"] or row["scheduled_at"] > now:
@@ -386,7 +390,9 @@ class ScheduledRewardService:
         async with self.database.transaction() as session:
             row = await session.fetch_one(
                 "SELECT c.*,s.completed_at AS scope_completed FROM scheduled_reward_campaigns c "
-                "JOIN scheduled_reward_scopes s ON s.campaign_id=c.campaign_id WHERE c.campaign_id=? AND s.scope_id=?",
+                "JOIN scheduled_reward_scopes s ON s.campaign_id=c.campaign_id "
+                "JOIN scopes active ON active.scope_id=s.scope_id AND active.enabled=1 "
+                "WHERE c.campaign_id=? AND s.scope_id=?",
                 (MID_AUTUMN_ID, scope_id),
             )
             if not row or row["scope_completed"] or row["scheduled_at"] > now:
@@ -497,22 +503,11 @@ class ScheduledRewardService:
             return len(players)
 
     async def pending_notices(self) -> list[tuple[str, DispatchResult]]:
-        rows = await self.database.fetch_all(
-            "SELECT r.idempotency_key,s.stream_id FROM scheduled_reward_scopes g "
-            "JOIN command_receipts r ON r.receipt_id=g.receipt_id JOIN scopes s ON s.scope_id=g.scope_id "
-            "WHERE r.send_status='pending' AND s.stream_id<>'' ORDER BY g.scope_id",
-        )
-        results = []
         async with self.database.transaction(immediate=False) as session:
-            for row in rows:
-                receipt = await self.receipts.get_by_key(session, row["idempotency_key"])
-                results.append(
-                    (
-                        row["stream_id"],
-                        DispatchResult(DispatchView.from_payload(json.loads(receipt.result_json)["view"]), receipt),
-                    )
-                )
-        return results
+            notices = await self.receipts.pending_notices(
+                session, command="pig-catcher.scheduled-reward", scheduled=True
+            )
+        return DispatchResult.from_notices(notices)
 
     async def _templates(self, session, scope, payload):
         result = []

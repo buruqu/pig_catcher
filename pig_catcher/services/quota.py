@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -19,7 +21,7 @@ from ..domain.food_effects import (
 from ..domain.models import CommandIdentity, CommandReceipt, ScopeKey
 from ..domain.ports import Clock, MessageKeyFactory, SystemClock
 from ..domain.quota import CatchQuotaWindow, catch_quota_window
-from ..infrastructure.database import PigCatcherDatabase
+from ..infrastructure.database import DatabaseSession, PigCatcherDatabase
 from ..infrastructure.repositories import (
     EconomyRepository,
     FrameworkRepository,
@@ -100,6 +102,7 @@ class CatchQuotaResetService:
         id_factory: Callable[[], str] | None = None,
     ) -> None:
         self.database = database
+        self._chance_reset_lock = asyncio.Lock()
         self.refresh_hours = tuple(refresh_hours)
         self.timezone_name = timezone_name
         self.window_limit = int(window_limit)
@@ -162,35 +165,65 @@ class CatchQuotaResetService:
         扣减玩家持有的 quota-reset 效果一次，避免重复使用。
         """
 
-        idempotency_key = MessageKeyFactory.build(identity, _CHANCE_COMMAND)
-        existing = await self._command_receipt(idempotency_key)
-        if existing is not None:
-            validate_existing_receipt(
-                existing,
+        # 同一实例只并行处理其他命令。重复投递在前一次结算后读取回执，
+        # 避免多个请求都通过预检并各自产生一次昂贵的全库备份。
+        async with self._chance_reset_lock:
+            idempotency_key = MessageKeyFactory.build(identity, _CHANCE_COMMAND)
+            now = self.clock.now()
+            async with self.database.transaction(immediate=False) as session:
+                existing = await self.receipt_repository.get_by_key(session, idempotency_key)
+                if existing is not None:
+                    validate_existing_receipt(
+                        existing,
+                        identity=identity,
+                        command_name=_CHANCE_COMMAND,
+                        request_payload=_CHANCE_REQUEST,
+                    )
+                    return self._result_from_receipt(existing, receipt_created=False)
+                if not await self.repository.scope_exists(session, scope_id=identity.scope.value):
+                    raise DomainValidationError("当前群还没有抓猪记录，无法重置额度。")
+                await self._require_reset_chance(session, player_id=identity.player_id, now_text=iso_timestamp(now))
+            backup_path = self._backup_path(
+                data_dir=data_dir,
+                platform=identity.scope.platform,
+                scope_id=identity.scope.value,
+                now=now,
+            )
+            await self.database.backup_to(backup_path)
+            return await self._chance_reset_transaction(
                 identity=identity,
-                command_name=_CHANCE_COMMAND,
-                request_payload=_CHANCE_REQUEST,
+                backup_path=backup_path,
+                idempotency_key=idempotency_key,
             )
-            return self._result_from_receipt(existing, receipt_created=False)
 
-        if not await self._scope_exists(identity.scope.value):
+    @staticmethod
+    async def _require_reset_chance(
+        session: DatabaseSession,
+        *,
+        player_id: str,
+        now_text: str,
+    ) -> sqlite3.Row:
+        """备份前只读预检，写事务内再次核实，不能沿用旧快照扣减。"""
+
+        effect_row = await session.fetch_one(
+            """
+            SELECT effect_entry_id, source_food_instance_id, params_json
+            FROM player_food_effects
+            WHERE player_id = ?
+              AND effect_id = ?
+              AND consumed_uses < granted_uses
+              AND (expires_at IS NULL OR expires_at > ?)
+            ORDER BY created_at, effect_entry_id
+            LIMIT 1
+            """,
+            (player_id, QUOTA_RESET_CHANCE, now_text),
+        )
+        if effect_row is None:
             raise DomainValidationError(
-                f"数据库中不存在群范围 {identity.scope.value}，拒绝重置。"
+                "你没有可用的重置额度机会；食用六星菜“糖醋排骨”可获得一次，"
+                "发送 /重置额度 即可使用。"
             )
-        now = self.clock.now()
-        backup_path = self._backup_path(
-            data_dir=data_dir,
-            platform=identity.scope.platform,
-            scope_id=identity.scope.value,
-            now=now,
-        )
-        await self.database.backup_to(backup_path)
-        return await self._chance_reset_transaction(
-            identity=identity,
-            backup_path=backup_path,
-            now=now,
-            idempotency_key=idempotency_key,
-        )
+        return effect_row
 
     async def backup_and_reset_current_window(
         self,
@@ -563,22 +596,23 @@ class CatchQuotaResetService:
         *,
         identity: CommandIdentity,
         backup_path: Path,
-        now: datetime,
         idempotency_key: str,
     ) -> CatchQuotaResetResult:
         """在单事务内完成重置并消耗玩家的一次重置机会效果。"""
 
         scope_id = identity.scope.value
-        window = catch_quota_window(
-            now,
-            refresh_hours=self.refresh_hours,
-            timezone_name=self.timezone_name,
-        )
-        now_text = iso_timestamp(now)
-        window_start = iso_timestamp(window.start)
-        window_end = iso_timestamp(window.end)
         audit_event_id = self.id_factory()
         async with self.database.transaction() as session:
+            # 必须拿到写锁再取时，等待中机会可能已经过期或进入下一个窗口。
+            now = self.clock.now()
+            window = catch_quota_window(
+                now,
+                refresh_hours=self.refresh_hours,
+                timezone_name=self.timezone_name,
+            )
+            now_text = iso_timestamp(now)
+            window_start = iso_timestamp(window.start)
+            window_end = iso_timestamp(window.end)
             existing = await self.receipt_repository.get_by_key(
                 session,
                 idempotency_key,
@@ -591,24 +625,7 @@ class CatchQuotaResetService:
                     request_payload=_CHANCE_REQUEST,
                 )
                 return self._result_from_receipt(existing, receipt_created=False)
-            effect_row = await session.fetch_one(
-                """
-                SELECT effect_entry_id, source_food_instance_id, params_json
-                FROM player_food_effects
-                WHERE player_id = ?
-                  AND effect_id = ?
-                  AND consumed_uses < granted_uses
-                  AND (expires_at IS NULL OR expires_at > ?)
-                ORDER BY created_at, effect_entry_id
-                LIMIT 1
-                """,
-                (identity.player_id, QUOTA_RESET_CHANCE, now_text),
-            )
-            if effect_row is None:
-                raise DomainValidationError(
-                    "你没有可用的重置额度机会；食用六星菜“糖醋排骨”可获得一次，"
-                    "发送 /重置额度 即可使用。"
-                )
+            effect_row = await self._require_reset_chance(session, player_id=identity.player_id, now_text=now_text)
             effect_grant = resolve_food_effect(
                 QUOTA_RESET_CHANCE,
                 json.loads(str(effect_row["params_json"] or "{}")),
@@ -960,7 +977,7 @@ class CatchQuotaResetService:
         return (
             Path(data_dir).resolve()
             / "backups"
-            / f"pig_catcher-pre-quota-reset-{platform}-{scope_fingerprint}-{timestamp}.sqlite3"
+            / f"pig_catcher-pre-quota-reset-{platform}-{scope_fingerprint}-{timestamp}-{uuid4().hex[:12]}.sqlite3"
         ).resolve()
 
     async def _command_receipt(self, idempotency_key: str) -> CommandReceipt | None:

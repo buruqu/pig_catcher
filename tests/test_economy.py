@@ -1758,7 +1758,7 @@ async def test_feature_stores_are_separate_and_purchase_into_existing_tool_inven
     database = await _database_with_catalog(tmp_path)
     clock = FixedClock()
     identity = _identity(message_id="feature-store-seed")
-    await _grant_coins(database, identity, 2000)
+    await _grant_coins(database, identity, 2360)
     service = EconomyService(
         database,
         CookingSection(cook_cooldown_seconds=0),
@@ -1775,7 +1775,7 @@ async def test_feature_stores_are_separate_and_purchase_into_existing_tool_inven
     assert {product.display_name for product in main.products}.isdisjoint(
         {product.display_name for product in (*dispatch.products, *tour.products, *battle.products)}
     )
-    assert (dispatch.shop_section, len(dispatch.products)) == ("派遣", 4)
+    assert (dispatch.shop_section, len(dispatch.products)) == ("派遣", 2)
     assert (tour.shop_section, len(tour.products)) == ("巡演", 4)
     assert (battle.shop_section, len(battle.products)) == ("对战", 3)
     dispatch_view = store_view(dispatch)
@@ -1783,16 +1783,17 @@ async def test_feature_stores_are_separate_and_purchase_into_existing_tool_inven
     assert dispatch_view.feed_probability_rows == ()
     assert "猪饲料 Lv." not in format_store_summary(dispatch)
 
-    buy_map_identity = _identity(message_id="feature-buy-map")
-    bought_map = await service.purchase(buy_map_identity, "区域地图", quantity=2)
-    duplicate = await service.purchase(buy_map_identity, "区域地图", quantity=2)
+    buy_camera_identity = _identity(message_id="feature-buy-camera")
+    bought_camera = await service.purchase(buy_camera_identity, "纪念相机", quantity=2)
+    duplicate = await service.purchase(buy_camera_identity, "纪念相机", quantity=2)
+    clock.value += timedelta(seconds=1)
     bought_wristband = await service.purchase(
         _identity(message_id="feature-buy-wristband"),
         "练习护腕",
         quantity=1,
     )
-    assert bought_map.product_type == "feature-tool"
-    assert bought_map.inventory_quantity == 2 and bought_map.balance_after == 1080
+    assert bought_camera.product_type == "feature-tool"
+    assert bought_camera.inventory_quantity == 2 and bought_camera.balance_after == 1080
     assert duplicate.receipt_created is False and duplicate.balance_after == 1080
     assert bought_wristband.inventory_quantity == 1 and bought_wristband.balance_after == 300
     with pytest.raises(InsufficientBalanceError):
@@ -1803,7 +1804,7 @@ async def test_feature_stores_are_separate_and_purchase_into_existing_tool_inven
         )
 
     dispatch_row = await database.fetch_one(
-        "SELECT quantity FROM dispatch_tools WHERE player_id = ? AND tool_id = 'region-map'",
+        "SELECT quantity FROM dispatch_tools WHERE player_id = ? AND tool_id = 'souvenir-camera'",
         (identity.player_id,),
     )
     battle_row = await database.fetch_one(
@@ -1822,7 +1823,7 @@ async def test_feature_stores_are_separate_and_purchase_into_existing_tool_inven
     assert dispatch_row is not None and dispatch_row["quantity"] == 2
     assert battle_row is not None and battle_row["quantity"] == 1
     assert [tuple(row) for row in ledger_rows] == [
-        ("dispatch", "feature-dispatch-region-map", "region-map", 2, 920, 2),
+        ("dispatch", "feature-dispatch-souvenir-camera", "souvenir-camera", 2, 1280, 2),
         ("battle", "feature-battle-wristband", "wristband", 1, 780, 1),
     ]
     await database.close()

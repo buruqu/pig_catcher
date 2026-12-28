@@ -12,7 +12,6 @@ from uuid import uuid4
 import pytest
 
 from pig_catcher.commands.tour import TourRequest, parse_tour_request
-from pig_catcher.domain.dispatch import MATERIAL_SCALE, MATERIALS
 from pig_catcher.domain.enums import AssetKind
 from pig_catcher.domain.errors import AssetStateConflictError, MigrationError, PigCatcherError, ReceiptConflictError
 from pig_catcher.domain.models import CommandIdentity, ScopeKey
@@ -33,7 +32,6 @@ from pig_catcher.infrastructure.database import PigCatcherDatabase
 from pig_catcher.infrastructure.migrations import MIGRATIONS
 from pig_catcher.infrastructure.repositories import EconomyRepository, GameplayRepository
 from pig_catcher.infrastructure.repositories.activity_locks import require_unoccupied, unoccupied_clause
-from pig_catcher.infrastructure.repositories.materials import MaterialRepository
 from pig_catcher.services.tour import TourService
 
 from .test_dispatch import NOW, seed_pigs
@@ -96,18 +94,6 @@ class TourWorld:
                 idempotency_key=uuid4().hex,
                 now=NOW.isoformat(),
             )
-            for material in MATERIALS:
-                await MaterialRepository().change(
-                    session,
-                    player_id=member.player_id,
-                    scope_id=member.scope.value,
-                    material_id=material,
-                    delta_units=1000 * MATERIAL_SCALE,
-                    source_kind="test",
-                    source_id="fixture",
-                    entry_key=uuid4().hex,
-                    now=NOW.isoformat(),
-                )
 
 
 @pytest.fixture
@@ -263,6 +249,98 @@ async def test_auto_tour_creates_first_band_profile_for_new_player(world):
     )[0] == 1
 
 
+async def test_quick_tour_mixed_new_band_requires_confirmation_and_preserves_saved_setup(world):
+    newcomer = replace(world.identity, user_id="new-band", display_name="新手")
+    for role in ("kasumi", "tomoe", "layer"):
+        await seed_pigs(world.db, newcomer, template_id=character(role).template_id, count=1)
+    profile_query = "SELECT * FROM tour_profiles WHERE player_id=?"
+    key = (newcomer.player_id,)
+    hints = (await world.send("", "band", identity=newcomer)).view.hints
+    assert any(s.startswith("/猪猪巡演 自动") for s in hints)
+    assert (await world.send("一键", identity=newcomer)).view.hints == hints
+    assert "商城售价" in (await world.send("器具", "band", identity=newcomer)).view.text()
+    example = next(s for s in hints if s.startswith("/乐队编队 1 "))
+    preview = await world.send("自动", identity=newcomer)
+    assert "确认后组建乐队" in preview.view.text() and len(preview.view.pigs) == 3
+    await world.send("取消", identity=newcomer)
+    assert not await world.db.fetch_one(profile_query, key)
+    assert not await world.db.fetch_one("SELECT * FROM tour_ticket_ledger WHERE player_id=?", key)
+    await world.send("自动", identity=newcomer)
+    result = await world.send("确认", identity=newcomer, message_id="quick-new")
+    await world.send("确认", identity=newcomer, message_id="quick-new")
+    assert "三站落幕" in result.view.title
+    assert (await world.db.fetch_one(profile_query, key))["tickets"] == 1
+    assert not await world.db.fetch_one("SELECT * FROM tour_rosters WHERE player_id=?", key)
+    assert example in (await world.send("一键", identity=newcomer)).view.hints
+    assert not await world.db.fetch_one("SELECT * FROM tour_pending WHERE player_id=?", key)
+    assert len(await world.db.fetch_all("SELECT * FROM tour_protections WHERE player_id=? AND protected=1", key)) == 3
+    await world.send(example.replace("/乐队编队", "编队"), "band", identity=newcomer)
+    await world.send("确认", identity=newcomer)
+    assert await world.db.fetch_one("SELECT * FROM tour_rosters WHERE player_id=?", key)
+
+
+async def test_quick_tour_prefers_full_band_without_changing_manual_lineup_or_using_coupons(world):
+    for identity_id in ("aya", "hina", "chisato", "maya", "eve"):
+        await seed_pigs(world.db, world.identity, template_id=character(identity_id).template_id, count=1)
+    async with world.db.transaction() as session:
+        for slot, ticket in (("tour-stage", "tour-steady-stage"), ("tour-visual", "tour-encore-photo")):
+            await session.execute(
+                "INSERT INTO achievement_reward_inventory VALUES(?,'ticket',?,1,'seed')",
+                (world.identity.player_id, ticket),
+            )
+            await session.execute(
+                "INSERT INTO achievement_coupon_selection VALUES(?,?,?,'seed')",
+                (world.identity.player_id, slot, ticket),
+            )
+    await world.send("器具 1 备用线缆")
+    roster = tuple(await world.db.fetch_one("SELECT * FROM tour_rosters"))
+    saved = "SELECT active_slot,plans_json,guest_id,revision FROM tour_profiles"
+    before = tuple(await world.db.fetch_one(saved))
+    preview = await world.send("自动")
+    assert "不改常驻阵容" in preview.view.text() and "已选成就券" not in preview.view.text()
+    assert {CHARACTERS[p.template_id].band for p in preview.view.pigs} == {"pastel"}
+    await world.send("确认")
+    assert tuple(await world.db.fetch_one("SELECT * FROM tour_rosters")) == roster
+    assert tuple(await world.db.fetch_one(saved)) == before
+    assert len(await world.db.fetch_all("SELECT * FROM achievement_coupon_selection")) == 2
+    assert (await world.db.fetch_one("SELECT SUM(quantity) FROM achievement_reward_inventory"))[0] == 2
+    assert (await world.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 1
+    assert (await world.db.fetch_one("SELECT COUNT(*) FROM tour_stages"))[0] == 3
+
+
+async def test_quick_tour_rechecks_participants_and_does_not_recreate_archived_profile(world):
+    await world.send("解散", "band")
+    await world.send("确认")
+    preview = await world.send("自动")
+    assert "恢复原乐队" in preview.view.text()
+    assert (await world.db.fetch_one("SELECT archived FROM tour_profiles"))[0] == 1
+    async with world.db.transaction() as session:
+        await session.execute("UPDATE pig_instances SET is_favorite=1")
+    with pytest.raises(TourError, match="改变"):
+        await world.send("确认")
+    assert tuple(await world.db.fetch_one("SELECT archived,tickets FROM tour_profiles")) == (1, 2)
+    await world.send("自动")
+    await world.send("确认")
+    assert tuple(await world.db.fetch_one("SELECT archived,name,tickets FROM tour_profiles")) == (0, "测试混编团", 1)
+    assert (await world.db.fetch_one("SELECT COUNT(*) FROM tour_ticket_ledger WHERE reason='initial'"))[0] == 1
+
+
+async def test_missing_roles_and_obsolete_costs_are_safe(world):
+    newcomer = replace(world.identity, user_id="solo", display_name="新手")
+    await seed_pigs(world.db, newcomer, template_id=character("kasumi").template_id, count=4)
+    assert "空闲音乐角色1位" in (await world.send("", "band", identity=newcomer)).view.text()
+    with pytest.raises(TourError, match="不同角色"):
+        await world.send("自动", identity=newcomer)
+    await world.fund()
+    await world.send("器材 升级", "band")
+    async with world.db.transaction() as session:
+        await session.execute("UPDATE tour_pending SET payload_json=json_set(payload_json,'$.costs.obsolete',5)")
+    with pytest.raises(TourError, match="费用已变化"):
+        await world.send("确认")
+    assert (await world.db.fetch_one("SELECT equipment FROM tour_profiles"))[0] == 0
+    assert (await world.db.fetch_one("SELECT SUM(coin_balance) FROM players"))[0] == 10000
+
+
 async def test_full_tour_growth_rewards_and_receipt_replay(world):
     first = await world.send("一键")
     assert "确认" in first.view.title and len(first.view.scorecards) == 3
@@ -292,8 +370,8 @@ async def test_full_tour_growth_rewards_and_receipt_replay(world):
         )
     )[0] == 1
     assert (await world.db.fetch_one("SELECT COUNT(*) FROM asset_occupancies"))[0] == 0
-    async with world.db.transaction() as session:
-        assert await MaterialRepository().reconcile(session) == []
+    assert not await world.db.fetch_all("SELECT * FROM material_balances")
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
 
 
 async def test_preview_free_no_rng_no_progress_and_zero_tickets(world):
@@ -321,16 +399,35 @@ async def test_preview_free_no_rng_no_progress_and_zero_tickets(world):
 
 async def test_tickets_daily_cap_preserved_after_archive(world):
     world.clock.value += timedelta(days=20)
-    await world.send("", "band")
+    assert "10/10" in (await world.send("", "band")).view.text()
     row = await world.db.fetch_one("SELECT tickets FROM tour_profiles WHERE player_id=?", (world.identity.player_id,))
-    assert row[0] == 7
+    assert row[0] == 10
+    daily = await world.db.fetch_all("SELECT delta,balance FROM tour_ticket_ledger WHERE reason='daily'")
+    assert [tuple(entry) for entry in daily] == [(8, 10)]
     await world.send("解散", "band")
     await world.send("确认")
     await world.send("创建 又见面了", "band")
     assert (
         await world.db.fetch_one("SELECT tickets FROM tour_profiles WHERE player_id=?", (world.identity.player_id,))
-    )[0] == 7
+    )[0] == 10
     assert (await world.db.fetch_one("SELECT COUNT(*) FROM tour_ticket_ledger WHERE reason='initial'"))[0] == 1
+
+
+async def test_ticket_cap_clips_daily_credit_without_banking_overflow(world):
+    world.clock.value += timedelta(days=4)
+    assert "10/10" in (await world.send("", "band")).view.text()
+    world.clock.value += timedelta(days=1)
+    await world.send("", "band")
+    await world.send("一键")
+    result = await world.send("确认")
+    assert "9/10" in result.view.text()
+    assert "9/10" in (await world.send("", "band")).view.text()
+    world.clock.value += timedelta(days=1)
+    assert "10/10" in (await world.send("", "band")).view.text()
+    rows = await world.db.fetch_all(
+        "SELECT delta,balance FROM tour_ticket_ledger WHERE reason='daily' ORDER BY occurred_at"
+    )
+    assert [tuple(row) for row in rows] == [(8, 10), (1, 10)]
 
 
 async def test_sequential_restart_same_as_oneclick(world):
@@ -374,7 +471,7 @@ async def test_confirm_timeout_changed_roster_and_message_conflict(world):
     assert (await world.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 2
 
 
-async def test_practice_equipment_materials_style_tools(world):
+async def test_practice_equipment_coins_and_legacy_tool_command(world):
     await world.fund()
     name = character("kasumi").name
     await world.send("练习 " + name, "band")
@@ -385,15 +482,19 @@ async def test_practice_equipment_materials_style_tools(world):
         await world.send("练习 " + name, "band")
     await world.send("器材 升级", "band")
     assert "升级" in (await world.send("确认")).view.title
-    await world.send("制作 提示卡 3", "band")
+    assert "/猪猪商城 巡演" in (await world.send("制作 提示卡 3", "band")).view.text()
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 9850
+    assert not await world.db.fetch_all("SELECT * FROM tour_tools")
+    async with world.db.transaction() as session:
+        await session.execute("INSERT INTO tour_tools VALUES(?,'cue',3)", (world.identity.player_id,))
     for i in range(1, 4):
         await world.send(f"器具 {i} 提示卡")
     await world.send("一键")
     await world.send("确认")
     assert (await world.db.fetch_one("SELECT quantity FROM tour_tools WHERE tool_id='cue'"))[0] == 0
     assert (await world.db.fetch_one("SELECT experience FROM tour_proficiency ORDER BY experience DESC"))[0] == 110
-    async with world.db.transaction() as session:
-        assert await MaterialRepository().reconcile(session) == []
+    assert not await world.db.fetch_all("SELECT * FROM material_balances")
+    assert not await world.db.fetch_all("SELECT * FROM material_ledger")
 
 
 async def test_members_protected_but_idle_dispatch_allowed_and_retire_preserves_xp(world):
@@ -568,26 +669,25 @@ async def test_training_and_gear_insufficient_resources_atomic(world):
         await world.send("练习 1", "band")
     await world.fund()
     await world.send("器材 升级", "band")
-    before = (await world.db.fetch_one("SELECT coin_balance FROM players"))[0]
     async with world.db.transaction() as session:
-        await MaterialRepository().change(
+        await EconomyRepository().apply_currency_change(
             session,
             player_id=world.identity.player_id,
             scope_id=world.identity.scope.value,
-            material_id="agility-fiber",
-            delta_units=-1000 * MATERIAL_SCALE,
-            source_kind="test",
-            source_id="spend",
-            entry_key="spend",
+            amount=-9999,
+            reason_code="test",
+            reason_text="offline",
+            source_object_type="test",
+            source_object_id="spend",
+            ledger_entry_id=uuid4().hex,
+            idempotency_key=uuid4().hex,
             now=NOW.isoformat(),
         )
     with pytest.raises(PigCatcherError, match="不足"):
         await world.send("确认")
-    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == before
+    assert (await world.db.fetch_one("SELECT coin_balance FROM players"))[0] == 1
     assert (await world.db.fetch_one("SELECT equipment FROM tour_profiles"))[0] == 0
-    assert (await world.db.fetch_one("SELECT quantity FROM material_balances WHERE material_id='stage-components'"))[
-        0
-    ] == 1000
+    assert not await world.db.fetch_all("SELECT * FROM material_balances")
 
 
 async def test_max_training_branch_free_first_then_paid_and_natural_contribution(world):
@@ -761,7 +861,7 @@ async def test_tour_receipt_does_not_add_catches_or_weekly_catch_value(world):
     achievements = AchievementService(world.db, clock=world.clock)
     await achievements.process_receipt(receipt)
     assert (await world.db.fetch_one("SELECT COUNT(*) FROM weekly_competition_entries"))[0] == 0
-    assert (await world.db.fetch_one("SELECT COUNT(*) FROM achievement_definition_snapshots"))[0] == 131
+    assert (await world.db.fetch_one("SELECT COUNT(*) FROM achievement_definition_snapshots"))[0] == 143
 
 
 async def test_schema_37_migration_preserves_existing_assets_materials_and_economy(world, tmp_path):
@@ -869,28 +969,15 @@ async def test_immutable_tour_ledgers_and_foreign_roster_guards(world):
             )
 
 
-async def test_natural_dispatch_material_fact_linked_to_paid_equipment_and_use(world):
+async def test_paid_equipment_requires_only_coins_and_records_owner_upgrade(world):
     await world.fund()
-    async with world.db.transaction() as session:
-        await MaterialRepository().change(
-            session,
-            player_id=world.identity.player_id,
-            scope_id=world.identity.scope.value,
-            material_id="stage-components",
-            delta_units=20 * MATERIAL_SCALE,
-            source_kind="dispatch-base",
-            source_id="proof-trip",
-            entry_key="proof-components",
-            now=NOW.isoformat(),
-        )
     await world.send("器材 升级", "band")
     await world.send("确认")
     fact = json.loads(
         (await world.db.fetch_one("SELECT payload_json FROM activity_facts WHERE subevent_id='equipment-upgraded'"))[0]
     )
-    assert (
-        fact["natural_stage_components_before_units"] == 20 * MATERIAL_SCALE and fact["costs"]["stage-components"] == 20
-    )
+    assert fact["paid"] and fact["costs"] == {"coins": 100} and fact["level"] == 1
+    assert "natural_stage_components_before_units" not in fact
     await world.send("一键")
     await world.send("确认")
     stages = await world.db.fetch_all("SELECT snapshot_json FROM tour_stages")
@@ -903,10 +990,13 @@ async def test_ticket_midnight_no_cap_overflow_or_rename_reset(world):
     await world.send("", "band")
     assert (await world.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 2
     world.clock.value += timedelta(minutes=1)
-    await world.send("", "band")
-    assert (await world.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 3
+    card = (await world.send("", "band")).view.text()
+    assert "4/10" in card and "每日+2" in card
+    assert (await world.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 4
     await world.send("改名 午夜团", "band")
-    assert (await world.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 3
+    assert (await world.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 4
+    daily = await world.db.fetch_all("SELECT delta,balance FROM tour_ticket_ledger WHERE reason='daily'")
+    assert [tuple(row) for row in daily] == [(2, 4)]
 
 
 @pytest.mark.parametrize(

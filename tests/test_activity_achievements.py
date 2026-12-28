@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -20,17 +21,20 @@ from pig_catcher.domain.activity_progress import (
 from pig_catcher.domain.battle import dumps, loads, new_state
 from pig_catcher.domain.battle_catalog import FIGHTERS_BY_ID
 from pig_catcher.domain.dispatch import MATERIAL_SCALE
+from pig_catcher.domain.models import CommandIdentity, ScopeKey
 from pig_catcher.domain.tour import score_stage
 from pig_catcher.domain.tour_catalog import CHARACTERS, THEMES, VENUES, default_plan
 from pig_catcher.infrastructure.repositories.materials import MaterialRepository
 from pig_catcher.services.achievements import AchievementService
 
 from .test_battle import world as _battle_fixture
-from .test_dispatch import world as dispatch_world  # noqa: F401
+from .test_dispatch import seed_pigs
+from .test_dispatch import world as _dispatch_fixture
 from .test_tour import character, pure_members  # noqa: F401
 from .test_tour import world as _tour_fixture
 
 battle_world = _battle_fixture
+dispatch_world = _dispatch_fixture
 tour_world = _tour_fixture
 
 
@@ -97,18 +101,24 @@ def test_runtime_pack_matches_reviewed_design_and_freezes_old_denominators():
     assert design["runtime_registration_allowed"] is False
     assert len(LEGACY_ACHIEVEMENT_DEFINITIONS) == 83
     assert len(LEGACY_REGULAR_IDS) == 49
-    assert len(ACHIEVEMENT_DEFINITIONS) == 131
+    assert len(ACHIEVEMENT_DEFINITIONS) == 143
     assert len(ACTIVITY_IDS) == 48
-    assert sum(d.points for d in ACHIEVEMENT_DEFINITIONS) == 4060
+    assert sum(d.points for d in ACHIEVEMENT_DEFINITIONS) == 5020
     added = [ACHIEVEMENT_BY_ID[e["achievement_id"]] for e in design["entries"]]
     assert sum(d.points for d in added) == 1665
     assert sum(d.hidden for d in added) == 14
-    assert sum(r.quantity for d in added for r in d.rewards if r.reward_type == "coin") == 68900
+    assert sum(r.quantity for d in added for r in d.rewards if r.reward_type == "coin") == 76740
     for entry, actual in zip(design["entries"], added, strict=True):
-        assert actual.name == entry["name"] and actual.condition.metric == entry["condition"]["metric"]
-        assert [(r.reward_id, r.quantity) for r in actual.rewards] == [
-            (r["reward_id"], r["quantity"]) for r in entry["rewards"]
-        ]
+        assert actual.name == entry["name"]
+        if entry["code"] != "D07":
+            assert actual.condition.metric == entry["condition"]["metric"]
+        material_ids = {"material-supplies", "material-stage", "materials-choice", "training-choice"}
+        old = {r["reward_id"]: r["quantity"] for r in entry["rewards"]}
+        bonus = sum(old.pop(k, 0) for k in material_ids) * 10
+        if bonus:
+            old["pig-coin"] = old.get("pig-coin", 0) + bonus
+        assert {r.reward_id: r.quantity for r in actual.rewards} == old
+        assert actual.definition_version == (2 if bonus else 1)
     assert len([r for r in ACTIVITY_REWARDS.values() if r["kind"] in {"frame", "badge", "title"}]) == 38
     # 旧版“集齐全部招式”成就冻结在宿傩/五条两张首发盘，新增战斗猪
     # 不得追溯扩大既有分母；撅撅猪后续若需要成就应使用新的快照 ID。
@@ -221,6 +231,89 @@ async def test_juejue_natural_finish_drains_queue_without_blocking_later_facts(b
     )["values"]["battle.natural_finishes"] == 2
 
 
+async def test_reload_resumes_blocked_dispatch_without_replaying_grants(dispatch_world):
+    w = dispatch_world
+    await w.team()
+    await w.start()
+    await w.advance(4)
+    service = AchievementService(w.db, clock=w.clock)
+    await service.initialize()
+    pending = "SELECT COUNT(*) FROM achievement_activity_queue WHERE processed_at IS NULL"
+    assert (await w.db.fetch_one(pending))[0] >= 2
+    await service.resume_dispatch_backlog(logging.getLogger(__name__))
+    assert (await w.db.fetch_one(pending))[0] == 0
+    balance = (await w.db.fetch_one("SELECT coin_balance FROM players"))[0]
+    state = (await w.db.fetch_one("SELECT state_json FROM achievement_activity_state"))[0]
+    assert loads(state)["values"]["dispatch.completed_trips"] == 1
+    await AchievementService(w.db, clock=w.clock).resume_dispatch_backlog(logging.getLogger(__name__))
+    assert (await w.db.fetch_one("SELECT coin_balance FROM players"))[0] == balance
+    assert (await w.db.fetch_one("SELECT state_json FROM achievement_activity_state"))[0] == state
+
+
+async def test_dispatch_v2_queue_drains_departure_and_return_once_with_legacy_fact(dispatch_world):
+    w = dispatch_world
+    scope = w.identity.scope.value
+    service = AchievementService(w.db, clock=w.clock)
+    await w.team()
+    current = await w.start()
+    departed = await w.db.fetch_one(
+        "SELECT definition_version FROM activity_facts WHERE source_id=? AND subevent_id='departed'",
+        (current["trip_id"],),
+    )
+    assert departed[0] == 2
+    await service.process_activity_facts(scope_id=scope, receipt_id="depart")
+    assert not await w.db.fetch_all("SELECT 1 FROM achievement_activity_queue WHERE processed_at IS NULL")
+    assert not await w.db.fetch_all("SELECT 1 FROM achievement_unlocks WHERE achievement_id='dispatch-first-return'")
+
+    # An older completed trip and the live v2 callbacks must settle in one batch.
+    async with w.db.transaction() as session:
+        await session.execute(
+            "INSERT INTO activity_facts VALUES(?,?,?,?,?,?,?,?,?)",
+            ("legacy", w.identity.player_id, scope, "dispatch", "old-trip", "completed", 1, 1, dumps(trip(hours=4))),
+        )
+    await w.advance(4)
+    assert await service.process_activity_facts(scope_id=scope, receipt_id="return")
+    balance = (await w.db.fetch_one("SELECT coin_balance FROM players"))[0]
+    assert await service.process_activity_facts(scope_id=scope, receipt_id="retry") == ()
+    assert (await w.db.fetch_one("SELECT coin_balance FROM players"))[0] == balance
+    assert not await w.db.fetch_all("SELECT 1 FROM achievement_activity_queue WHERE processed_at IS NULL")
+    projection = await w.db.fetch_one("SELECT state_json FROM achievement_activity_state")
+    values = loads(projection[0])["values"]
+    assert values["dispatch.completed_trips"] == values["dispatch.reward_trips"] == 2
+    assert values["dispatch.effective_hours"] == 4
+    unlocks = await w.db.fetch_all("SELECT 1 FROM achievement_unlocks WHERE achievement_id='dispatch-first-return'")
+    assert len(unlocks) == 1
+
+
+@pytest.mark.parametrize(("source", "version"), [("dispatch", 3), ("tour", 2), ("battle", 2)])
+async def test_unsupported_activity_versions_leave_whole_batch_pending(dispatch_world, source, version):
+    w = dispatch_world
+    scope = w.identity.scope.value
+    async with w.db.transaction() as session:
+        for key, kind, fmt in (("valid", "dispatch", 1), ("future", source, version)):
+            await session.execute(
+                "INSERT INTO activity_facts VALUES(?,?,?,?,?,?,?,?,?)",
+                (key, w.identity.player_id, scope, kind, key, "completed", fmt, 1, dumps(trip(hours=4))),
+            )
+    service = AchievementService(w.db, clock=w.clock)
+    with pytest.raises(ValueError, match="Unsupported activity fact definition version"):
+        await service.process_activity_facts(scope_id=scope, receipt_id="mixed-versions")
+    assert len(await w.db.fetch_all("SELECT 1 FROM achievement_activity_queue WHERE processed_at IS NULL")) == 2
+    assert not await w.db.fetch_all("SELECT 1 FROM achievement_activity_state")
+    assert not await w.db.fetch_all("SELECT 1 FROM achievement_unlocks")
+
+    other = CommandIdentity(ScopeKey("qq", "101"), "stream-101", "200", "远行测试员", "other", "另一群")
+    await seed_pigs(w.db, other, count=0)
+    async with w.db.transaction() as session:
+        await session.execute(
+            "INSERT INTO activity_facts VALUES(?,?,?,?,?,?,?,?,?)",
+            ("other", other.player_id, other.scope.value, "dispatch", "trip", "completed", 2, 1, dumps(trip(hours=4))),
+        )
+    assert await service.process_activity_facts(scope_id=other.scope.value, receipt_id="other-scope")
+    pending = await w.db.fetch_all("SELECT scope_id FROM achievement_activity_queue WHERE processed_at IS NULL")
+    assert [row[0] for row in pending] == [scope, scope]
+
+
 def complete_state(code):
     state = {}
     if code in {"D01", "D05", "D06", "D09", "D11", "D13", "D14"}:
@@ -249,14 +342,11 @@ def complete_state(code):
             fact(state, "dispatch", "block:1", {"effective_seconds_added": 4 * 3600}, source=str(n))
     elif code in {"D04", "D08"}:
         for region in FIXED_SETS["dispatch-regions-v1"]:
-            for tool in FIXED_SETS["dispatch-tools-v1"]:
+            for tool in FIXED_SETS["dispatch-tools-v2"]:
                 fact(state, "dispatch", "completed", trip(region=region, tool=tool))
     elif code == "D07":
-        data = trip()
-        data["progress"]["rewards"] = [
-            {"material_id": "training-ore", "delta_units": 1000 * MATERIAL_SCALE, "source_kind": "dispatch-base"}
-        ]
-        fact(state, "dispatch", "completed", data)
+        for n in range(10):
+            fact(state, "dispatch", "completed", trip(), source=str(n))
     elif code == "D10":
         fact(
             state,
@@ -314,7 +404,7 @@ def complete_state(code):
                         "from_level": level - 1,
                         "to_level": level,
                         "archetype": fighter,
-                        "natural_ore_units_before": 60 * MATERIAL_SCALE,
+                        "costs": {"coins": 300},
                     },
                 )
         data = match_data()
@@ -349,9 +439,8 @@ def complete_state(code):
             "equipment-upgraded",
             {
                 "level": 1,
-                "costs": {"stage-components": 20},
+                "costs": {"coins": 200},
                 "paid": True,
-                "natural_stage_components_before_units": 20 * MATERIAL_SCALE,
             },
         )
         fact(state, "tour", "completed", tour_data())
@@ -392,6 +481,100 @@ def test_recall_and_non_natural_battles_do_not_unlock_normal_achievements():
     assert state["battles"] == {}
 
 
+def test_dispatch_v1_progress_preserves_the_higher_credit_and_ignores_recalls():
+    d07 = ACHIEVEMENT_BY_ID["dispatch-natural-material-1000"]
+    d08 = ACHIEVEMENT_BY_ID["dispatch-tools-four"]
+    state = {"values": {"dispatch.completed_trips": 2, "dispatch.natural_main_materials": 899}}
+    assert progress(state, d07, set())[0] == 8
+    fact(state, "dispatch", "recalled", trip())
+    fact(state, "dispatch", "completed", trip(hours=3))
+    assert progress(state, d07, set())[0] == 8
+    for n, tool in enumerate(("souvenir-camera", "encounter-compass"), 1):
+        fact(state, "dispatch", "completed", trip(tool=tool), source=str(n))
+        assert progress(state, d07, set())[0] == 8 + n
+        assert progress(state, d08, set())[0] == n
+    state = {"values": {"dispatch.completed_trips": 5, "dispatch.natural_main_materials": 12}}
+    assert progress(state, d07, set())[0] == 5
+    # The old outbox can contain both material and completion for one return.
+    state, pending = {}, trip()
+    pending["progress"]["rewards"] = [
+        {"source_kind": "dispatch-base", "material_id": "training-ore", "delta_units": 100 * MATERIAL_SCALE}
+    ]
+    fact(state, "dispatch", "completed", pending)
+    assert progress(state, d07, set())[0] == 1
+    fact(state, "dispatch", "completed", trip())
+    assert progress(state, d07, set())[0] == 2
+
+
+async def test_v1_state_reconciles_one_time_without_repaying_old_unlocks(tour_world):
+    w = tour_world
+    actor = w.identity.player_id
+    scope = w.identity.scope.value
+    now = "2026-12-26T12:00:00.000Z"
+    service = AchievementService(w.db, clock=w.clock)
+    await service.initialize()
+    d07, d08 = "dispatch-natural-material-1000", "dispatch-tools-four"
+    old_win = "tour-first-finale"
+    old_state = {
+        "values": {"dispatch.completed_trips": 2, "dispatch.natural_main_materials": 735},
+        "sets": {"dispatch.completed_tool_types": ["region-map", "sorting-box"]},
+    }
+    async with w.db.transaction() as session:
+        await service.repository.ensure_profile(session, player_id=actor, now=now)
+        await session.execute("INSERT INTO achievement_activity_state VALUES(?,1,?,?)", (actor, dumps(old_state), now))
+        for aid, value, unlocked in [(d07, 899, None), (d08, 2, None), (old_win, 1, now)]:
+            await session.execute(
+                """INSERT INTO achievement_definition_snapshots
+                   SELECT achievement_id,1,name,category,tier,hidden,points,'旧条件',hint,condition_json,?,created_at
+                   FROM achievement_definition_snapshots WHERE achievement_id=? AND definition_version=2""",
+                (dumps([{"type": "material", "id": "material-stage", "quantity": 8}]), aid),
+            )
+            await service.repository.upsert_progress(
+                session,
+                player_id=actor,
+                achievement_id=aid,
+                definition_version=1,
+                progress_value=value,
+                state_json="{}",
+                unlocked_at=unlocked,
+                now=now,
+            )
+        for label, system, event, payload in (
+            ("own", "battle", "upgrade", {"payer_id": actor, "pig_instance_id": "own", "from_level": 0, "to_level": 1}),
+            (
+                "other",
+                "battle",
+                "upgrade",
+                {"payer_id": "other", "pig_instance_id": "other", "from_level": 0, "to_level": 1},
+            ),
+            ("stage", "tour", "equipment-upgraded", {"paid": True, "level": 2}),
+        ):
+            await session.execute(
+                "INSERT INTO activity_facts VALUES(?,?,?,?,?,?,?,?,?)",
+                (label, actor, scope, system, label, event, 1, 123, dumps(payload)),
+            )
+            await session.execute("UPDATE achievement_activity_queue SET processed_at=? WHERE fact_key=?", (now, label))
+    for _ in range(2):
+        await service._ensure_identity_profile(w.identity)
+        async with w.db.transaction(immediate=False) as session:
+            rows = await service.repository.list_achievement_rows(session, player_id=actor, category=None)
+            assert len(rows) == len(ACHIEVEMENT_DEFINITIONS)
+            by_id = {row["achievement_id"]: row for row in rows}
+            assert by_id[d07]["progress_value"] == 8 and not by_id[d07]["unlocked_at"]
+            assert by_id[d08]["unlocked_at"] and by_id[d08]["description"] != "旧条件"
+            assert by_id[old_win]["description"] == "旧条件" and "material-stage" in by_id[old_win]["rewards_json"]
+            row = await session.fetch_one("SELECT * FROM achievement_activity_state WHERE player_id=?", (actor,))
+            updated = loads(row["state_json"])
+            assert row["definition_version"] == 2 and updated["values"]["dispatch.reward_trips"] == 8
+            assert updated["mine_trained"] == {"own": 123}
+            assert updated["own_stage_equipment"] == {"2": 123}
+            coins = await session.fetch_all(
+                "SELECT amount FROM currency_ledger WHERE source_object_id IN (?,?)",
+                ("achievement:" + d08, "achievement:" + old_win),
+            )
+            assert [row["amount"] for row in coins] == [1200]
+
+
 def test_material_rewards_conversions_and_coupons_are_not_natural_production():
     state = {}
     data = trip()
@@ -406,7 +589,7 @@ def test_material_rewards_conversions_and_coupons_are_not_natural_production():
         )
     ]
     fact(state, "dispatch", "completed", data)
-    assert state["values"]["dispatch.natural_main_materials"] == 0
+    assert "dispatch.natural_main_materials" not in state["values"]
 
 
 def test_mixed_stage_conditions_do_not_use_only_the_final_lineup():
@@ -430,9 +613,8 @@ def test_personal_growth_and_chronology_are_not_inherited():
         "equipment-upgraded",
         {
             "level": 1,
-            "costs": {"stage-components": 20},
+            "costs": {"coins": 200},
             "paid": True,
-            "natural_stage_components_before_units": 20 * MATERIAL_SCALE,
         },
         at=2000,
     )
@@ -442,7 +624,7 @@ def test_personal_growth_and_chronology_are_not_inherited():
     assert not state.get("values", {}).get("journey.dispatch_gear_tour")
 
 
-async def test_real_tour_outbox_rewards_idempotency_and_material_ledger(tour_world):
+async def test_real_tour_outbox_rewards_idempotency_and_coin_ledger(tour_world):
     world = tour_world
     await world.send("一键")
     result = await world.send("确认")
@@ -451,7 +633,12 @@ async def test_real_tour_outbox_rewards_idempotency_and_material_ledger(tour_wor
     assert "tour-first-finale" in {u.achievement_id for u in unlocks}
     assert await service.process_receipt(result.receipt) == ()
     rows = await world.db.fetch_all("SELECT * FROM material_ledger WHERE source_kind='achievement-reward'")
-    assert len(rows) == 1 and rows[0]["delta_units"] == 8 * MATERIAL_SCALE
+    assert not rows
+    coins = await world.db.fetch_all(
+        "SELECT amount FROM currency_ledger WHERE reason_code='achievement-reward' "
+        "AND source_object_id='achievement:tour-first-finale'"
+    )
+    assert len(coins) == 1 and coins[0]["amount"] == 280
     async with world.db.transaction() as session:
         assert await MaterialRepository().reconcile(session) == []
     assert (await world.db.fetch_one("SELECT COUNT(*) FROM achievement_activity_queue WHERE processed_at IS NULL"))[

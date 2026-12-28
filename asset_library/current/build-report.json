@@ -1,9 +1,9 @@
 {
   "source_root": "catalogs/formal/pig-and-food-definitions.json + asset_library/current/media",
   "definitions": "catalogs/formal/pig-and-food-definitions.json",
-  "entry_count": 386,
-  "unique_binary_count": 276,
-  "stored_binary_count": 390,
+  "entry_count": 398,
+  "unique_binary_count": 288,
+  "stored_binary_count": 402,
   "duplicate_aliases": [
     {
       "source_path": "猪猪素材库/紫色品质/翻滚猪.jpg",
@@ -2713,6 +2713,90 @@
       "media_path": "media/定制美食库/9EA2810F378FBD7DC3219C56CEAB3520/达妮娅的生日蛋糕.png",
       "sha256": "943a34eccf98156d85f8359669853bc1d7780c86ca81924f83d7ee419935b24c",
       "bytes": 2040669
+    },
+    {
+      "template_id": "pig-bandori-millsage-hotaru",
+      "source_path": "乐队猪猪/millsage/萤光猪.png",
+      "media_path": "media/乐队猪猪/millsage/萤光猪.png",
+      "sha256": "80a22564e8cd41fe2cb7bf36e37402b502032eb0f569c987dd62d6675b2cb4e6",
+      "bytes": 1495186
+    },
+    {
+      "template_id": "pig-bandori-millsage-natsume",
+      "source_path": "乐队猪猪/millsage/枣枣猪.png",
+      "media_path": "media/乐队猪猪/millsage/枣枣猪.png",
+      "sha256": "598f10fb08f3aab27597231eb593039d8339e144fe4224b9cb873a8de3c61044",
+      "bytes": 1613056
+    },
+    {
+      "template_id": "pig-bandori-millsage-nagi",
+      "source_path": "乐队猪猪/millsage/凪糖猪.png",
+      "media_path": "media/乐队猪猪/millsage/凪糖猪.png",
+      "sha256": "afd44a30be15df4a1c26828019adf184d8bb46a17dc90cee65806aa78d49c313",
+      "bytes": 1673590
+    },
+    {
+      "template_id": "pig-bandori-millsage-mahoro",
+      "source_path": "乐队猪猪/millsage/快门猪.png",
+      "media_path": "media/乐队猪猪/millsage/快门猪.png",
+      "sha256": "353ac77d8e2920e94547b916335a3ca640e3acc45695e841f5d2a342f0369e8c",
+      "bytes": 1546391
+    },
+    {
+      "template_id": "pig-bandori-millsage-houka",
+      "source_path": "乐队猪猪/millsage/花鼓猪.png",
+      "media_path": "media/乐队猪猪/millsage/花鼓猪.png",
+      "sha256": "e967f205c0834a11142cb3a98b4822ae3005cca9f7cc6e1db23a3f143fd1f4c0",
+      "bytes": 1543035
+    },
+    {
+      "template_id": "pig-bandori-ikka-dumb-rock-raika",
+      "source_path": "乐队猪猪/ikka-dumb-rock/本垒猪.png",
+      "media_path": "media/乐队猪猪/ikka-dumb-rock/本垒猪.png",
+      "sha256": "d86446eab387f628b3046e82a906533e6cf106276eb674a79f5e6b953da70f15",
+      "bytes": 1619198
+    },
+    {
+      "template_id": "pig-bandori-ikka-dumb-rock-miku",
+      "source_path": "乐队猪猪/ikka-dumb-rock/果塔猪.png",
+      "media_path": "media/乐队猪猪/ikka-dumb-rock/果塔猪.png",
+      "sha256": "6ed308757b23c0bac032f1a0e4275648ebb51ae1a3a9af0d0ef259718440a19b",
+      "bytes": 1433593
+    },
+    {
+      "template_id": "pig-bandori-ikka-dumb-rock-yomogi",
+      "source_path": "乐队猪猪/ikka-dumb-rock/壮胆猪.png",
+      "media_path": "media/乐队猪猪/ikka-dumb-rock/壮胆猪.png",
+      "sha256": "1e4ab99b228ea826f3522e0202ac901d0a9c1ee4ee848a57714f323c4bd18484",
+      "bytes": 1389818
+    },
+    {
+      "template_id": "pig-bandori-ikka-dumb-rock-chieri",
+      "source_path": "乐队猪猪/ikka-dumb-rock/大嗓猪.png",
+      "media_path": "media/乐队猪猪/ikka-dumb-rock/大嗓猪.png",
+      "sha256": "e54c231e5d7e81c66f480f39987882b805e85a9e7069f838185c65f42fbc137c",
+      "bytes": 1623465
+    },
+    {
+      "template_id": "pig-bandori-ikka-dumb-rock-shizuku",
+      "source_path": "乐队猪猪/ikka-dumb-rock/冰棒猪.png",
+      "media_path": "media/乐队猪猪/ikka-dumb-rock/冰棒猪.png",
+      "sha256": "e19dd9614cc4cfb147e8af81f883bf855f83475b6cdc2c5d051b1f41a8076a4f",
+      "bytes": 1045272
+    },
+    {
+      "template_id": "pig-christmas-2026-santa",
+      "source_path": "圣诞限定2026/pig-santa.png",
+      "media_path": "media/圣诞限定2026/pig-santa.png",
+      "sha256": "1d3854034f8119b8513e4bfdc0216e0425bf30ec0274bbeb456f3f83f705dcc1",
+      "bytes": 1801164
+    },
+    {
+      "template_id": "food-christmas-2026-feast",
+      "source_path": "圣诞限定2026/food-feast.png",
+      "media_path": "media/圣诞限定2026/food-feast.png",
+      "sha256": "3f3b1d7ab690914ecc71e0810414a097cdae33cb591c761c07b2d455b1635c05",
+      "bytes": 1044149
     }
   ],
   "retained_alias_files": [

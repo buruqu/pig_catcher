@@ -10,7 +10,7 @@
   </style>
 </head>
 <body>
-  <main class="game-sheet catalog-sheet" data-pig-catcher-root data-render-ready="true">
+  <main class="game-sheet catalog-sheet{% if view.page_label %} catalog-page{% endif %}" data-pig-catcher-root data-render-ready="true">
     <header class="game-header">
       <div class="game-header__copy">
         <p class="game-header__eyebrow">美食图鉴 · 群专属条目隐私保护</p>
@@ -24,7 +24,7 @@
     {% include 'achievement_strip.html' %}
 
     <section class="list-summary">
-      <p>按品质完整排列 · 当前显示 {{ view.total_count }} 项</p>
+      <p>{% if view.page_label %}{{ view.page_label }}{% else %}按品质完整排列 · 当前显示 {{ view.total_count }} 项{% endif %}</p>
       <div class="pill-row">
         <span class="pill">{{ view.rarity ~ " 星" if view.rarity is not none else "全部品质" }}</span>
         {% if view.undiscovered_only %}<span class="pill pill--strong">只看未收集</span>{% endif %}
@@ -53,10 +53,8 @@
               {{ asset_media_state('private', '美食') }}
               {% elif media_data_urls.get(item.key) %}
               <img src="{{ media_data_urls[item.key] }}" alt="{{ item.display_name }}" style="object-fit: {{ item.image_fit }}">
-              {% elif item.is_animated %}
-              {{ asset_media_state('animated', '美食') }}
               {% else %}
-              {{ asset_media_state('missing', '美食') }}
+              {{ asset_media_state('animated' if item.is_animated else 'missing', '美食') }}
               {% endif %}
             </div>
             <h2 style="font-size: {% if item.display_name|length > 50 %}9{% elif item.display_name|length > 32 %}11{% elif item.display_name|length > 20 %}13{% else %}16{% endif %}px">{{ item.display_name if item.discovered else "???" }}</h2>

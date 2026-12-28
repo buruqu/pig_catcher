@@ -112,13 +112,13 @@ def test_daniya_staging_and_world_work_feed_both_domain_weights_then_clear() -> 
     world = apply_move(player, work, version=14)
     assert [first["daniya_domain_steps_after"], second["daniya_domain_steps_after"]] == [3, 6]
     assert world["daniya_domain_steps_after"] == 26
-    assert move_weight_units(player, domain) == 36000
+    assert move_weight_units(player, domain, version=18) == 36000
 
     domain_event = apply_move(player, domain, version=14)
     assert domain_event["daniya_domain_carried_units"] == 26
     assert player["turn"]["domain_clash_bonus_units"] == 26
     assert player["daniya_domain_steps"] == 0
-    assert move_weight_units(player, domain) == MOVE_WEIGHT_SCALE
+    assert move_weight_units(player, domain, version=18) == MOVE_WEIGHT_SCALE
 
     player["daniya_form"] = DANIYA_FORM_DISILLUSION
     player["turn"].update(pending=1, done=False)
@@ -137,7 +137,7 @@ def test_daniya_timed_collapse_is_one_passive_layer_plus_each_active_draw() -> N
 
     player = current["sides"][0]
     _ready(player)
-    event = apply_move(player, _move(DANIYA_COMMON_MOVES, "daniya-timed-collapse"))
+    event = apply_move(player, _move(DANIYA_COMMON_MOVES, "daniya-timed-collapse"), version=18)
     assert event["gain"] == event["opponent_reduction"] == 0
     active_wheel, active = _dynamic_injury_wheel(current, 1)
     assert active["daniya_passive_layers"] == active["daniya_active_layers"] == 1
@@ -248,14 +248,14 @@ def test_yilu_guard_true_damage_requires_eight_markers_after_its_own_marker() ->
     below = _state("yilu", "sukuna")["sides"][0]
     below["yilu_markers"] = 6
     _ready(below)
-    below_event = apply_move(below, guard)
+    below_event = apply_move(below, guard, version=18)
     assert below_event["yilu_consumed_markers"] == 7
     assert below_event["yilu_true_damage_added"] == 0
 
     reached = _state("yilu", "sukuna")["sides"][0]
     reached["yilu_markers"] = 7
     _ready(reached)
-    reached_event = apply_move(reached, guard)
+    reached_event = apply_move(reached, guard, version=18)
     assert reached_event["yilu_consumed_markers"] == 8
     assert reached_event["yilu_true_damage_added"] == 1
 
@@ -276,6 +276,7 @@ def test_yilu_sniper_each_shot_gets_base_bonuses_and_consumption_buffs_later_sho
             seed=f"yilu-sniper-v13-{index}",
             round_number=1,
             side=0,
+            version=18,
         )
         shots = event["yilu_sniper_shots"]
         if len(shots) >= 3 and any(shot["consumed"] and shot["shot"] < len(shots) for shot in shots):

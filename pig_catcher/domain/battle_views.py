@@ -59,6 +59,7 @@ class BattleView(DispatchView):
     celebration: bool = False
     wheels: tuple[BattleWheelCard, ...] = ()
     retention_mode: str = "legacy-full"
+    settlement_complete: bool = False
 
     @classmethod
     def from_payload(cls, data: dict) -> "BattleView":
@@ -115,6 +116,7 @@ class BattleView(DispatchView):
             celebration=data.get("celebration", False),
             wheels=tuple(parse_wheel(card) for card in data.get("wheels", ()) if card),
             retention_mode=data.get("retention_mode", "legacy-full"),
+            settlement_complete=data.get("settlement_complete", False),
         )
 
     def text(self) -> str:

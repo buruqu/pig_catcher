@@ -7,6 +7,7 @@ import base64
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from re import escape
 from typing import Any, cast
@@ -45,7 +46,12 @@ from .pig_catcher.commands import (
     parse_trade_offer_query,
     parse_upgrade_name,
 )
-from .pig_catcher.commands.admin_grants import parse_grant_query, parse_grant_target
+from .pig_catcher.commands.admin_grants import (
+    parse_grant_query,
+    parse_grant_target,
+    parse_mirror_keys,
+    parse_sp_bands,
+)
 from .pig_catcher.commands.battle import BATTLE_HELP, parse_battle_request
 from .pig_catcher.commands.dispatch import DISPATCH_HELP, parse_dispatch_request
 from .pig_catcher.commands.item_bag import ITEM_BAG_PATTERN, REWARD_COUPON_PATTERN, parse_item_bag_request
@@ -55,7 +61,9 @@ from .pig_catcher.domain.achievements import AchievementReward
 from .pig_catcher.domain.activity_achievements import ACTIVITY_REWARDS
 from .pig_catcher.domain.admin_grants import GRANT_RESOURCES
 from .pig_catcher.domain.battle_views import BattleView
+from .pig_catcher.domain.birthdays import birthdays_on
 from .pig_catcher.domain.dispatch_views import DispatchLine, DispatchView
+from .pig_catcher.domain.effect_display import display_summary
 from .pig_catcher.domain.enums import AssetKind
 from .pig_catcher.domain.errors import (
     CommandContextError,
@@ -69,17 +77,22 @@ from .pig_catcher.domain.feature_shop import (
     FeatureShopSystem,
 )
 from .pig_catcher.domain.gameplay import ITEM_DEFINITIONS
+from .pig_catcher.domain.mirror_outfits import MIRROR_SETS, mirror_set_key
+from .pig_catcher.domain.mirrors import MIRRORS
 from .pig_catcher.domain.models import (
     CommandIdentity,
     CommandReceipt,
     ScopeKey,
 )
+from .pig_catcher.domain.pig_sources import source_for
 from .pig_catcher.domain.red_packets import parse_packet_request
+from .pig_catcher.domain.sp_bands import SP_BANDS
 from .pig_catcher.domain.special_content import (
     TECHNIQUE_LAPSE_BLUE,
     TECHNIQUE_MALEVOLENT_KITCHEN,
     TECHNIQUE_REVERSAL_RED,
 )
+from .pig_catcher.domain.theme import THEME_LABELS
 from .pig_catcher.domain.tour_views import TourView
 from .pig_catcher.infrastructure import PigCatcherDatabase, safe_database_path
 from .pig_catcher.plugin_metadata import PLUGIN_CONFIG_URL
@@ -137,7 +150,9 @@ from .pig_catcher.rendering import (
     weekly_competition_award_view,
     weekly_competition_view,
 )
+from .pig_catcher.rendering.adapters import exhibit_media_path, pig_guide_view, profile_media_paths
 from .pig_catcher.rendering.admin_grants import admin_grant_view
+from .pig_catcher.rendering.birthday import render_birthday
 from .pig_catcher.rendering.cosmetics import COSMETIC_DEFINITIONS
 from .pig_catcher.services import (
     AchievementService,
@@ -193,19 +208,28 @@ from .pig_catcher.services import (
     is_group_event_food,
     reward_label,
 )
+from .pig_catcher.services.band_birthdays import BandBirthdayService
 from .pig_catcher.services.battle import BattleResult, BattleService
+from .pig_catcher.services.command_state import receipt_payload
 from .pig_catcher.services.dispatch import DispatchResult, DispatchService
+from .pig_catcher.services.economy import FoodCatalogPage
+from .pig_catcher.services.gameplay import CatalogPage
 from .pig_catcher.services.item_bag import ItemBagService
+from .pig_catcher.services.mirror_catch import mirror_summary
+from .pig_catcher.services.pig_guide import GUIDE_HELP
+from .pig_catcher.services.pig_guide import lookup as lookup_pig_guide
 from .pig_catcher.services.red_packets import RedPacketService
 from .pig_catcher.services.scheduled_rewards import ScheduledRewardService
 from .pig_catcher.services.social_rewards_runner import SocialRewardsRunner
+from .pig_catcher.services.theme_preferences import ThemePreferenceService
 from .pig_catcher.services.tour import TourService
 from .pig_catcher.services.weekly_transition import WeeklyTransitionService
 from .pig_catcher.version import PLUGIN_VERSION
 
+_RETIRED_PURCHASE_NAMES = ("区域地图", "整理箱")
 _PURCHASE_PRODUCT_NAMES = tuple(item.display_name for item in ITEM_DEFINITIONS) + tuple(
     product.display_name for product in FEATURE_SHOP_PRODUCTS
-)
+) + _RETIRED_PURCHASE_NAMES
 _PURCHASE_PRODUCT_PATTERN = "(?:" + "|".join(escape(name) for name in _PURCHASE_PRODUCT_NAMES) + ")"
 _COMMAND_LEADING_MENTION_PATTERN = r"(?:\[CQ:at,qq=[^\],]+\]\s*|<@!?[^>\s]+>\s*|@\S+\s*)?"
 _PURCHASE_COMMAND_PATTERN = (
@@ -217,6 +241,19 @@ _UPGRADE_COMMAND_PATTERN = (
     rf"^{_COMMAND_LEADING_MENTION_PATTERN}/升级"
     rf"(?:\s+(?P<arguments>{_UPGRADE_TARGET_PATTERN}))?\s*$"
 )
+
+
+def _catalog_window[T: (CatalogPage, FoodCatalogPage)](result: T, page: int | None) -> tuple[T, str]:
+    """默认仍是整张；只截取玩家明确点选的页，不改变整本图鉴进度。"""
+    if page is None:
+        return result, ""
+    size = 12
+    pages = max(1, (len(result.entries) + size - 1) // size)
+    if not 1 <= page <= pages:
+        raise DomainValidationError(f"本筛选共 {pages} 页。")
+    start = (page - 1) * size
+    items = result.entries[start : start + size]
+    return replace(result, entries=items), f"第 {page}/{pages} 页 · 本页 {len(items)} 项"
 
 
 class PigCatcherPlugin(MaiBotPlugin):
@@ -251,6 +288,7 @@ class PigCatcherPlugin(MaiBotPlugin):
         self._delivery: RenderDelivery | None = None
         self._maintenance: MaintenanceRunner | None = None
         self._red_packet_service: RedPacketService | None = None
+        self._band_birthdays: BandBirthdayService | None = None
         self._scheduled_reward_service: ScheduledRewardService | None = None
         self._social_rewards_runner: SocialRewardsRunner | None = None
         self._config_update_lock = asyncio.Lock()
@@ -451,6 +489,8 @@ class PigCatcherPlugin(MaiBotPlugin):
                 settings.catching,
                 ranking=settings.ranking,
                 launch_campaign=settings.launch_campaign,
+                sp_enabled=settings.features.tour_enabled,
+                sp_data_dir=Path(self.ctx.paths.data_dir),
             )
             self._economy_service = EconomyService(
                 database,
@@ -496,6 +536,8 @@ class PigCatcherPlugin(MaiBotPlugin):
             self._announcement_admin_service = AnnouncementAdminService(database)
             achievement_service = AchievementService(database)
             await achievement_service.initialize()
+            if settings.features.achievements_enabled:
+                await achievement_service.resume_dispatch_backlog(self.ctx.logger)
             self._achievement_service = achievement_service
             if settings.features.weekly_competitions_enabled:
                 weekly_competition_service = WeeklyCompetitionService(database)
@@ -517,11 +559,13 @@ class PigCatcherPlugin(MaiBotPlugin):
             )
             self._maintenance = maintenance
             self._red_packet_service = RedPacketService(database)
+            self._band_birthdays = BandBirthdayService(database)
             self._scheduled_reward_service = ScheduledRewardService(database)
             self._social_rewards_runner = SocialRewardsRunner(
                 self._red_packet_service, self._scheduled_reward_service, logger=self.ctx.logger,
                 deliver=self._deliver_social_reward,
                 weekly_tick=self._tick_weekly_transition,
+                birthday_tick=self._tick_band_birthdays,
             )
             self._social_rewards_runner.start()
             if settings.maintenance.enabled:
@@ -551,6 +595,7 @@ class PigCatcherPlugin(MaiBotPlugin):
         self._social_rewards_runner = None
         self._red_packet_service = None
         self._scheduled_reward_service = None
+        self._band_birthdays = None
         self._delivery = None
         self._animation_composer = None
         self._renderer = None
@@ -773,33 +818,11 @@ class PigCatcherPlugin(MaiBotPlugin):
     @HomeCard(
         "pig_catcher_quota_control",
         title="抓猪运营管理",
-        description="集中管理额度、社交黑名单、群公告与自动监管。",
+        description="额度、社交黑名单、群公告与自动监管",
         content=[
             {
-                "type": "key_value",
-                "entries": {
-                    "每日刷新": "00:00 / 09:00 / 12:00 / 19:00",
-                    "黑名单": "赠送/收赠与交易分别管理",
-                    "自动监管": "以当前部署配置的作用域为准",
-                    "群公告": "使用目标群最近活跃线路",
-                },
-            },
-            {
                 "type": "markdown",
-                "content": (
-                    "点击下方按钮进入插件配置。所有写操作均为一次性开关；"
-                    "黑名单变更会先在线备份，公告失败不会自动重发；"
-                    "监管案件可用 /猪管监管 查看并人工解除。"
-                ),
-            },
-            {
-                "type": "actions",
-                "actions": [
-                    {
-                        "label": "打开运营控制",
-                        "url": PLUGIN_CONFIG_URL,
-                    }
-                ],
+                "content": "/抓猪状态 查额度　/猪管监管 查案件",
             },
         ],
         link_url=PLUGIN_CONFIG_URL,
@@ -1086,6 +1109,7 @@ class PigCatcherPlugin(MaiBotPlugin):
         render: Callable[[], Awaitable[RenderedImage]],
         fallback_text: str,
         activity_identity: CommandIdentity | None = None,
+        image_note: str = "",
     ) -> tuple[bool, str, int]:
         if (
             activity_identity is not None
@@ -1110,6 +1134,7 @@ class PigCatcherPlugin(MaiBotPlugin):
                 render=render,
                 fallback_text=fallback_text,
                 rendering_enabled=self.settings.rendering.enabled,
+                **({"image_note": image_note} if image_note else {}),
             )
             result = sent, fallback_text, 2 if sent else 1
         if result[0] and activity_identity is not None:
@@ -1184,7 +1209,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             return True, fallback_text, 2
         await receipts.mark_failed(
             receipt.receipt_id,
-            "图片和纯文字发送均未成功",
+            self._delivery.failure_reason if self._delivery is not None else "回执文字发送失败",
         )
         return False, fallback_text, 1
 
@@ -1452,18 +1477,54 @@ class PigCatcherPlugin(MaiBotPlugin):
         view = pig_card_view(pig, mode_label=mode_label, catch=catch)
         if self._achievement_service is not None and (
             self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+            or self.settings.features.tour_enabled
         ):
             cosmetics = await self._achievement_service.cosmetics_for_player(pig.owner_player_id)
             view = replace(
                 view,
                 achievement_title=cosmetics.title_id,
                 achievement_frame=cosmetics.frame_id,
+                theme_mode=cosmetics.theme_mode,
                 achievement_badge=cosmetics.badge_name,
                 achievement_badges=cosmetics.badge_ids,
                 achievement_badge_capacity=cosmetics.badge_capacity,
             )
         data_dir = Path(self.ctx.paths.data_dir).resolve()
+        if catch and catch.sp_draw and catch.sp_draw["won"]:
+            draw = catch.sp_draw
+            spec = SP_BANDS[draw["band"]]
+            relpath = await cast(GameplayService, self._gameplay_service).sp_image(
+                scope_id=pig.scope_id, band=spec.band
+            )
+            preview = await renderer.sp_image_preview(media_path(data_dir, relpath), band=spec.band) if relpath else ""
+            view = replace(view, sp_bonus={
+                "band": spec.band, "name": spec.pig_name, "color": spec.color,
+                "image_data_url": preview, "short_code": draw["short_code"],
+                "edition_code": f"{draw['edition_number']:08d}" if draw.get("edition_number") else "",
+                "achievement": spec.achievement, "title": spec.title, "badge": spec.badge,
+                "frame": spec.frame, "first": draw["first"], "remaining": draw["remaining"],
+                "dessert": (draw.get("dessert") or {}).get("name", ""),
+                "effect": "本团巡演粉丝和猪币永久 +10%" if draw["first"] else "本团巡演加成已解锁，重复获得不叠加",
+            })
         source_path = pig_media_path(data_dir, pig)
+        if catch and catch.mirror_draw:
+            mirror = catch.mirror_draw
+            if mirror["won"]:
+                spec = MIRRORS[mirror["key"]]
+                view = replace(view, mirror_bonus={
+                    **mirror, "name": spec.name, "clue": spec.clue, "description": spec.description,
+                    "edition_code": f"{mirror['edition_number']:08d}",
+                    "color": {"clock": MIRROR_SETS["clock"].color, "storm": "#7653bf", "mist": "#248675"}[spec.key],
+                })
+                return await renderer.render_mirror_win(view, source_path)
+            if mirror["used_clue"]:
+                view = replace(view, mirror_cost=mirror_summary(mirror))
+        if view.sp_band or view.sp_bonus:
+            return await renderer.render_sp_pig_card(view, source_path)
+        if view.mirror_series:
+            return await renderer.render_mirror_pig_card(
+                view, source_path, debut=bool(catch) or mode_label == "猪猪展示"
+            )
         if pig.media_visible and pig.is_animated and source_path is not None and source_path.is_file():
             composer = self._animation_composer
             if composer is None:
@@ -1554,18 +1615,24 @@ class PigCatcherPlugin(MaiBotPlugin):
         view = food_card_view(food, mode_label=mode_label, cooking=cooking)
         if self._achievement_service is not None and (
             self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+            or self.settings.features.tour_enabled
         ):
             cosmetics = await self._achievement_service.cosmetics_for_player(food.owner_player_id)
             view = replace(
                 view,
                 achievement_title=cosmetics.title_id,
                 achievement_frame=cosmetics.frame_id,
+                theme_mode=cosmetics.theme_mode,
                 achievement_badge=cosmetics.badge_name,
                 achievement_badges=cosmetics.badge_ids,
                 achievement_badge_capacity=cosmetics.badge_capacity,
             )
         data_dir = Path(self.ctx.paths.data_dir).resolve()
         source_path = food_media_path(data_dir, food)
+        if view.alice_dish:
+            return await renderer.render_mirror_dish(view, source_path)
+        if view.sp_band:
+            return await renderer.render_sp_food_card(view, source_path)
         if food.media_visible and food.is_animated and source_path is not None and source_path.is_file():
             composer = self._animation_composer
             if composer is None:
@@ -1597,7 +1664,8 @@ class PigCatcherPlugin(MaiBotPlugin):
     @Command(
         "pig_catcher_help",
         description="查看抓猪插件纯文字指令帮助",
-        pattern=rf"^{_COMMAND_LEADING_MENTION_PATTERN}/抓猪帮助(?:\s+(?P<topic>\S+))?\s*$",
+        pattern=(rf"^{_COMMAND_LEADING_MENTION_PATTERN}/(?:抓猪帮助(?:\s+(?P<topic>\S+))?"
+                 r"|(?P<birthday_query>生日图鉴|生日历(?:\s*\d{1,2}月?)?|生日))\s*$"),
     )
     async def handle_help(
         self,
@@ -1640,7 +1708,13 @@ class PigCatcherPlugin(MaiBotPlugin):
                     "管理面板已关闭“抓猪帮助”功能。",
                     success=False,
                 )
-            text = format_help(matched_group(kwargs, "topic"), settings=self.settings)
+            birthday = matched_group(kwargs, "birthday_query")
+            if birthday:
+                if not self.settings.features.band_birthdays_enabled or self._band_birthdays is None:
+                    return await self._reply_text(identity.stream_id, "本群暂未开启乐队生日祭。", success=False)
+                text = await self._band_birthdays.query(identity, birthday)
+            else:
+                text = format_help(matched_group(kwargs, "topic"), settings=self.settings)
             return await self._reply_text(identity.stream_id, text, success=True)
         except CommandContextError as exc:
             return await self._reply_text(stream_id, str(exc), success=False)
@@ -1738,10 +1812,15 @@ class PigCatcherPlugin(MaiBotPlugin):
                 "/猪管全员扣币 <数量>（余额可为负）",
                 "/猪管发放 <@玩家|用户ID|全员> <名称> [每人数量]",
                 "/猪管全员发放 <名称> [每人数量]",
-                "/猪管发放 列表 [页码]：可发道具、券、器具和材料",
+                "/猪管发放 列表 [页码]：可发道具、券和器具",
                 "/猪管发红包 <总猪币数> <红包个数> [祝福语]：系统发放、不扣猪管余额；/抢红包 领取",
                 "/猪管发道具、/猪管发券：目标和数量同上；也可 /猪管全员发道具、/猪管全员发券",
                 "/猪管发猪、/猪管发菜 <@玩家|用户ID|全员> <名称> [x数量]",
+                "/猪管发SP <@玩家|自己> <SP猪名|全部>，全部给一人发十团各一只。",
+                "例 /猪管发SP 自己 迷星企鹅猪。首获含甜品和装扮，重复只送猪。",
+                "/猪管发奇镜 <@玩家|自己> <奇镜猪名|全部>，例如 /猪管发奇镜 自己 爱丽丝猪。",
+                "/猪管发藏品美食 <@玩家|自己> <菜名>，例如 /猪管发藏品美食 自己 存档点苏打冻。",
+                "可发 SP 甜品、存档点苏打冻和生日蛋糕。每次一份，吃完保留收藏。",
                 "旧发猪/发菜仍支持末尾手动编号；新统一发放用 名称#编号，仅限单人单件。",
                 "例：/猪管发放 全员 编号修改券 3；/猪管发放 全员 一猪六吃 6",
                 "/猪管删猪 <@玩家|用户ID> <猪名#编号>",
@@ -1754,7 +1833,7 @@ class PigCatcherPlugin(MaiBotPlugin):
                 "/猪管重置比划 <@玩家|用户ID|全员>（主动与被挑战机会一起重置）",
                 "",
                 "所有操作只作用于当前群；全员指当前群已登记玩家。",
-                "支持主商城、派遣/巡演/对战器具、奖励券/成就券/礼盒、材料；饲料/厨具每份升1级，最高10级。",
+                "支持主商城、派遣/巡演/对战器具、奖励券/成就券/礼盒；饲料/厨具每份升1级，最高10级。",
                 "管理员发放资产不增加抓猪/做菜统计；删除保留历史实例与图鉴。",
             )
         )
@@ -2078,6 +2157,95 @@ class PigCatcherPlugin(MaiBotPlugin):
                 stream_id=identity.stream_id,
                 operation="管理员发放资产",
                 error=exc,
+            )
+
+    @Command(
+        "pig_catcher_admin_grant_sp",
+        description="插件管理员给本群一名玩家或自己发放指定 SP 猪或十团各一只",
+        pattern=rf"^{_COMMAND_LEADING_MENTION_PATTERN}/猪管发[sS][pP](?:\s+(?P<arguments>.*?))?\s*$",
+    )
+    async def handle_admin_grant_sp(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+        identity, rejected = await self._prepare_admin_command(stream_id, kwargs)
+        if rejected is not None or identity is None:
+            return rejected or (False, "", 0)
+        try:
+            arguments = matched_group(kwargs, "arguments")
+            words = arguments.split(None, 1)
+            if words and words[0] == "自己":
+                user_id = identity.user_id
+                selector = words[1] if len(words) == 2 else ""
+            else:
+                if not arguments or words[0] in {"全员", "全体", "所有人", "全部"}:
+                    raise DomainValidationError("请指定一位群友或自己，例如 /猪管发SP 自己 迷星企鹅猪。")
+                mention = extract_mention_target(kwargs, arguments=arguments)
+                target = parse_grant_target(arguments, mention=mention)
+                user_id, selector = target.user_id, target.remaining
+            bands = parse_sp_bands(selector)
+            result = await cast(AdministrationService, self._administration_service).grant_sp(
+                identity, target_user_id=user_id, bands=bands, data_dir=Path(self.ctx.paths.data_dir).resolve()
+            )
+            return await self._deliver_receipt(
+                stream_id=identity.stream_id,
+                receipt=result.receipt,
+                render=lambda: cast(PigCatcherRenderer, self._renderer).render_admin_sp_grant(result.receipt),
+                fallback_text=result.receipt.text_summary,
+                track_progress=False,
+            )
+        except Exception as exc:
+            return await self._command_error(stream_id=identity.stream_id, operation="管理员发放 SP 猪", error=exc)
+
+    @Command(
+        "pig_catcher_admin_grant_mirror",
+        description="猪管给本群一名玩家或自己发放指定奇镜猪或全套奇镜猪",
+        pattern=rf"^{_COMMAND_LEADING_MENTION_PATTERN}/猪管发奇镜(?:\s+(?P<arguments>.*?))?\s*$",
+    )
+    async def handle_admin_grant_mirror(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+        return await self._admin_special_grant(stream_id, kwargs, mirror=True)
+
+    @Command(
+        "pig_catcher_admin_grant_collectible",
+        description="猪管给本群一名玩家或自己发放一份指定藏品美食",
+        pattern=rf"^{_COMMAND_LEADING_MENTION_PATTERN}/猪管发藏品美食(?:\s+(?P<arguments>.*?))?\s*$",
+    )
+    async def handle_admin_grant_collectible(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+        return await self._admin_special_grant(stream_id, kwargs, mirror=False)
+
+    async def _admin_special_grant(
+        self, stream_id: str, kwargs: dict[str, Any], *, mirror: bool,
+    ) -> tuple[bool, str, int]:
+        identity, rejected = await self._prepare_admin_command(stream_id, kwargs)
+        if rejected is not None or identity is None:
+            return rejected or (False, "", 0)
+        try:
+            arguments = matched_group(kwargs, "arguments")
+            words = arguments.split(None, 1)
+            if not words or words[0] in {"全员", "全体", "所有人", "全部"}:
+                raise DomainValidationError("请指定自己或明确 @ 一位当前群成员。")
+            if words[0] == "自己":
+                user_id = identity.user_id
+                selector = words[1] if len(words) == 2 else ""
+            else:
+                mention = extract_mention_target(kwargs, arguments=arguments)
+                target = parse_grant_target(arguments, mention=mention)
+                user_id, selector = target.user_id, target.remaining
+            service = cast(AdministrationService, self._administration_service)
+            if mirror:
+                keys = parse_mirror_keys(selector)
+                result = await service.grant_mirror(identity, target_user_id=user_id, keys=keys)
+                if not any(key in MIRROR_SETS for key in keys):
+                    return await self._deliver_text_receipt(stream_id=identity.stream_id, receipt=result.receipt)
+                return await self._deliver_receipt(
+                    stream_id=identity.stream_id,
+                    receipt=result.receipt,
+                    render=lambda: cast(PigCatcherRenderer, self._renderer).render_admin_mirror_grant(result.receipt),
+                    fallback_text=result.receipt.text_summary,
+                    track_progress=False,
+                )
+            result = await service.grant_collectible(identity, target_user_id=user_id, selector=selector)
+            return await self._deliver_text_receipt(stream_id=identity.stream_id, receipt=result.receipt)
+        except Exception as exc:
+            return await self._command_error(
+                stream_id=identity.stream_id, operation="猪管发放奇镜猪" if mirror else "猪管发放藏品美食", error=exc
             )
 
     @Command(
@@ -2412,7 +2580,7 @@ class PigCatcherPlugin(MaiBotPlugin):
     @Command(
         "pig_catcher_catch",
         description="在当前群抓取一只猪猪",
-        pattern=r"^/(?:抓猪|抓群友)\s*$",
+        pattern=r"^/(?:抓猪|抓群友)(?:\s+(?P<mirror>报时猪|雷晶猪|雾芽猪))?\s*$",
     )
     async def handle_catch(
         self,
@@ -2432,8 +2600,16 @@ class PigCatcherPlugin(MaiBotPlugin):
                 battle_loot = await self._battle_service.execute_pending_loot(identity)
                 if battle_loot is not None:
                     return await self._deliver_battle_result(identity, battle_loot)
-            result = await cast(GameplayService, self._gameplay_service).catch(identity)
-            fallback = result.receipt.text_summary or format_catch_summary(result)
+            target = matched_group(kwargs, "mirror")
+            game = cast(GameplayService, self._gameplay_service)
+            if target:
+                key = next(spec.key for spec in MIRRORS.values() if spec.name == target)
+                result = await game.catch(identity, mirror_target=key)
+            else:
+                result = await game.catch(identity)
+            fallback = display_summary(
+                result.receipt.text_summary, result.effect_summaries, result.excluded_summaries
+            ) or format_catch_summary(result)
             if result.receipt_created and result.technique_resolution is None and result.pig.alternate_image_relpath:
                 await self._send_image_file(
                     identity.stream_id,
@@ -2868,8 +3044,11 @@ class PigCatcherPlugin(MaiBotPlugin):
 
     @Command(
         "pig_catcher_profile",
-        description="查看当前群的个人抓猪档案",
-        pattern=r"^/抓猪档案\s*$",
+        description="查看当前群的抓猪额度、刷新时间、待用效果和个人档案",
+        pattern=(
+            rf"^{_COMMAND_LEADING_MENTION_PATTERN}/(?:抓猪档案|抓猪状态|抓猪额度)"
+            r"(?:\s+(?P<effect_detail>做菜加成|加成)(?:\s+(?P<detail_page>[1-9][0-9]{0,4}))?)?\s*$"
+        ),
     )
     async def handle_profile(
         self,
@@ -2885,12 +3064,24 @@ class PigCatcherPlugin(MaiBotPlugin):
         if rejected is not None or identity is None:
             return rejected or (False, "", 0)
         try:
+            detail = matched_group(kwargs, "effect_detail")
+            if detail:
+                cooking = detail == "做菜加成"
+                enabled = self.settings.features.cooking_enabled if cooking else self.settings.features.catching_enabled
+                if not enabled:
+                    return await self._reply_text(identity.stream_id, "当前玩法已停用。", success=False)
+                text = await cast(GameplayService, self._gameplay_service).last_effect_details(
+                    identity, cooking=cooking, page=int(matched_group(kwargs, "detail_page") or "1")
+                )
+                return await self._reply_text(identity.stream_id, text, success=True)
             result = await cast(GameplayService, self._gameplay_service).profile(identity)
             renderer = cast(PigCatcherRenderer, self._renderer)
             view = await self._activity_view_cosmetics(identity, profile_view(result))
             return await self._deliver_query(
                 stream_id=identity.stream_id,
-                render=lambda: renderer.render_profile(view),
+                render=lambda: renderer.render_profile(
+                    view, profile_media_paths(Path(self.ctx.paths.data_dir), result),
+                ),
                 fallback_text=format_profile_summary(result),
             )
         except Exception as exc:
@@ -2902,8 +3093,8 @@ class PigCatcherPlugin(MaiBotPlugin):
 
     @Command(
         "pig_catcher_pig_detail",
-        description="查看一只当前持有猪猪的详情",
-        pattern=r"^/(?:猪猪详情|抓猪详情)(?:\s+(?P<selector>.*?))?\s*$",
+        description="查看猪猪详情，或展示自己的猪猪并重播特殊演出",
+        pattern=r"^/(?:猪猪详情|抓猪详情|(?P<show>展示猪猪|猪猪展示))(?:\s+(?P<selector>.*?))?\s*$",
     )
     async def handle_pig_detail(
         self,
@@ -2913,13 +3104,22 @@ class PigCatcherPlugin(MaiBotPlugin):
         identity, rejected = await self._prepare_command(
             stream_id,
             kwargs,
-            feature_enabled=self.settings.features.inventory_enabled,
-            feature_label="背包与详情",
+            feature_enabled=self.settings.features.inventory_enabled and (
+                not matched_group(kwargs, "show") or self.settings.features.showcase_enabled
+            ),
+            feature_label="猪猪展示" if matched_group(kwargs, "show") else "背包与详情",
         )
         if rejected is not None or identity is None:
             return rejected or (False, "", 0)
         try:
             selector = matched_group(kwargs, "selector")
+            showcase = bool(matched_group(kwargs, "show"))
+            if showcase and not selector:
+                return await self._reply_text(
+                    identity.stream_id,
+                    "用 /展示猪猪 爱丽丝猪 或 /展示猪猪 落日 重播。重名时带收藏号，如 /展示猪猪 报时猪#00000001。",
+                    success=True,
+                )
             pig = await cast(GameplayService, self._gameplay_service).pig_detail(
                 identity,
                 selector,
@@ -2928,9 +3128,10 @@ class PigCatcherPlugin(MaiBotPlugin):
                 stream_id=identity.stream_id,
                 render=lambda: self._render_pig_card(
                     pig,
-                    mode_label="猪猪详情",
+                    mode_label="猪猪展示" if showcase else "猪猪详情",
                 ),
-                fallback_text=format_pig_detail_summary(pig),
+                fallback_text=format_pig_detail_summary(pig).replace("【猪猪详情】", "【猪猪展示】", 1)
+                if showcase else format_pig_detail_summary(pig),
             )
         except Exception as exc:
             return await self._command_error(
@@ -2985,8 +3186,8 @@ class PigCatcherPlugin(MaiBotPlugin):
 
     @Command(
         "pig_catcher_catalog",
-        description="查看当前群的个人猪猪图鉴",
-        pattern=r"^/猪猪图鉴(?:\s+(?P<arguments>.*?))?\s*$",
+        description="查看个人收集进度，或用 /猪猪百科 查询猪名和获取条件",
+        pattern=r"^/(?:猪猪图鉴|(?P<guide>猪猪百科))(?:\s+(?P<arguments>.*?))?\s*$",
     )
     async def handle_catalog(
         self,
@@ -3002,14 +3203,39 @@ class PigCatcherPlugin(MaiBotPlugin):
         if rejected is not None or identity is None:
             return rejected or (False, "", 0)
         try:
-            query = parse_catalog_query(matched_group(kwargs, "arguments"))
-            result = await cast(GameplayService, self._gameplay_service).catalog(
-                identity,
-                rarity=query.rarity,
-                undiscovered_only=query.undiscovered_only,
-            )
+            arguments = matched_group(kwargs, "arguments")
+            gameplay = cast(GameplayService, self._gameplay_service)
+            if matched_group(kwargs, "guide"):
+                return await self._pig_guide(identity, gameplay, arguments)
+            parts = arguments.split(maxsplit=1)
+            if parts and parts[0] == "百科":
+                return await self._pig_guide(identity, gameplay, parts[1] if len(parts) > 1 else "")
+            if arguments in {"奇镜", "奇镜猪", "奇镜猪猪"}:
+                return await self._pig_guide(identity, gameplay, "奇镜")
+            sp_mode = arguments.upper() in {"SP", "SP乐队"}
+            if sp_mode:
+                result, page_label = await gameplay.sp_catalog(identity)
+                if not self.settings.features.tour_enabled:
+                    page_label = "巡演暂未开启，已获得的 SP 收藏和邂逅机会保留"
+            else:
+                query = parse_catalog_query(arguments)
+                result = await gameplay.catalog(
+                    identity, rarity=query.rarity, undiscovered_only=query.undiscovered_only,
+                )
+                result, page_label = _catalog_window(result, query.page)
             renderer = cast(PigCatcherRenderer, self._renderer)
-            view = await self._activity_view_cosmetics(identity, catalog_view(result))
+            base = catalog_view(result)
+            now = gameplay.clock.now()
+            items = tuple(
+                replace(tile, guide_label=source_for(
+                    entry, now=now, tour_enabled=self.settings.features.tour_enabled,
+                    catching_enabled=self.settings.features.catching_enabled,
+                ).label) if entry.is_public and not entry.discovered else tile
+                for tile, entry in zip(base.items, result.entries, strict=True)
+            )
+            view = await self._activity_view_cosmetics(
+                identity, replace(base, items=items, page_label=page_label, sp_mode=sp_mode)
+            )
             data_dir = Path(self.ctx.paths.data_dir).resolve()
             return await self._deliver_query(
                 stream_id=identity.stream_id,
@@ -3017,14 +3243,48 @@ class PigCatcherPlugin(MaiBotPlugin):
                     view,
                     catalog_media_paths(data_dir, result),
                 ),
-                fallback_text=format_catalog_summary(result),
+                fallback_text=(page_label + "\n" if page_label else "") + format_catalog_summary(result),
             )
         except Exception as exc:
             return await self._command_error(
                 stream_id=identity.stream_id,
-                operation="猪猪图鉴",
+                operation="猪猪百科" if matched_group(kwargs, "guide") else "猪猪图鉴",
                 error=exc,
             )
+
+    async def _pig_guide(
+        self, identity: CommandIdentity, gameplay: GameplayService, arguments: str,
+    ) -> tuple[bool, str, int]:
+        if not arguments:
+            return await self._reply_text(identity.stream_id, GUIDE_HELP, success=True)
+        if arguments in {"群专属", "群专属猪"}:
+            text = "【群专属猪】本群开放的专属猪可在普通抓到六星时遇见，首次获得后显示名字和立绘。"
+            if self.settings.features.catching_enabled:
+                text += "\n/抓猪"
+            else:
+                text += "\n本群当前未开放普通抓猪。"
+            return await self._reply_text(identity.stream_id, text, success=True)
+        page = await gameplay.catalog(identity, rarity=None, undiscovered_only=False)
+        stage, _ = await gameplay.sp_catalog(identity)
+        mirror, note = await gameplay.mirror_catalog(identity)
+        guide = lookup_pig_guide(
+            page, stage, arguments, now=gameplay.clock.now(), mirror=mirror,
+            tour_enabled=self.settings.features.tour_enabled,
+            catching_enabled=self.settings.features.catching_enabled,
+        )
+        data_dir = Path(self.ctx.paths.data_dir).resolve()
+        if any(e.collection_id == "mirror" for e in guide.page.entries):
+            guide = replace(guide, heading=note if all(e.collection_id == "mirror" for e in guide.page.entries)
+                            else f"{guide.heading}　{note}")
+        view, paths = pig_guide_view(guide, data_dir)
+        view = await self._activity_view_cosmetics(identity, view)
+        renderer = cast(PigCatcherRenderer, self._renderer)
+        return await self._deliver_query(
+            stream_id=identity.stream_id,
+            render=lambda: renderer.render_catalog(view, paths),
+            fallback_text=guide.text,
+            image_note=guide.commands,
+        )
 
     @Command(
         "pig_catcher_records",
@@ -3054,6 +3314,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             view = records_view(result)
             if self._achievement_service is not None and (
                 self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+                or self.settings.features.tour_enabled
             ):
                 holder_ids = tuple(dict.fromkeys(
                     item.player_id
@@ -3110,6 +3371,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             view = daily_giants_view(result)
             if self._achievement_service is not None and (
                 self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+                or self.settings.features.tour_enabled
             ):
                 holder_ids = tuple(dict.fromkeys(
                     item.player_id for item in (*view.size_items, *view.weight_items) if item.player_id
@@ -3249,7 +3511,9 @@ class PigCatcherPlugin(MaiBotPlugin):
                 identity,
                 matched_group(kwargs, "selector"),
             )
-            fallback = result.receipt.text_summary or format_cooking_summary(result)
+            fallback = display_summary(
+                result.receipt.text_summary, result.effect_summaries, result.excluded_summaries, cooking=True
+            ) or format_cooking_summary(result)
             return await self._deliver_receipt(
                 stream_id=identity.stream_id,
                 receipt=result.receipt,
@@ -3389,6 +3653,7 @@ class PigCatcherPlugin(MaiBotPlugin):
                 page=query.page,
                 rarity=query.rarity,
                 sort=query.sort,
+                collectibles_only=query.collectibles_only,
             )
             renderer = cast(PigCatcherRenderer, self._renderer)
             view = await self._activity_view_cosmetics(identity, food_inventory_view(result))
@@ -3437,7 +3702,10 @@ class PigCatcherPlugin(MaiBotPlugin):
                 undiscovered_only=query.undiscovered_only,
             )
             renderer = cast(PigCatcherRenderer, self._renderer)
-            view = await self._activity_view_cosmetics(identity, food_catalog_view(result))
+            result, page_label = _catalog_window(result, query.page)
+            view = await self._activity_view_cosmetics(
+                identity, replace(food_catalog_view(result), page_label=page_label)
+            )
             data_dir = Path(self.ctx.paths.data_dir).resolve()
             return await self._deliver_query(
                 stream_id=identity.stream_id,
@@ -3445,7 +3713,7 @@ class PigCatcherPlugin(MaiBotPlugin):
                     view,
                     food_catalog_media_paths(data_dir, result),
                 ),
-                fallback_text=format_food_catalog_summary(result),
+                fallback_text=(page_label + "\n" if page_label else "") + format_food_catalog_summary(result),
             )
         except Exception as exc:
             return await self._command_error(
@@ -3528,7 +3796,8 @@ class PigCatcherPlugin(MaiBotPlugin):
                     (
                         f"“{result.food.display_name}”只剩最后一份"
                         f"（{result.food.rarity} 星，价值 {result.food.official_value} 猪币）。\n"
-                        "30 秒内发送 /是 确认食用，发送 /否 取消；超时自动退出。"
+                        + (result.effect_preview + "\n" if result.effect_preview else "")
+                        + "30 秒内发送 /是 确认食用，发送 /否 取消；超时自动退出。"
                     ),
                     success=True,
                 )
@@ -3705,6 +3974,10 @@ class PigCatcherPlugin(MaiBotPlugin):
             return rejected or (False, "", 0)
         try:
             query = parse_purchase_query(matched_group(kwargs, "arguments"))
+            if query.product_name in _RETIRED_PURCHASE_NAMES:
+                raise DomainValidationError(
+                    f"{query.product_name}已下架，未扣费。派遣可直接使用 /猪猪派遣 自动 青草近郊。"
+                )
             feature_product = FEATURE_SHOP_PRODUCTS_BY_NAME.get(query.product_name)
             if feature_product is not None:
                 if (
@@ -4231,10 +4504,8 @@ class PigCatcherPlugin(MaiBotPlugin):
             return rejected or (False, "", 0)
         try:
             query = parse_showcase_query(matched_group(kwargs, "arguments"))
-            result = await cast(
-                SocialService,
-                self._social_service,
-            ).set_showcase(
+            social = cast(SocialService, self._social_service)
+            result = await social.set_showcase(
                 identity,
                 asset_kind=query.asset_kind,
                 selector_text=query.selector,
@@ -4242,10 +4513,16 @@ class PigCatcherPlugin(MaiBotPlugin):
             )
             renderer = cast(PigCatcherRenderer, self._renderer)
             fallback = result.receipt.text_summary or format_showcase_summary(result)
+
+            async def render_showcase() -> RenderedImage:
+                exhibit = await social.showcase_receipt_exhibit(identity, result)
+                path = exhibit_media_path(Path(self.ctx.paths.data_dir), result.asset_kind.value, exhibit)
+                return await renderer.render_economy_receipt(showcase_receipt_view(result), showcase_path=path)
+
             return await self._deliver_receipt(
                 stream_id=identity.stream_id,
                 receipt=result.receipt,
-                render=lambda: renderer.render_economy_receipt(showcase_receipt_view(result)),
+                render=render_showcase,
                 fallback_text=fallback,
             )
         except Exception as exc:
@@ -4283,7 +4560,12 @@ class PigCatcherPlugin(MaiBotPlugin):
                 fallback = (
                     f"【PiG Dream! 成就总览】\n{result.display_name}："
                     f"{result.unlocked_count}/{result.total_count} 项，"
-                    f"共 {result.points} 成就点。"
+                    f"SP 收藏 {result.sp_unlocked_count}/{result.sp_total_count}，"
+                    f"奇镜收藏 {result.mirror_unlocked_count}/{len(MIRROR_SETS)}，"
+                    f"共 {result.points} 成就点。\n"
+                    "/猪猪成就 指引 看下一步，/猪猪成就 SP乐队 或 /猪猪成就 奇镜 看限定套装。\n"
+                    "/猪猪成就 装扮 查已得外观，/成就徽章 调整名牌。\n"
+                    "/佩戴成就 成就名 换装，/取消佩戴成就 卸下。"
                 )
                 delivered = await self._deliver_query(
                     stream_id=identity.stream_id,
@@ -4309,9 +4591,16 @@ class PigCatcherPlugin(MaiBotPlugin):
                 [f"【{result.category}成就 · {result.page}/{result.page_count}】"]
                 + [
                     f"{'✓' if entry.unlocked else '·'} {entry.tier_label} {entry.name} {entry.progress}/{entry.target}"
+                    + (f" · {entry.description}" if result.category in {"指引", "SP乐队", "奇镜"} else "")
+                    + (f"\n{entry.next_step}" if entry.next_step else "")
                     for entry in result.entries
                 ]
             )
+            if not result.entries:
+                fallback += (
+                    "\n暂无可佩戴的成就装扮。用 /猪猪成就 指引 看下一步，/成就徽章 看已有名牌。"
+                    if result.category == "装扮" else "\n暂无推荐目标，用 /猪猪成就 1 查看全部成就。"
+                )
             delivered = await self._deliver_query(
                 stream_id=identity.stream_id,
                 render=lambda: renderer.render_achievement_page(view),
@@ -4360,6 +4649,8 @@ class PigCatcherPlugin(MaiBotPlugin):
                     f"【成就详情】{entry.name}\n{entry.description}\n"
                     f"进度 {entry.progress}/{entry.target}，"
                     f"奖励 {entry.points} 成就点。"
+                    + ("\n" + "、".join(reward_label(item) for item in entry.rewards) if entry.rewards else "")
+                    + (f"\n{entry.next_step}" if entry.next_step else "")
                 ),
             )
         except Exception as exc:
@@ -4376,13 +4667,18 @@ class PigCatcherPlugin(MaiBotPlugin):
         view = DispatchView(
             title="外观佩戴成功",
             player_name=identity.display_name,
-            subtitle="称号、边框与徽章",
+            subtitle="称号、铭牌、边框与主题背景" if source_label in {"SP乐队", "奇镜"} else "称号、边框与徽章",
             banner=f"已佩戴“{source_name}”的{source_label}外观。",
             stats=(
                 DispatchLine("外观来源", source_label),
                 DispatchLine("已更新", f"{equipped_count} 个部位"),
             ),
-            hints=("相关玩法图片会展示当前佩戴外观。", "/取消佩戴成就 可卸下外观，奖励仍保留。"),
+            hints=(
+                "/主题背景 看预览　·　/主题背景 经典　·　/主题背景 舞台　·　/主题背景 自动"
+                if source_label in {"SP乐队", "奇镜"}
+                else "用 /成就徽章 调整展示位，相关玩法图片会展示已佩戴外观。",
+                "/取消佩戴成就 可卸下外观，奖励仍保留。",
+            ),
             presentation="cosmetics",
             scene_key="",
         )
@@ -4400,25 +4696,80 @@ class PigCatcherPlugin(MaiBotPlugin):
         )
 
     @Command(
+        "pig_catcher_theme",
+        description="预览或选择本群个人的经典、舞台、自动背景",
+        pattern=rf"^{_COMMAND_LEADING_MENTION_PATTERN}/主题背景(?:\s+(?P<mode>[^\r\n]*?))?\s*$",
+    )
+    async def handle_theme(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+        identity, rejected = await self._prepare_command(
+            stream_id,
+            kwargs,
+            feature_enabled=self.settings.features.achievements_enabled or self.settings.features.tour_enabled,
+            feature_label="主题背景",
+        )
+        if rejected is not None or identity is None:
+            return rejected or (False, "", 0)
+        try:
+            token = matched_group(kwargs, "mode").strip()
+            choices = {label: key for key, label in THEME_LABELS.items()}
+            usage = "/主题背景 经典　/主题背景 舞台　/主题背景 自动"
+            if token and token not in choices:
+                raise CommandContextError(f"可选经典、舞台或自动。发 /主题背景 看两版预览。\n{usage}")
+            service = ThemePreferenceService(cast(PigCatcherDatabase, self._database))
+            cosmetics = await cast(AchievementService, self._achievement_service).cosmetics_for_player(
+                identity.player_id
+            )
+            renderer = cast(PigCatcherRenderer, self._renderer)
+            if not token:
+                mode = cosmetics.theme_mode
+                text = (
+                    f"本群主题背景 · {THEME_LABELS[mode]}\n{usage}\n"
+                    "自动模式日常用经典，个人档案和稀有猪展示用舞台。佩戴 SP 或奇镜套装后显示对应背景。"
+                )
+                return await self._deliver_query(
+                    stream_id=identity.stream_id,
+                    render=lambda: renderer.render_theme_preview(frame_id=cosmetics.frame_id, mode=mode),
+                    fallback_text=text,
+                )
+            receipt = await service.set_mode(identity, choices[token])
+            return await self._deliver_receipt(
+                stream_id=identity.stream_id,
+                receipt=receipt,
+                render=lambda: renderer.render_theme_preview(
+                    frame_id=cosmetics.frame_id, mode=receipt.result_object_id
+                ),
+                fallback_text=receipt.text_summary,
+                track_progress=False,
+            )
+        except Exception as exc:
+            return await self._command_error(stream_id=identity.stream_id, operation="主题背景", error=exc)
+
+    @Command(
         "pig_catcher_achievement_equip",
         description="佩戴已解锁成就附带的称号、边框或徽章",
         pattern=r"^/佩戴成就(?:\s+(?P<arguments>.*?))?\s*$",
     )
     async def handle_achievement_equip(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
+        name = matched_group(kwargs, "arguments").strip()
+        sp_outfit = AchievementService.is_sp_outfit(name)
+        mirror_key = mirror_set_key(name)
+        if mirror_key:
+            name = MIRROR_SETS[mirror_key].achievement
+        mirror_outfit = AchievementService.is_mirror_outfit(name)
         identity, rejected = await self._prepare_command(
             stream_id,
             kwargs,
             feature_enabled=(
                 self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+                or ((sp_outfit or mirror_outfit) and self.settings.features.tour_enabled)
             ),
             feature_label="佩戴成就",
         )
         if rejected is not None or identity is None:
             return rejected or (False, "", 0)
         try:
-            name = matched_group(kwargs, "arguments").strip()
             if not name:
-                raise CommandContextError("请填写带有称号奖励的已解锁成就名。")
+                raise CommandContextError("请用 /猪猪成就 装扮 查看可用外观，再发送 /佩戴成就 成就名。")
             weekly_service = self._weekly_competition_service
             if weekly_service is not None and self.settings.features.weekly_competitions_enabled:
                 weekly_cosmetics = await weekly_service.equip_competition_cosmetics(identity, name)
@@ -4429,7 +4780,7 @@ class PigCatcherPlugin(MaiBotPlugin):
                         source_label="周冲榜",
                         equipped_count=len(weekly_cosmetics),
                     )
-            if not self.settings.features.achievements_enabled:
+            if not self.settings.features.achievements_enabled and not (sp_outfit or mirror_outfit):
                 raise CommandContextError("成就系统当前未启用，且没有找到可佩戴的周冲榜奖励。")
             cosmetics = await cast(AchievementService, self._achievement_service).equip_cosmetics_by_achievement(
                 identity, name
@@ -4437,7 +4788,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             return await self._deliver_equipped_cosmetics(
                 identity,
                 source_name=name,
-                source_label="成就",
+                source_label="SP乐队" if sp_outfit else "奇镜" if mirror_outfit else "成就",
                 equipped_count=len(cosmetics),
             )
         except Exception as exc:
@@ -4453,6 +4804,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             stream_id, kwargs,
             feature_enabled=(
                 self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+                or self.settings.features.tour_enabled
             ),
             feature_label="成就徽章",
         )
@@ -4492,6 +4844,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             kwargs,
             feature_enabled=(
                 self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+                or self.settings.features.tour_enabled
             ),
             feature_label="取消佩戴成就",
         )
@@ -4499,7 +4852,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             return rejected or (False, "", 0)
         try:
             await cast(AchievementService, self._achievement_service).clear_equipped_cosmetics(identity)
-            message = "已取消全部成就与周冲榜外观；已拥有的外观奖励仍然保留。"
+            message = "已卸下称号、名牌、边框和主题背景，成就与周榜奖励完整保留。"
             view = EconomyReceiptViewModel(
                 eyebrow="外观管理 · 保留已解锁奖励",
                 title="外观已卸下",
@@ -4558,11 +4911,11 @@ class PigCatcherPlugin(MaiBotPlugin):
 
     @Command(
         "pig_catcher_achievement_reforge",
-        description="使用编号修改券或旧编号重铸券修改一件资产的短编号",
+        description="用改号券修改资产短编号或特殊猪收藏号",
         pattern=(
-            rf"^{_COMMAND_LEADING_MENTION_PATTERN}/重铸编号\s+(?P<kind>猪猪|猪|美食|菜)\s+"
-            r"(?P<old_code>[A-Za-z0-9]{4,16})\s+"
-            r"(?P<new_code>[A-Za-z0-9]{4,16})\s*$"
+            rf"^{_COMMAND_LEADING_MENTION_PATTERN}/重铸编号\s+(?P<kind>猪猪|猪|美食|菜|收藏号|收藏编号)\s+"
+            r"(?P<old_code>[^\r\n]{1,97}?)\s+"
+            r"(?P<new_code>[A-Za-z0-9]{4,16}|[0-9]{1,3})\s*$"
         ),
     )
     async def handle_achievement_reforge(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
@@ -4777,6 +5130,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             view = ranking_view(result)
             if self._achievement_service is not None and (
                 self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+                or self.settings.features.tour_enabled
             ):
                 equipped = await self._achievement_service.cosmetics_for_players([item.key for item in view.items])
                 view = replace(view, items=tuple(
@@ -4784,6 +5138,7 @@ class PigCatcherPlugin(MaiBotPlugin):
                         item,
                         achievement_title=equipped[item.key].title_id,
                         achievement_frame=equipped[item.key].frame_id,
+                        theme_mode=equipped[item.key].theme_mode,
                         achievement_badge=equipped[item.key].badge_name,
                         achievement_badges=equipped[item.key].badge_ids,
                         achievement_badge_capacity=equipped[item.key].badge_capacity,
@@ -4804,7 +5159,7 @@ class PigCatcherPlugin(MaiBotPlugin):
 
     @Command(
         "pig_catcher_activity_rewards",
-        description="查看成就奖励、选择专用券并确认材料自选",
+        description="查看成就奖励、选择专用券",
         pattern=r"^/成就奖励(?:\s+(?P<arguments>.*?))?\s*$",
     )
     async def handle_activity_rewards(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
@@ -4871,6 +5226,38 @@ class PigCatcherPlugin(MaiBotPlugin):
                 fallback_text=result.receipt.text_summary,
             )
         return await self._deliver_query(stream_id=identity.stream_id, render=render, fallback_text=result.view.text())
+
+    async def _tick_band_birthdays(self) -> None:
+        service = self._band_birthdays
+        if service is None or not self.settings.plugin.enabled or not self.settings.features.band_birthdays_enabled:
+            return
+        access = self._access_policy()
+        try:
+            count = await service.process_due(access)
+            if count:
+                self.ctx.logger.info("乐队生日赠礼已到账，共 %s 人次", count)
+        finally:
+            for stream, result in await service.pending_notices(access):
+                try:
+                    await self._deliver_birthday(stream, result)
+                except Exception:
+                    self.ctx.logger.exception("生日贺图投递异常，保留原回执")
+
+    async def _deliver_birthday(self, stream: str, result: DispatchResult) -> None:
+        receipt = result.receipt
+        if receipt is None:
+            return
+
+        async def render():
+            members = birthdays_on(date.fromisoformat(receipt.result_object_id))
+            images = receipt_payload(receipt)["images"]
+            data_dir = Path(self.ctx.paths.data_dir).resolve()
+            paths = {b.identity: media_path(data_dir, images[b.identity]) for b in members}
+            return await render_birthday(cast(PigCatcherRenderer, self._renderer),
+                                         birthdays=members, pig_paths=paths, message=result.view.banner)
+
+        await self._deliver_receipt(stream_id=stream, receipt=receipt, render=render,
+                                    fallback_text=result.view.text(), track_progress=False)
 
     async def _tick_weekly_transition(self) -> None:
         service = self._weekly_competition_service
@@ -4965,6 +5352,7 @@ class PigCatcherPlugin(MaiBotPlugin):
         """Decorate an already settled/query view; no reward or random operation occurs."""
         if self._achievement_service is None or not (
             self.settings.features.achievements_enabled or self.settings.features.weekly_competitions_enabled
+            or self.settings.features.tour_enabled
         ):
             return view
         cosmetics = await self._achievement_service.cosmetics_for_player(identity.player_id)
@@ -4972,6 +5360,7 @@ class PigCatcherPlugin(MaiBotPlugin):
             view,
             achievement_title=cosmetics.title_id,
             achievement_frame=cosmetics.frame_id,
+            theme_mode=cosmetics.theme_mode,
             achievement_badge=cosmetics.badge_name,
             achievement_badges=cosmetics.badge_ids,
             achievement_badge_capacity=cosmetics.badge_capacity,
@@ -5043,7 +5432,7 @@ class PigCatcherPlugin(MaiBotPlugin):
 
     @Command(
         "pig_catcher_dispatch_bag",
-        description="派遣材料、器具配方、制作与转换",
+        description="查看派遣器具与获取方式",
         pattern=rf"^{_COMMAND_LEADING_MENTION_PATTERN}/派遣背包(?:\s+(?P<arguments>.*?))?\s*$",
     )
     async def handle_dispatch_bag(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
@@ -5135,7 +5524,7 @@ class PigCatcherPlugin(MaiBotPlugin):
     @Command(
         "pig_catcher_band",
         description="自由乐队、三套阵容、舞台养成和成员保护",
-        pattern=rf"^{_COMMAND_LEADING_MENTION_PATTERN}/(?P<entry>我的猪猪乐队|组建乐队|乐队编队|乐队练习)(?:\s+(?P<arguments>.*?))?\s*$",
+        pattern=rf"^{_COMMAND_LEADING_MENTION_PATTERN}/(?P<entry>我的猪猪乐队|组建乐队|乐队编队|乐队练习|升级器材|器材升级|器材一键满级)(?:\s+(?P<arguments>.*?))?\s*$",
     )
     async def handle_band(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
         return await self._tour_command(stream_id, kwargs, "band")

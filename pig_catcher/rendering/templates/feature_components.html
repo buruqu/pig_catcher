@@ -13,7 +13,7 @@
 {% macro pigs(cards, previews, columns=3, label='同行伙伴') -%}
 {% if cards %}<section class="feature-pigs" style="--pig-columns:{{ [cards|length,columns]|min }}">{% for pig in cards %}<article class="feature-pig rarity-{{ pig.rarity }}">
   <div class="feature-pig__media">{% if previews.get(pig.short_code) %}<img src="{{ previews[pig.short_code] }}" alt="{{ pig.name }}">{% else %}<div class="feature-pig__missing">{{ feature_icon('pig') }}<span>{{ label }} · 图片暂缺</span></div>{% endif %}</div>
-  <div class="feature-pig__rarity">{{ '★' * pig.rarity }}</div><h2>{{ pig.name }}</h2><div class="feature-code">#{{ pig.short_code }}{% if pig.favorite %} · ♥ 已收藏{% endif %}</div>
+  <div class="feature-pig__rarity">{{ '★' * pig.rarity }}</div><h2>{{ pig.name }}</h2><div class="feature-code">{% if pig.edition_code|default('') %}收藏号 {{ pig.edition_code }}{% else %}#{{ pig.short_code }}{% endif %}{% if pig.favorite %} · ♥ 已收藏{% endif %}</div>
   <div class="feature-tags">{% for tag in pig.tags %}<span>{{ feature_icon(tag) }}{{ tag }}</span>{% endfor %}</div><p>{{ pig.summary }}</p>
 </article>{% endfor %}</section>{% endif %}
 {%- endmacro %}

@@ -174,6 +174,10 @@
       "social-favorites-10",
       "social-gift-partners-3",
       "social-trade-partners-3"
+    ],
+    "dispatch-tools-v2": [
+      "souvenir-camera",
+      "encounter-compass"
     ]
   },
   "rewards": {
@@ -184,12 +188,14 @@
     "material-supplies": {
       "name": "旅行补给",
       "kind": "material",
-      "material_id": "travel-supplies"
+      "material_id": "travel-supplies",
+      "retired": true
     },
     "material-stage": {
       "name": "舞台组件",
       "kind": "material",
-      "material_id": "stage-components"
+      "material_id": "stage-components",
+      "retired": true
     },
     "materials-choice": {
       "name": "基础材料自选份",
@@ -200,7 +206,8 @@
         "machine-parts",
         "agility-fiber",
         "stage-components"
-      ]
+      ],
+      "retired": true
     },
     "training-choice": {
       "name": "训练材料自选份",
@@ -210,7 +217,8 @@
         "training-ore",
         "machine-parts",
         "agility-fiber"
-      ]
+      ],
+      "retired": true
     },
     "dispatch-bill": {
       "name": "远行路费券",
@@ -224,8 +232,7 @@
       "name": "口袋行李券",
       "kind": "ticket",
       "action": "dispatch",
-      "effect": "出发前选定；下次正常完成至少4小时派遣，额外获得3份本路线主产物，近郊为补给，不乘人数或产出加成；提前召回不返券。",
-      "extra_route_primary_units": 3,
+      "effect": "出发前选定；正常完成至少4小时派遣，返程另送一张旅行纪念卡；提前召回不返券。",
       "benefit_slot": "dispatch-achievement"
     },
     "dispatch-story": {
@@ -239,7 +246,7 @@
       "name": "巡演档期券",
       "kind": "ticket",
       "action": "tour",
-      "effect": "使用后补1张档期，仍受7张存量上限约束；满额不消耗。",
+      "effect": "使用后补1张档期，最多存10张，满额不消耗。",
       "extra_tour_slots": 1,
       "benefit_slot": "economy"
     },
@@ -262,7 +269,7 @@
       "name": "训练热身券",
       "kind": "ticket",
       "action": "battle-training",
-      "effect": "下一次本人战斗猪强化减免最多300猪币，材料不减；不能兑换猪币，不影响战斗轮盘。",
+      "effect": "下一次本人战斗猪强化减免最多300猪币；不能兑换猪币，不影响战斗轮盘。",
       "max_coin_saving": 300,
       "benefit_slot": "training-achievement"
     },
@@ -481,14 +488,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 200
-        },
-        {
-          "reward_id": "material-supplies",
-          "quantity": 6
+          "quantity": 260
         }
       ],
-      "hint": "首次正常完成并结算一趟至少4小时的派遣；召回不算。"
+      "hint": "首次正常完成并结算一趟至少4小时的派遣；召回不算。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-hours-72",
@@ -506,14 +510,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 600
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 12
+          "quantity": 720
         }
       ],
-      "hint": "有效派遣累计72小时；按本人已结算时间区间并集，不叠加多队同一小时。"
+      "hint": "有效派遣累计72小时；按本人已结算时间区间并集，不叠加多队同一小时。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-hours-720",
@@ -531,18 +532,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2500
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 40
+          "quantity": 2900
         },
         {
           "reward_id": "dispatch-bill",
           "quantity": 2
         }
       ],
-      "hint": "有效派遣累计720小时，按并集计时而非三队工时相加。"
+      "hint": "有效派遣累计720小时，按并集计时而非三队工时相加。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-regions-five",
@@ -561,18 +559,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 1000
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 20
+          "quantity": 1200
         },
         {
           "reward_id": "badge-five-postmarks",
           "quantity": 1
         }
       ],
-      "hint": "首期五个区域各正常完成至少一趟派遣。"
+      "hint": "首期五个区域各正常完成至少一趟派遣。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-low-team-20",
@@ -590,14 +585,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 1000
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 20
+          "quantity": 1200
         }
       ],
-      "hint": "三只1至3星猪组成的满编队，累计正常完成20趟派遣。"
+      "hint": "三只1至3星猪组成的满编队，累计正常完成20趟派遣。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-template-20",
@@ -615,14 +607,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 1000
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 20
+          "quantity": 1200
         }
       ],
-      "hint": "让20种不同猪模板各参与正常完成至少一趟派遣；同名多只不重复计种类。"
+      "hint": "让20种不同猪模板各参与正常完成至少一趟派遣；同名多只不重复计种类。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-natural-material-1000",
@@ -633,21 +622,18 @@
       "tier": "epic",
       "condition": {
         "kind": "threshold",
-        "metric": "dispatch.natural_main_materials",
-        "target": 1000,
-        "description": "累计获得1000份派遣自然产出的矿石、零件、纤维、舞台组件；不含补给、转换、成就奖励和券的额外份额。"
+        "metric": "dispatch.reward_trips",
+        "target": 10,
+        "description": "累计正常完成10趟至少4小时的派遣；召回不算。"
       },
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2500
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 40
+          "quantity": 2900
         }
       ],
-      "hint": "累计获得1000份派遣自然产出的矿石、零件、纤维、舞台组件；不含补给、转换、成就奖励和券的额外份额。"
+      "hint": "累计正常完成10趟至少4小时的派遣；召回不算。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-tools-four",
@@ -659,21 +645,18 @@
       "condition": {
         "kind": "set",
         "metric": "dispatch.completed_tool_types",
-        "target": 4,
-        "description": "分别携带地图、相机、罗盘、整理箱正常完成派遣；每种记一次，不要求随机效果命中。",
-        "snapshot": "dispatch-tools-v1"
+        "target": 2,
+        "description": "分别携带纪念相机和奇遇罗盘正常完成派遣；旧版已完成的器具种类仍计入进度。",
+        "snapshot": "dispatch-tools-v2"
       },
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 1000
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 20
+          "quantity": 1200
         }
       ],
-      "hint": "分别携带地图、相机、罗盘、整理箱正常完成派遣；每种记一次，不要求随机效果命中。"
+      "hint": "分别携带纪念相机和奇遇罗盘正常完成派遣；旧版已完成的器具种类仍计入进度。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-own-companion-level5",
@@ -691,18 +674,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2500
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 40
+          "quantity": 2900
         },
         {
           "reward_id": "title-old-travel-companion",
           "quantity": 1
         }
       ],
-      "hint": "同一猪实例在本人名下累计正常完成192小时派遣，并达到熟练度5；买来的熟练度不直接计自己的培养。"
+      "hint": "同一猪实例在本人名下累计正常完成192小时派遣，并达到熟练度5；买来的熟练度不直接计自己的培养。",
+      "definition_version": 2
     },
     {
       "id": "dispatch-souvenirs-complete-v1",
@@ -721,11 +701,7 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 5000
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 60
+          "quantity": 5600
         },
         {
           "reward_id": "title-traveler",
@@ -736,7 +712,8 @@
           "quantity": 1
         }
       ],
-      "hint": "自然旅行获得首期固定20种地区纪念品；每种一次，后来新增不抬高本期分母。"
+      "hint": "自然旅行获得首期固定20种地区纪念品；每种一次，后来新增不抬高本期分母。",
+      "definition_version": 2
     },
     {
       "id": "hidden-dispatch-solo-tiny",
@@ -873,14 +850,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 200
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 8
+          "quantity": 280
         }
       ],
-      "hint": "完成第一趟三站正式巡演，免费排练不算。"
+      "hint": "完成第一趟三站正式巡演，免费排练不算。",
+      "definition_version": 2
     },
     {
       "id": "tour-ten-finales",
@@ -898,14 +872,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 600
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 16
+          "quantity": 760
         }
       ],
-      "hint": "累计完成10趟三站正式巡演；一键和逐站是同一种计数。"
+      "hint": "累计完成10趟三站正式巡演；一键和逐站是同一种计数。",
+      "definition_version": 2
     },
     {
       "id": "tour-fifty-finales",
@@ -923,18 +894,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2500
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 40
+          "quantity": 2900
         },
         {
           "reward_id": "tour-date",
           "quantity": 1
         }
       ],
-      "hint": "累计完成50趟三站正式巡演。"
+      "hint": "累计完成50趟三站正式巡演。",
+      "definition_version": 2
     },
     {
       "id": "tour-mixed-three-band-s",
@@ -952,18 +920,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 1000
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 20
+          "quantity": 1200
         },
         {
           "reward_id": "title-my-own-band",
           "quantity": 1
         }
       ],
-      "hint": "同一趟巡演每站阵容都来自至少三个原乐队，三站均达到S；不要求同一原团。"
+      "hint": "同一趟巡演每站阵容都来自至少三个原乐队，三站均达到S；不要求同一原团。",
+      "definition_version": 2
     },
     {
       "id": "tour-three-member-all-s",
@@ -981,14 +946,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 1000
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 20
+          "quantity": 1200
         }
       ],
-      "hint": "同一趟三个舞台均由恰好三位不同角色出演，并全部达到S。"
+      "hint": "同一趟三个舞台均由恰好三位不同角色出演，并全部达到S。",
+      "definition_version": 2
     },
     {
       "id": "tour-all-ss",
@@ -1006,18 +968,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2500
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 40
+          "quantity": 2900
         },
         {
           "reward_id": "title-encore-everywhere",
           "quantity": 1
         }
       ],
-      "hint": "同一趟三站全部达到SS；不能拼接不同巡演的最好成绩。"
+      "hint": "同一趟三站全部达到SS；不能拼接不同巡演的最好成绩。",
+      "definition_version": 2
     },
     {
       "id": "tour-fifteen-highlights",
@@ -1035,14 +994,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 1000
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 20
+          "quantity": 1200
         }
       ],
-      "hint": "完成的正式巡演中，15位不同角色实际担任过高光位；同角色形态合并计数。"
+      "hint": "完成的正式巡演中，15位不同角色实际担任过高光位；同角色形态合并计数。",
+      "definition_version": 2
     },
     {
       "id": "tour-own-member-level10",
@@ -1060,18 +1016,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2500
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 40
+          "quantity": 2900
         },
         {
           "reward_id": "title-stage-companion",
           "quantity": 1
         }
       ],
-      "hint": "同一实例在本人名下累计获得2200点有效演出或付费练习经验，且演出训练达到10级。"
+      "hint": "同一实例在本人名下累计获得2200点有效演出或付费练习经验，且演出训练达到10级。",
+      "definition_version": 2
     },
     {
       "id": "tour-venues-five",
@@ -1090,18 +1043,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 5000
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 60
+          "quantity": 5600
         },
         {
           "reward_id": "frame-five-city-lights",
           "quantity": 1
         }
       ],
-      "hint": "在首期五类场地各完成正式演出，且所在三站巡演最终完整结束。"
+      "hint": "在首期五类场地各完成正式演出，且所在三站巡演最终完整结束。",
+      "definition_version": 2
     },
     {
       "id": "tour-partners-three",
@@ -1390,14 +1340,11 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 600
-        },
-        {
-          "reward_id": "training-choice",
-          "quantity": 8
+          "quantity": 680
         }
       ],
-      "hint": "由本人支付规定成本，成功完成一次战斗猪+1强化；购买已强化猪不算。"
+      "hint": "由本人支付规定成本，成功完成一次战斗猪+1强化；购买已强化猪不算。",
+      "definition_version": 2
     },
     {
       "id": "battle-self-train-five",
@@ -1415,11 +1362,7 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 5000
-        },
-        {
-          "reward_id": "training-choice",
-          "quantity": 50
+          "quantity": 5500
         },
         {
           "reward_id": "title-five-level-coach",
@@ -1430,7 +1373,8 @@
           "quantity": 1
         }
       ],
-      "hint": "同一战斗猪的五次强化均由本人完成，达到+5；不要求保持现有所有权才保留已达成记录。"
+      "hint": "同一战斗猪的五次强化均由本人完成，达到+5；不要求保持现有所有权才保留已达成记录。",
+      "definition_version": 2
     },
     {
       "id": "battle-self-train-both",
@@ -1449,18 +1393,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2000
-        },
-        {
-          "reward_id": "training-choice",
-          "quantity": 24
+          "quantity": 2240
         },
         {
           "reward_id": "badge-two-paths",
           "quantity": 1
         }
       ],
-      "hint": "本人分别对五条猪和宿傩猪至少完成一次+1强化。"
+      "hint": "本人分别对五条猪和宿傩猪至少完成一次+1强化。",
+      "definition_version": 2
     },
     {
       "id": "battle-sukuna-movebook",
@@ -1631,18 +1572,15 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 1500
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 20
+          "quantity": 1700
         },
         {
           "reward_id": "title-three-world-player",
           "quantity": 1
         }
       ],
-      "hint": "同一玩家分别完整体验一次正常派遣、三站巡演和自然终局对战；不要求用同一只猪。"
+      "hint": "同一玩家分别完整体验一次正常派遣、三站巡演和自然终局对战；不要求用同一只猪。",
+      "definition_version": 2
     },
     {
       "id": "journey-mine-to-arena",
@@ -1655,19 +1593,16 @@
         "kind": "event",
         "metric": "journey.mine_upgrade_battle",
         "target": 1,
-        "description": "先亲自派遣产出至少60矿石，再亲自把某战斗猪强化到+1，最后用该实例完成一场自然终局对战。"
+        "description": "亲自把战斗猪从+0强化到+1，再用同一只猪完成一场自然终局对战。"
       },
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2500
-        },
-        {
-          "reward_id": "training-choice",
-          "quantity": 30
+          "quantity": 2800
         }
       ],
-      "hint": "先亲自派遣产出至少60矿石，再亲自把某战斗猪强化到+1，最后用该实例完成一场自然终局对战。"
+      "hint": "亲自把战斗猪从+0强化到+1，再用同一只猪完成一场自然终局对战。",
+      "definition_version": 2
     },
     {
       "id": "journey-build-the-stage",
@@ -1680,19 +1615,16 @@
         "kind": "event",
         "metric": "journey.dispatch_gear_tour",
         "target": 1,
-        "description": "先自然派遣获得足够覆盖一次巡演器材升级成本的舞台组件，再实际支付该组件升级，最后带该器材完成三站全S巡演。"
+        "description": "亲自升级舞台器材，再带该器材完成三站全S或更高评价的巡演。"
       },
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 2500
-        },
-        {
-          "reward_id": "material-stage",
-          "quantity": 30
+          "quantity": 2800
         }
       ],
-      "hint": "先自然派遣获得足够覆盖一次巡演器材升级成本的舞台组件，再实际支付该组件升级，最后带该器材完成三站全S巡演。"
+      "hint": "亲自升级舞台器材，再带该器材完成三站全S或更高评价的巡演。",
+      "definition_version": 2
     },
     {
       "id": "journey-public-graduation-v1",
@@ -1711,11 +1643,7 @@
       "rewards": [
         {
           "reward_id": "pig-coin",
-          "quantity": 8000
-        },
-        {
-          "reward_id": "materials-choice",
-          "quantity": 80
+          "quantity": 8800
         },
         {
           "reward_id": "title-three-world-master",
@@ -1726,7 +1654,8 @@
           "quantity": 1
         }
       ],
-      "hint": "完成本次派遣、巡演、对战三个模块的30项公开成就；不要求隐藏成就，不改变旧49项毕业条件。"
+      "hint": "完成本次派遣、巡演、对战三个模块的30项公开成就；不要求隐藏成就，不改变旧49项毕业条件。",
+      "definition_version": 2
     },
     {
       "id": "hidden-journey-old-companion",

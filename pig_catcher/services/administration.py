@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -260,6 +261,35 @@ class AdministrationService:
             action="coin-adjustment",
             affected_players=len(players),
         )
+
+    async def grant_sp(
+        self,
+        identity: CommandIdentity,
+        *,
+        target_user_id: str,
+        bands: tuple[str, ...],
+        data_dir: Path | None = None,
+    ) -> AdminCommandResult:
+        """给本群一位已登记玩家发放指定团或全套 SP。"""
+        from .admin_sp import grant_sp
+
+        return await grant_sp(self, identity, target_user_id=target_user_id, bands=bands, data_dir=data_dir)
+
+    async def grant_mirror(
+        self, identity: CommandIdentity, *, target_user_id: str, keys: tuple[str, ...],
+    ) -> AdminCommandResult:
+        """本群定向发放奇镜猪，使用正式收藏序号。"""
+        from .admin_mirror import grant_special
+
+        return await grant_special(self, identity, target_user_id=target_user_id, keys=keys)
+
+    async def grant_collectible(
+        self, identity: CommandIdentity, *, target_user_id: str, selector: str,
+    ) -> AdminCommandResult:
+        """独立发放一份藏品，不占用自然获得或生日福利。"""
+        from .admin_mirror import grant_special
+
+        return await grant_special(self, identity, target_user_id=target_user_id, selector=selector)
 
     async def grant_asset(
         self,
@@ -1176,6 +1206,7 @@ class AdministrationService:
         result_payload: Mapping[str, Any],
         text_summary: str,
         now: str,
+        catch_quota_cost: int = 1,
     ) -> CommandReceipt:
         reservation = await self.receipt_repository.reserve(
             session,
@@ -1189,6 +1220,7 @@ class AdministrationService:
             result_json=self._json(result_payload),
             text_summary=text_summary,
             now=now,
+            catch_quota_cost=catch_quota_cost,
         )
         if not reservation.created:
             validate_existing_receipt(

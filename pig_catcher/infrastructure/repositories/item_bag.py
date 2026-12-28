@@ -174,6 +174,8 @@ class ItemBagRepository:
         selections = {row["ticket_id"]: int(row["amount"]) for row in selected_rows}
         keys = set(inventory) | {("ticket", key) for key in activated}
         for reward_type, reward_id in sorted(keys):
+            if ACTIVITY_REWARDS.get(reward_id, {}).get('retired'):
+                continue
             quantity = inventory.get((reward_type, reward_id), 0)
             # 活动券选择尚未扣库存；旧成就券激活已从库存移出，因此后者单独并入总数。
             in_effect = activated.get(reward_id, 0) if reward_type == "ticket" else 0
@@ -181,7 +183,7 @@ class ItemBagRepository:
             if reward_id in COUPONS:
                 description = COUPONS[reward_id].summary
             elif reward_id in ACTIVITY_REWARDS:
-                description = ACTIVITY_REWARDS[reward_id].get("effect", "每份兑换1份指定范围内的材料。")
+                description = ACTIVITY_REWARDS[reward_id].get("effect", "使用方式请查看 /成就奖励。")
             elif reward_id == "identifier-reforge":
                 description = "旧券继续有效：/重铸编号 猪猪 旧编号 新编号（美食同理）。"
             elif reward_id == "regular-five-star-memorial":

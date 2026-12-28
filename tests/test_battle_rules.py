@@ -50,6 +50,7 @@ def state(level=0, trait=0, tool="", left="sukuna", right="gojo", seed=""):
             for fighter_id in (left, right)
         ],
         seed=seed,
+        version=19,
     )
 
 
@@ -58,8 +59,9 @@ def ready(player, pending=1):
 
 
 def test_exact_catalog_and_growth_costs():
-    assert [len(f.moves) for f in FIGHTERS] == [10, 10, 16, 20, 10, 9, 9, 11, 10, 9]
-    assert all(move.draw_weight == 1 for fighter in FIGHTERS[:6] for move in fighter.moves)
+    assert [len(fighter_moves(f.fighter_id, 19)) for f in FIGHTERS] == [10, 10, 16, 20, 10, 9, 9, 11, 10, 9, 0]
+    assert [len(f.moves) for f in FIGHTERS] == [10, 10, 16, 20, 10, 9, 9, 8, 10, 9, 12]
+    assert all(move.draw_weight == 1 for fighter in FIGHTERS[:6] for move in fighter_moves(fighter.fighter_id, 19))
     assert [m.gain for m in FIGHTERS[0].moves] == [10, 10, 15, 21, 35, 0, 14, 7, 12, 28]
     assert [m.gain for m in FIGHTERS[1].moves] == [13, 20, 14, 10, 10, 14, 24, 30, 14, 35]
     assert COUNT_WHEEL == ((1, 5), (2, 4), (3, 3), (4, 2), (5, 1))
@@ -69,13 +71,8 @@ def test_exact_catalog_and_growth_costs():
         [25, 60, 10, 5],
         [10, 25, 60, 5],
     ]
-    assert {k: sum(row[k] for row in UPGRADE_COSTS) for k in UPGRADE_COSTS[0]} == {
-        "ore": 1950,
-        "parts": 650,
-        "fiber": 650,
-        "supplies": 650,
-        "coins": 16600,
-    }
+    assert UPGRADE_COSTS == tuple({"coins": c} for c in (300, 800, 2000, 4500, 9000))
+    assert sum(cost["coins"] for cost in UPGRADE_COSTS) == 16600
 
 
 @pytest.mark.parametrize("move", [move for fighter in FIGHTERS[:2] for move in fighter.moves])
@@ -83,7 +80,7 @@ def test_upgrade_only_positive_numeric_part(move):
     a, b = state()["sides"][0], state(5)["sides"][0]
     ready(a)
     ready(b)
-    low, high = apply_move(a, move), apply_move(b, move)
+    low, high = apply_move(a, move, version=19), apply_move(b, move, version=19)
     assert high["gain"] - low["gain"] == (5 if move.gain else 0)
     assert high["extra_draws"] == low["extra_draws"] == move.draws
     assert a["next_debt"] == b["next_debt"]
@@ -92,7 +89,7 @@ def test_upgrade_only_positive_numeric_part(move):
 def test_future_mixed_move_has_numeric_upgrade_but_same_function():
     p = state(5)["sides"][0]
     ready(p)
-    result = apply_move(p, Move("future-flash", "黑闪+5", 5, draws=2))
+    result = apply_move(p, Move("future-flash", "黑闪+5", 5, draws=2), version=19)
     assert result["gain"] == 10 and p["turn"]["pending"] == 2
 
 
@@ -102,13 +99,13 @@ def test_loans_keep_only_one_double_and_debt_once(loans):
     p = s["sides"][0]
     ready(p)
     for _ in range(loans):
-        event = apply_move(p, FIGHTERS[0].moves[5])
+        event = apply_move(p, FIGHTERS[0].moves[5], version=19)
         assert event["gain"] == 0 and p["double"] and p["turn"]["pending"] == 1
-    apply_move(p, Move("functional", "纯功能连抽", draws=2))
+    apply_move(p, Move("functional", "纯功能连抽", draws=2), version=19)
     assert p["double"] and p["turn"]["pending"] == 2
-    hit = apply_move(p, FIGHTERS[0].moves[1])
+    hit = apply_move(p, FIGHTERS[0].moves[1], version=19)
     assert hit["gain"] == 30 and hit["multiplier"] == 2
-    assert apply_move(p, FIGHTERS[0].moves[1])["gain"] == 15
+    assert apply_move(p, FIGHTERS[0].moves[1], version=19)["gain"] == 15
     p["turn"]["raw"] = None
     result = roll_count(s, 0, "debt")
     assert result["debt"] == loans and result["effective"] == max(0, result["raw"] - loans)
@@ -127,7 +124,7 @@ def test_core_unlimited_integer_persistence(cores):
     assert p["core"] == cores + 1 and not p["heavy"] and p["risk"] == 2
     ready(p)
     p["double"] = True
-    assert apply_move(p, Move("n", "数值招式", 10))["gain"] == (10 + 5 + cores + 1) * 2
+    assert apply_move(p, Move("n", "数值招式", 10), version=19)["gain"] == (10 + 5 + cores + 1) * 2
     assert loads(dumps(s)) == s
     assert len(weight_label(p["weight"])) < 90
 
@@ -140,14 +137,14 @@ def test_injury_never_regresses_history_or_recalculates_weight():
     assert p["heavy"] and p["risk"] == 2
     apply_injury(p, "heavy")
     ready(p)
-    assert apply_move(p, Move("a", "普通", 10))["gain"] == 9
+    assert apply_move(p, Move("a", "普通", 10), version=19)["gain"] == 9
     apply_injury(p, "core")
     assert not p["heavy"] and p["risk"] == 2 and p["weight"] == 956
     apply_injury(p, "light")
     assert p["risk"] == 2 and not p["heavy"]
     apply_injury(p, "heavy")
     ready(p)
-    assert apply_move(p, Move("a", "普通", 10))["gain"] == 10
+    assert apply_move(p, Move("a", "普通", 10), version=19)["gain"] == 10
 
 
 def test_zero_actions_still_resolve_and_only_half_current_round_gain_carries():
@@ -178,10 +175,10 @@ def test_command_order_and_chunk_size_do_not_change_outcome(seed):
 
 def test_exact_random_with_huge_bounds_no_float_overflow():
     bound = 10**5000
-    assert 0 <= randbelow("huge", "winner", bound) < bound
-    assert randbelow("huge", "winner", bound) == randbelow("huge", "winner", bound)
-    assert randbelow("huge", "x", 1) == 0
-    assert {choose(str(i), "small", (("a", 1), ("b", 1)))[0] for i in range(40)} == {"a", "b"}
+    assert 0 <= randbelow("huge", "winner", bound, version=19) < bound
+    assert randbelow("huge", "winner", bound, version=19) == randbelow("huge", "winner", bound, version=19)
+    assert randbelow("huge", "x", 1, version=19) == 0
+    assert {choose(str(i), "small", (("a", 1), ("b", 1)), version=19)[0] for i in range(40)} == {"a", "b"}
     s = state()
     for side in s["sides"]:
         side["weight"] = bound
@@ -195,9 +192,9 @@ def test_traits_and_tools_are_small_one_time_adjustments(tool, expected):
     p.update(heavy=True, double=True, core=1)
     ready(p, 2)
     # (10+0+1-1)*2 + trait1, 绷带取消-1会参与本次数值翻倍。
-    result = apply_move(p, Move("n", "普通", 10))
+    result = apply_move(p, Move("n", "普通", 10), version=19)
     assert result["gain"] == expected
-    assert apply_move(p, Move("n", "普通", 10))["gain"] == 10
+    assert apply_move(p, Move("n", "普通", 10), version=19)["gain"] == 10
 
 
 @pytest.mark.parametrize("available", [True, False])
@@ -215,32 +212,36 @@ def test_loot_permanent_distribution_monotonic(available):
 
 
 def _record(player: dict, move: Move, side: int) -> dict:
-    event = apply_move(player, move)
+    event = apply_move(player, move, version=19)
     event.update(round=1, side=side, fighter_id=player["snapshot"]["fighter_id"])
     player["turn"]["events"].append(event.copy())
     return event
 
 
 def _seed_for(key: str, wheel: tuple, expected: str) -> str:
-    return next(seed for seed in (f"seed-{index}" for index in range(10000)) if choose(seed, key, wheel)[0] == expected)
+    return next(
+        seed
+        for seed in (f"seed-{index}" for index in range(10000))
+        if choose(seed, key, wheel, version=19)[0] == expected
+    )
 
 
 def test_black_flash_adds_weight_draws_and_unlimited_match_stacks():
     p = state()["sides"][0]
     ready(p, 4)
-    first = apply_move(p, FIGHTERS[0].moves[0])
+    first = apply_move(p, FIGHTERS[0].moves[0], version=19)
     assert first["gain"] == 10 and first["extra_draws"] == 2 and p["black_flash_stacks"] == 1
-    assert apply_move(p, FIGHTERS[0].moves[1])["gain"] == 11
-    second = apply_move(p, FIGHTERS[0].moves[0])
+    assert apply_move(p, FIGHTERS[0].moves[1], version=19)["gain"] == 11
+    second = apply_move(p, FIGHTERS[0].moves[0], version=19)
     assert second["gain"] == 11 and p["black_flash_stacks"] == 2
     p["turn"] = {**p["turn"], "pending": 1, "done": False}
-    assert apply_move(p, FIGHTERS[0].moves[1])["gain"] == 12
+    assert apply_move(p, FIGHTERS[0].moves[1], version=19)["gain"] == 12
 
 
 def test_black_flash_aura_reaches_loan_without_consuming_double_or_becoming_infinity_target():
     s = state()
     ready(s["sides"][0], 3)
-    apply_move(s["sides"][0], FIGHTERS[0].moves[0])
+    apply_move(s["sides"][0], FIGHTERS[0].moves[0], version=19)
     loan = _record(s["sides"][0], FIGHTERS[0].moves[5], 0)
     hit = _record(s["sides"][0], FIGHTERS[0].moves[1], 0)
     s["sides"][0]["turn"].update(pending=0, done=True)
@@ -271,22 +272,22 @@ def test_cancelled_domain_updates_every_following_displayed_cumulative_total():
 def test_blue_and_red_raise_both_purple_moves_then_either_purple_resets_the_bonus():
     p = state()["sides"][1]
     moves = FIGHTERS[1].moves
-    assert move_weight_units(p, moves[6]) == move_weight_units(p, moves[9]) == 10000
+    assert move_weight_units(p, moves[6], version=19) == move_weight_units(p, moves[9], version=19) == 10000
     ready(p, 2)
-    apply_move(p, moves[0])
-    assert move_weight_units(p, moves[6]) == move_weight_units(p, moves[9]) == 11000
-    apply_move(p, moves[1])
-    assert move_weight_units(p, moves[6]) == move_weight_units(p, moves[9]) == 12000
-    assert all(move_weight_units(p, move) == 10000 for move in moves if "purple" not in move.tags)
+    apply_move(p, moves[0], version=19)
+    assert move_weight_units(p, moves[6], version=19) == move_weight_units(p, moves[9], version=19) == 11000
+    apply_move(p, moves[1], version=19)
+    assert move_weight_units(p, moves[6], version=19) == move_weight_units(p, moves[9], version=19) == 12000
+    assert all(move_weight_units(p, move, version=19) == 10000 for move in moves if "purple" not in move.tags)
     p["turn"].update(pending=1, done=False)
-    purple = apply_move(p, moves[6])
+    purple = apply_move(p, moves[6], version=19)
     assert purple["purple_weight_steps_before"] == purple["purple_weight_steps_used"] == 2
     assert purple["purple_weight_steps"] == 0
-    assert move_weight_units(p, moves[6]) == move_weight_units(p, moves[9]) == 10000
+    assert move_weight_units(p, moves[6], version=19) == move_weight_units(p, moves[9], version=19) == 10000
     p["turn"].update(pending=2, done=False)
-    apply_move(p, moves[2])
-    assert move_weight_units(p, moves[6]) == move_weight_units(p, moves[9]) == 11000
-    unlimited = apply_move(p, moves[9])
+    apply_move(p, moves[2], version=19)
+    assert move_weight_units(p, moves[6], version=19) == move_weight_units(p, moves[9], version=19) == 11000
+    unlimited = apply_move(p, moves[9], version=19)
     assert unlimited["purple_weight_steps_used"] == 1 and p["purple_weight_steps"] == 0
 
 
@@ -483,11 +484,14 @@ def test_domain_bonus_enters_net_round_gain_and_displayed_cumulative_total():
     }
     assert summary["carryover"][0]["round_gain"] == 70
     assert effective_total_after(boosted_event, {}, bonus) == summary["before"][0]["weight"] == 75
-    assert "领域战获胜" in move_line(
-        boosted_event,
-        effective_total=summary["before"][0]["weight"],
-        domain_bonus=bonus,
-    ).note
+    assert (
+        "领域战获胜"
+        in move_line(
+            boosted_event,
+            effective_total=summary["before"][0]["weight"],
+            domain_bonus=bonus,
+        ).note
+    )
 
 
 def test_huge_odd_round_gain_uses_integer_ceiling_without_float_conversion():
@@ -505,9 +509,7 @@ def test_huge_odd_round_gain_uses_integer_ceiling_without_float_conversion():
 def test_juejue_catalog_aliases_forms_and_legacy_query_boundary():
     assert BATTLE_RULE_VERSION >= 15
     assert all(FIGHTERS_BY_TEMPLATE[template_id].fighter_id == "juejue" for template_id in JUEJUE_PIG_TEMPLATE_IDS)
-    assert {move.move_id for move in JUEJUE_TIME_MOVES}.isdisjoint(
-        {move.move_id for move in JUEJUE_VIRTUAL_MOVES}
-    )
+    assert {move.move_id for move in JUEJUE_TIME_MOVES}.isdisjoint({move.move_id for move in JUEJUE_VIRTUAL_MOVES})
     assert len(JUEJUE_TIME_MOVES) == len(JUEJUE_VIRTUAL_MOVES) == 8
     weights = {move.move_id: move.resolved_draw_weight_units for move in JUEJUE_TIME_MOVES}
     assert weights["sand-accelerate"] == 15000
@@ -553,9 +555,9 @@ def test_juejue_switch_reloads_the_new_form_before_the_next_draw_in_same_chunk(
         assert events[0]["form_after"] == target_form
         assert events[1]["form_before"] == target_form
         assert events[1]["move_id"] in target_ids
-        assert events[1]["draw_wheel_move_ids"] == [move.move_id for move in (
-            JUEJUE_TIME_MOVES if target_form == JUEJUE_FORM_TIME else JUEJUE_VIRTUAL_MOVES
-        )]
+        assert events[1]["draw_wheel_move_ids"] == [
+            move.move_id for move in (JUEJUE_TIME_MOVES if target_form == JUEJUE_FORM_TIME else JUEJUE_VIRTUAL_MOVES)
+        ]
         return
     raise AssertionError("没有找到固定种子触发形态切换")
 
@@ -566,18 +568,26 @@ def test_juejue_domain_main_wheel_base_and_dynamic_draw_weights_are_exact():
     sand_domain = JUEJUE_TIME_MOVES[-1]
     chaos_domain = JUEJUE_VIRTUAL_MOVES[-1]
     assert sand_domain.draw_weight == chaos_domain.draw_weight == 1
-    assert move_weight_units(player, sand_domain) == move_weight_units(player, chaos_domain) == 10000
+    assert (
+        move_weight_units(player, sand_domain, version=19)
+        == move_weight_units(player, chaos_domain, version=19)
+        == 10000
+    )
     player["juejue_sand_domain_steps"] = 3
     player["juejue_sand_domain_switch_units"] = 5
     player["turn"]["juejue_realtime"] = True
-    assert move_weight_units(player, sand_domain) == 28000
-    assert move_weight_units(player, chaos_domain) == 20000
+    assert move_weight_units(player, sand_domain, version=19) == 28000
+    assert move_weight_units(player, chaos_domain, version=19) == 20000
     ready(player)
-    event = apply_move(player, sand_domain)
+    event = apply_move(player, sand_domain, version=19)
     assert event["sand_domain_steps_before"] == 3
     assert event["sand_domain_steps_after"] == 0
     assert event["sand_domain_switch_units_after"] == 0
-    assert move_weight_units(player, sand_domain) == move_weight_units(player, chaos_domain) == 20000
+    assert (
+        move_weight_units(player, sand_domain, version=19)
+        == move_weight_units(player, chaos_domain, version=19)
+        == 20000
+    )
 
 
 def _zero_sequence(expected: bool) -> tuple[dict, dict, dict]:
@@ -587,9 +597,7 @@ def _zero_sequence(expected: bool) -> tuple[dict, dict, dict]:
         player = s["sides"][0]
         ready(player, 2)
         player["juejue_guaranteed"] = True
-        acceleration = apply_move(
-            player, JUEJUE_TIME_MOVES[2], seed=seed, round_number=1, side=0, version=4
-        )
+        acceleration = apply_move(player, JUEJUE_TIME_MOVES[2], seed=seed, round_number=1, side=0, version=4)
         player["juejue_guaranteed"] = True
         delay = apply_move(player, JUEJUE_TIME_MOVES[3], seed=seed, round_number=1, side=0, version=4)
         if (
@@ -630,12 +638,9 @@ def _juejue_delay_event(*, success: bool) -> tuple[dict, dict]:
         s = state(left="juejue", right="juejue", seed=seed)
         player = s["sides"][0]
         ready(player)
-        event = apply_move(
-            player, JUEJUE_TIME_MOVES[3], seed=seed, round_number=1, side=0, version=4
-        )
+        event = apply_move(player, JUEJUE_TIME_MOVES[3], seed=seed, round_number=1, side=0, version=4)
         if event["subwheel"]["success"] is success and (
-            (success and event["opponent_next_debt"] > 0)
-            or (not success and event["opponent_next_bonus"] > 0)
+            (success and event["opponent_next_debt"] > 0) or (not success and event["opponent_next_bonus"] > 0)
         ):
             event.update(round=1, side=0, fighter_id="juejue")
             player["turn"]["events"].append(deepcopy(event))
@@ -730,9 +735,7 @@ def test_domain_auto_mimic_numeric_still_applies_without_relative_zero():
     assert mimic["available"] and not mimic["numeric_suppressed"]
     assert mimic["gain"] == mimic["raw_gain"] != 0
     assert domain["bonus_gain"] == chaos["gain"]
-    assert summary["before"][0]["weight"] == max(
-        Fraction(1, 10), 5 + chaos["gain"] * 2 + mimic["gain"]
-    )
+    assert summary["before"][0]["weight"] == max(Fraction(1, 10), 5 + chaos["gain"] * 2 + mimic["gain"])
 
 
 def test_juejue_mimic_uses_frozen_non_juejue_numeric_pool_and_growth_once():
@@ -740,12 +743,16 @@ def test_juejue_mimic_uses_frozen_non_juejue_numeric_pool_and_growth_once():
     player = s["sides"][0]
     player.update(core=2, heavy=True)
     ready(player)
-    event = apply_move(
-        player, JUEJUE_VIRTUAL_MOVES[3], seed="mimic", round_number=1, side=0, version=4
-    )
+    event = apply_move(player, JUEJUE_VIRTUAL_MOVES[3], seed="mimic", round_number=1, side=0, version=4)
     mimic = event["mimic"]
     assert mimic["available"] and mimic["source_fighter_id"] in {
-        "sukuna", "gojo", "daniya", "asamu", "yilu", "firefly", "miumiu"
+        "sukuna",
+        "gojo",
+        "daniya",
+        "asamu",
+        "yilu",
+        "firefly",
+        "miumiu",
     }
     assert mimic["source_fighter_id"] != "juejue"
     assert event["special_base"] == abs(mimic["base"])
@@ -757,7 +764,7 @@ def test_juejue_mimic_uses_frozen_non_juejue_numeric_pool_and_growth_once():
 def test_make_real_grows_only_its_direct_numeric_value_for_the_whole_match():
     player = state(left="juejue", right="gojo", seed="make-real")["sides"][0]
     ready(player, 3)
-    events = [apply_move(player, JUEJUE_VIRTUAL_MOVES[4]) for _ in range(3)]
+    events = [apply_move(player, JUEJUE_VIRTUAL_MOVES[4], version=19) for _ in range(3)]
     assert [event["special_base"] for event in events] == [12, 17, 22]
     assert [event["gain"] for event in events] == [12, 17, 22]
     assert player["juejue_realization_stacks"] == 3

@@ -7,11 +7,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from .activity_achievements import ACTIVITY_REWARDS
-from .dispatch import MATERIALS
 from .errors import FoodEffectError
 
 FOOD_SUPPLY_PACK = "food-supply-pack"
-FOOD_SUPPLY_VERSION = 1
+FOOD_SUPPLY_VERSION = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,28 +22,19 @@ class FoodSupplyReward:
     def __post_init__(self) -> None:
         if type(self.quantity) is not int or not 1 <= self.quantity <= 10_000:
             raise FoodEffectError("美食补给数量必须是1至10000的整数。")
-        if self.kind == "material":
-            if self.reward_id not in MATERIALS:
-                raise FoodEffectError("美食补给引用了未登记的材料。")
-        elif self.kind not in {"ticket", "chest"} or (
+        if self.kind not in {"coin", "ticket"} or (
             self.reward_id not in ACTIVITY_REWARDS or ACTIVITY_REWARDS[self.reward_id]["kind"] != self.kind
         ):
-            raise FoodEffectError("美食补给引用了未登记的券或自选份。")
+            raise FoodEffectError("美食补给引用了未登记的猪币或券。")
 
     @property
     def name(self) -> str:
-        return MATERIALS[self.reward_id] if self.kind == "material" else ACTIVITY_REWARDS[self.reward_id]["name"]
+        return ACTIVITY_REWARDS[self.reward_id]["name"]
 
     @property
     def use_hint(self) -> str:
-        if self.kind == "material":
-            return "已存入材料背包；/派遣背包 查看。可用于器具、巡演或战斗养成，不计派遣自然产出。"
-        if self.kind == "chest":
-            choices = "、".join(MATERIALS[key] for key in ACTIVITY_REWARDS[self.reward_id]["choices"])
-            return (
-                f"/成就奖励 材料 {self.name} 训练矿石 数量，再 /成就奖励 确认；"
-                f"每份兑换1份自选材料，可选{choices}。"
-            )
+        if self.kind == "coin":
+            return "猪币已到账，发送 /猪币账本 查看。"
         return f"/使用成就券 {self.name}。{ACTIVITY_REWARDS[self.reward_id]['effect']}"
 
 
@@ -69,29 +59,28 @@ class FoodSupplyPack:
         return f"立即获得{items}。补给可累计，券不自动使用，不改变抓猪或做菜概率。"
 
 
-# 满编派遣4小时基础产出6主材+2补给；近郊合计8补给。四星约2至4块，五星约8至11块主材。
-# 保留大额后续强化与自然派遣成就门槛；不发稀有手记，也不自动消耗奖励券。
+# 旧实例仅保存 pack_id。新领取按原材料与自选份每份 10 猪币发放，历史回执仍读原快照。
 _PACKS = (
     FoodSupplyPack(
         "sausage-pig",
         "香肠猪",
         4,
         "远行便当",
-        (FoodSupplyReward("material", "travel-supplies", 18), FoodSupplyReward("ticket", "dispatch-bill", 1)),
+        (FoodSupplyReward("coin", "pig-coin", 180), FoodSupplyReward("ticket", "dispatch-bill", 1)),
     ),
     FoodSupplyPack(
         "pig-fries",
         "猪条",
         4,
         "工坊工具餐",
-        (FoodSupplyReward("material", "training-ore", 12), FoodSupplyReward("material", "machine-parts", 8)),
+        (FoodSupplyReward("coin", "pig-coin", 200),),
     ),
     FoodSupplyPack(
         "pig-cola",
         "猪可乐",
         4,
         "舞台补给站",
-        (FoodSupplyReward("material", "stage-components", 12), FoodSupplyReward("ticket", "tour-steady-stage", 1)),
+        (FoodSupplyReward("coin", "pig-coin", 120), FoodSupplyReward("ticket", "tour-steady-stage", 1)),
     ),
     FoodSupplyPack(
         "pig-chocolate",
@@ -99,8 +88,7 @@ _PACKS = (
         5,
         "强化能量餐",
         (
-            FoodSupplyReward("material", "training-ore", 40),
-            FoodSupplyReward("material", "agility-fiber", 24),
+            FoodSupplyReward("coin", "pig-coin", 640),
             FoodSupplyReward("ticket", "training-rebate", 2),
         ),
     ),
@@ -110,7 +98,7 @@ _PACKS = (
         5,
         "三线豪华套餐",
         (
-            FoodSupplyReward("chest", "materials-choice", 48),
+            FoodSupplyReward("coin", "pig-coin", 480),
             FoodSupplyReward("ticket", "dispatch-luggage", 1),
             FoodSupplyReward("ticket", "tour-date", 1),
             FoodSupplyReward("ticket", "training-rebate", 1),

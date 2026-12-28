@@ -7,7 +7,9 @@ from dataclasses import dataclass
 
 from ..domain.admin_grants import validate_grant_quantity
 from ..domain.errors import DomainValidationError
+from ..domain.mirrors import MIRRORS
 from ..domain.short_codes import normalize_short_code
+from ..domain.sp_bands import SP_BANDS
 from .parsers import parse_admin_asset_grant, parse_admin_target_arguments
 
 
@@ -44,6 +46,30 @@ def parse_grant_target(arguments: str, *, all_players: bool = False, mention=Non
         mentioned_display_name=mention.display_name if mention else "",
     )
     return GrantTarget(target.user_id, False, target.remaining)
+
+
+def parse_mirror_keys(selector: str) -> tuple[str, ...]:
+    name = selector.strip()
+    if name == "全部":
+        return tuple(MIRRORS)
+    for spec in MIRRORS.values():
+        if name in {spec.name, spec.name.removesuffix("猪")}:
+            return (spec.key,)
+    raise DomainValidationError("请填写报时猪、雷晶猪、雾芽猪、爱丽丝猪，或填写「全部」各发一只。")
+
+
+def parse_sp_bands(selector: str) -> tuple[str, ...]:
+    """只按限定猪名匹配。全部指十团各一只，不是全员。"""
+    name = selector.strip()
+    if name == "全部":
+        return tuple(SP_BANDS)
+    name = re.sub(r"^[sS][pP]\s*[·・]?\s*", "", name)
+    for spec in SP_BANDS.values():
+        if name in {spec.theme, f"{spec.theme}猪"}:
+            return (spec.band,)
+    raise DomainValidationError(
+        "请填写 SP 猪名或“全部”，例如 /猪管发SP 自己 迷星企鹅猪。用 /猪猪图鉴 SP 查看名称。"
+    )
 
 
 def parse_grant_query(arguments: str, *, kind: str = "", legacy_asset: bool = False) -> GrantQuery:

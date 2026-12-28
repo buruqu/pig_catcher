@@ -342,6 +342,22 @@ def test_manifest_rejects_duplicate_collection_slots(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_import_keeps_mirror_pigs_out_of_ordinary_pool(tmp_path: Path) -> None:
+    _write_png(tmp_path / "pig.png", (255, 180, 205, 255))
+    manifest = _write_manifest(tmp_path, [_pig_entry("pig-mirror-clock", "pig.png", rarity=5)])
+    data = tmp_path / "data"
+    db = PigCatcherDatabase(data / "pig.sqlite3")
+    await db.open()
+    try:
+        service = AssetCatalogService(db, AssetCatalogStorage(data), min_image_side=32, max_image_bytes=1024 * 1024)
+        with pytest.raises(AssetImportError, match="奇镜专用"):
+            await service.import_manifest(manifest)
+        assert not await db.fetch_all("SELECT * FROM pig_templates")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_import_is_idempotent_and_six_star_is_group_isolated(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()

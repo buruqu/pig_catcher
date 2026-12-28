@@ -1,0 +1,130 @@
+<!doctype html>
+{% from 'cosmetic_components.html' import cosmetic_plate %}
+{% set lead = view.spotlight %}
+{% set multi = view.rows|length > 1 %}
+{% set art = cosmetic_detail('frame-sp-' ~ lead.spec.band, kind='frame') %}
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    :root{--font-family:{{ font_family }};--ink:#242943;--muted:#595d78;--tone:{{ lead.spec.color }}}
+    {{ theme_css | safe }}
+    .grant{width:1128px;background:#fbf8f2;color:var(--ink);font-size:23px;line-height:1.4}
+    .grant h1,.grant h2,.grant p{margin:0}
+    .grant header{
+      position:relative;isolation:isolate;color:#fff;background:linear-gradient(118deg,#181f40 12%,color-mix(in srgb,var(--tone),#191d41 48%) 80%,#221d40);
+      min-height:496px;padding:49px 34px 38px 496px;display:flex;flex-direction:column;justify-content:center;gap:14px
+    }
+    .grant header::before{
+      content:"";position:absolute;inset:0;z-index:-1;opacity:.22;
+      background:url('{{ art.stage_data_url }}') center top / cover no-repeat
+    }
+    .grant header::after{content:"";position:absolute;inset:10px;z-index:-1;border:1px solid #ffe2a665}
+    .grant--multi header{min-height:292px;padding:32px 310px 32px 42px;gap:12px}
+    .grant .stage{position:absolute;outline:2px solid #fbe4ae;outline-offset:5px;background:#202544;box-shadow:0 6px 22px #100d265c}
+    .grant .stage img{display:block;width:100%;height:100%}
+    .grant .label{color:#ffe5ac;font-size:22px;font-weight:700;letter-spacing:2px}
+    .grant h1{font-size:58px;line-height:1.2;color:white;letter-spacing:1px}
+    .grant header .serial{color:#ffebbf;font-size:30px;display:flex;gap:16px;align-items:center}
+    .grant code{font:700 1em Consolas,monospace;overflow-wrap:anywhere}
+    .grant .flag{display:inline-block;padding:4px 12px;border:1px solid #ffffff91;border-radius:6px;font-size:20px;color:#fff}
+    .grant .first{color:#613810;background:#ffe2a6;border-color:#ffefc9;font-weight:700}
+    .grant .sweet{display:flex;gap:16px;align-items:center;line-height:1.5;margin-top:6px}
+    .grant .sweet img{width:98px;height:98px;border:2px solid #fff4da;border-radius:12px}
+    .grant .sweet b{font-size:26px}
+    .grant .sweet small{font-size:20px;color:#fbebcd}
+    .grant .summary{font-size:25px;display:flex;align-items:baseline;gap:24px}
+    .grant .summary strong{font-size:32px;color:#ffe7ad}
+    .grant .recipient{display:flex;align-items:baseline;gap:20px;padding:21px 36px;background:#ffefd0;border-bottom:1px solid #ecc98d}
+    .grant .recipient strong{font-size:33px;min-width:0;overflow-wrap:anywhere}
+    .grant .recipient span{color:#72491b;white-space:nowrap}
+    .grant .recipient span:last-child{margin-left:auto;font-size:20px}
+    .grant .collection{padding:24px 24px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+    .grant article{display:grid;grid-template-columns:132px minmax(0,1fr);align-items:center;gap:16px;
+      background:linear-gradient(110deg,color-mix(in srgb,var(--band) 11%,white),white 73%);border:1px solid #e6dee1;
+      padding:13px 14px;border-radius:12px;border-left:5px solid var(--band)}
+    .grant .cover{width:132px;height:132px;border-radius:7px;background:#ede7e3}
+    .grant article h2{color:var(--ink);font-size:27px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;line-height:1.25}
+    .grant article .flag{font-size:17px;padding:2px 8px}
+    .grant article .flag:not(.first){background:#ebebf0;color:var(--muted)}
+    .grant article .code{color:color-mix(in srgb,var(--band),#111328 31%);font-size:23px;line-height:1.4}
+    .grant .gift{border-top:1px dashed #d8d2d1;margin-top:5px;padding-top:6px;font-size:20px;display:flex;gap:10px;align-items:center}
+    .grant .gift img{width:50px;height:50px;border-radius:7px}
+    .grant .gift code{font-size:19px;color:var(--muted)}
+    .grant .note{font-size:20px;line-height:1.5;color:var(--muted)}
+    .grant .awards{padding:24px 36px 26px}
+    .grant .awards h2{font-size:29px;margin-bottom:8px;color:color-mix(in srgb,var(--tone),#15142c 48%)}
+    .grant .awards p{font-size:22px;line-height:1.6}
+    .grant .plates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+    .grant .plates .cosmetic-plate{width:100%}
+    .grant footer strong{color:#ffdf9d}
+    .grant footer{display:flex;justify-content:space-between;padding:22px 36px;background:#202442;color:#ffefc7;font-size:23px}
+  </style>
+</head>
+<body>
+<main class="grant{% if multi %} grant--multi{% endif %}" data-pig-catcher-root data-render-ready="true">
+  <header>
+    <div class="stage" data-stage="{{ lead.spec.band }}" style="left:{{ view.slot.x }}px;top:{{ view.slot.y }}px;width:{{ view.slot.width }}px;height:{{ view.slot.height }}px">
+      {% if previews.get(lead.spec.band) %}<img src="{{ previews[lead.spec.band] }}" alt="{{ lead.spec.pig_name }}">{% endif %}
+    </div>
+    <p class="label">猪管奖励　·　乐队限定　★★★★★★</p>
+    {% if multi %}
+    <h1>{{ '十团集结' if view.rows|length == 10 else '乐队集结' }}</h1>
+    <p class="summary">
+      <span>猪猪 <strong>{{ view.rows|length }}</strong> 只</span>
+      <span>首获 <strong>{{ view.first_count }}</strong> 只</span>
+      <span>藏品美食 <strong>{{ view.dessert_count }}</strong> 份</span>
+    </p>
+    <p>{{ '首获舞台' if lead.first else '返场舞台' }}　{{ lead.spec.pig_name }} · {{ lead.band_name }}</p>
+    {% else %}
+    <p>{{ lead.band_name }}</p>
+    <h1>{{ lead.spec.pig_name }}</h1>
+    <div class="serial"><span class="flag{{ ' first' if lead.first else '' }}">{{ '首次获得' if lead.first else '再次获得' }}</span>{% if not lead.edition_code %}<code>#{{ lead.short_code }}</code>{% endif %}</div>
+    {% if lead.edition_code %}<div class="label">本群收藏号　<code>{{ lead.edition_code }}</code></div>{% endif %}
+    {% if lead.dessert_name %}
+    <div class="sweet">
+      {% if previews.get('dish-' ~ lead.spec.band) %}<img src="{{ previews['dish-' ~ lead.spec.band] }}" alt="应援甜品">{% endif %}
+      <div><small>藏品美食 · 应援甜品　× 1</small><br><b>{{ lead.dessert_name }}</b><br><code>#{{ lead.dessert_code }}</code></div>
+    </div>
+    {% endif %}
+    {% endif %}
+  </header>
+  <div class="recipient"><span>领取玩家</span><strong>{{ view.player }}</strong><span>已存入背包</span></div>
+  {% if multi %}
+  <div class="collection">
+    {% for row in view.rows %}
+    <article style="--band:{{ row.spec.color }}" data-band="{{ row.spec.band }}">
+      {% if previews.get(row.spec.band) %}<img class="cover" src="{{ previews[row.spec.band] }}" alt="{{ row.spec.pig_name }}">{% else %}<div class="cover"></div>{% endif %}
+      <div>
+        <h2>{{ row.spec.pig_name }}<span class="flag{{ ' first' if row.first else '' }}">{{ '首获' if row.first else '再次获得' }}</span></h2>
+        <p class="code">{% if row.edition_code %}收藏号 <code>{{ row.edition_code }}</code>{% else %}<code>#{{ row.short_code }}</code>{% endif %}</p>
+        {% if row.dessert_name %}
+        <div class="gift">
+          {% if previews.get('dish-' ~ row.spec.band) %}<img src="{{ previews['dish-' ~ row.spec.band] }}" alt="应援甜品">{% endif %}
+          <span>{{ row.dessert_name }}<br><code>#{{ row.dessert_code }}</code></span>
+        </div>
+        {% elif not row.first %}<p class="note">{{ row.band_name }}</p>{% endif %}
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+  <section class="awards">
+    {% if view.first_count %}
+    {% if multi %}
+    <h2>新解锁 {{ view.first_count }} 套乐队装扮</h2>
+    <p>每个首获乐队均解锁安可成就、称号、牌子、边框与舞台背景。</p>
+    {% else %}
+    <h2>解锁成就　{{ lead.spec.achievement }}</h2>
+    <div class="plates">{{ cosmetic_plate('title-sp-' ~ lead.spec.band) }}{{ cosmetic_plate('badge-sp-' ~ lead.spec.band) }}</div>
+    <p>获得专属称号、牌子及「{{ lead.spec.frame }}」边框与背景。</p>
+    {% endif %}
+    <p>首获乐队的巡演粉丝和猪币奖励永久 +10%，重复获得不叠加。</p>
+    {% else %}
+    <h2>乐队返场</h2><p>已拥有对应装扮，本次只新增猪猪。巡演加成保持 +10%。</p>
+    {% endif %}
+  </section>
+  <footer><span>/猪猪背包{% if view.dessert_count %}　/美食背包{% endif %}</span><strong>/佩戴成就 {{ lead.spec.achievement }}</strong></footer>
+</main>
+</body>
+</html>

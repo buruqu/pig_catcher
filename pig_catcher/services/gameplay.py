@@ -5,17 +5,21 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta, timezone
+from pathlib import Path
+from secrets import randbelow
 from typing import Any
 from uuid import uuid4
 
 from ..config.model import CatchingSection, LaunchCampaignSection, RankingSection
+from ..domain.christmas import FEAST_ID, SANTA_CHANCE, SANTA_PIG_ID, christmas_active, santa_cooking
 from ..domain.display import display_tags_from_json, format_length, format_measurement, format_weight
 from ..domain.economy import (
     generate_food_attributes,
     level_cooking_higher_rarity_multiplier,
 )
+from ..domain.effect_display import detail_page, display_effects, probability_effects
 from ..domain.enums import AssetKind, Rarity, RecordType, StatureProfile
 from ..domain.errors import (
     AmbiguousPigSelectorError,
@@ -32,8 +36,13 @@ from ..domain.feasts import CLOVER_CATCH, MOON_HIGH_STAR_MULTIPLIER, MOON_REWARD
 from ..domain.food_effects import (
     CATCH_DUPLICATION_CHANCE,
     CATCH_EFFECT_IDS,
+    GROUP_NEXT_EXCLUSIVE_HIGH_STAR_CATCH,
+    GROUP_WINDOW_HIGH_STAR_BOOST,
     MID_AUTUMN_FIXED_SIX_STAR_CATCH,
     QUOTA_EXEMPT_CATCH_EFFECTS,
+    QUOTA_RESET_CHANCE,
+    ActiveFoodEffect,
+    ActiveGroupFoodEffect,
     active_effect_from_row,
     active_group_effect_from_row,
     active_quota_effect_bonuses,
@@ -79,7 +88,10 @@ from ..domain.mid_autumn import (
     mid_autumn_boost_active,
     mooncake_cook_chance,
 )
+from ..domain.mini_mirror import ALICE_TEMPLATE_ID, MINI_LABEL, shrink_pig
 from ..domain.mirror_food import HISTORY_MIRROR_CATCH, MATCHA_PIG_NAMES
+from ..domain.mirror_outfits import MIRROR_SETS
+from ..domain.mirrors import weather_label
 from ..domain.models import CommandIdentity, CommandReceipt
 from ..domain.ports import Clock, MessageKeyFactory, RandomSource, SystemClock, SystemRandomSource
 from ..domain.quota import catch_quota_window, stack_catch_quota_layers
@@ -92,6 +104,7 @@ from ..domain.rules import (
 from ..domain.selectors import parse_asset_selector
 from ..domain.short_codes import is_valid_short_code, new_short_code
 from ..domain.social import describe_body_scale
+from ..domain.sp_bands import SP_BANDS, SP_BY_NAME
 from ..domain.special_content import (
     GOJO_BLUE_FOOD_TEMPLATE_ID,
     GOJO_EXCLUSIVE_FOOD_TEMPLATE_IDS,
@@ -111,6 +124,7 @@ from ..domain.special_content import (
     domain_cooking_weights,
     is_crazy_thursday,
 )
+from ..domain.tour_catalog import CHARACTERS, THEMES_BY_ID
 from ..domain.xixi_feast import XIXI_TARGETED_CATCH, targeted_catch_templates
 from ..infrastructure.database import DatabaseSession, PigCatcherDatabase
 from ..infrastructure.repositories import (
@@ -135,7 +149,17 @@ from .command_state import (
     valid_page_count,
     validate_existing_receipt,
 )
+from .mini_mirror import mini_status
+from .mirror_catch import (
+    mirror_art,
+    mirror_catalog_rows,
+    mirror_summary,
+    mirror_template,
+    register_alice,
+    settle_mirror,
+)
 from .receipts import request_fingerprint
+from .sp_catch import settle_sp_bonus, sp_catalog_rows, sp_summary
 from .veteran_rewards import settle_veteran_rewards
 
 _CATCH_COMMAND = "pig-catcher.catch"
@@ -197,17 +221,31 @@ class PigView:
     activity_label: str = ""
     display_tags: tuple[str, ...] = ()
 
+    edition_number: int | None = None
+    edition_series: str = ""
+
+    @property
+    def edition_code(self) -> str:
+        return f"{self.edition_number:08d}" if self.edition_number else ""
+
     @property
     def stars(self) -> str:
         return "★" * self.rarity
 
     @property
+    def sp_band(self) -> str:
+        spec = SP_BY_NAME.get(self.display_name)
+        return spec.band if self.rarity == 6 and spec and spec.template_id == self.template_id else ""
+
+    @property
     def rarity_name(self) -> str:
-        return PIG_RARITY_NAMES[Rarity(self.rarity)]
+        if self.edition_series.startswith("mirror:"):
+            return "奇镜限定"
+        return "SP 乐队限定" if self.sp_band else PIG_RARITY_NAMES[Rarity(self.rarity)]
 
     @property
     def selector(self) -> str:
-        return f"{self.display_name}#{self.short_code}"
+        return f"{self.display_name}#{self.edition_code or self.short_code}"
 
     @property
     def fat_category(self) -> str:
@@ -252,6 +290,11 @@ class CatchResult:
     global_weight_record: bool = False
     giant_sighting: bool = False
     technique_resolution: TechniqueCatchResolution | None = None
+    sp_draw: dict | None = None
+    mirror_draw: dict | None = None
+    alice_dessert: dict | None = None
+    alice_rate_percent: int = 0
+    alice_roll: int | None = None
     veteran_coin_reward: int = 0
     veteran_reward_levels: tuple[int, ...] = ()
 
@@ -290,6 +333,35 @@ class TechniqueCatchResolution:
     remaining_uses: int
     summary: str
     generated_foods: tuple[TechniqueFoodView, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileExhibit:
+    """当前群仍持有且素材授权有效的展示位。"""
+
+    name: str
+    short_code: str
+    template_id: str
+    rarity: int
+    image_relpath: str
+    edition_code: str = ""
+
+    @property
+    def selector(self) -> str:
+        return f"{self.name}#{self.edition_code or self.short_code}"
+
+
+def _profile_exhibit(row: Mapping[str, object], kind: str) -> ProfileExhibit | None:
+    if not row.get(f"{kind}_template_id") or not row.get(f"{kind}_display_name") or not row.get(f"{kind}_short_code"):
+        return None
+    return ProfileExhibit(
+        name=str(row[f"{kind}_display_name"]),
+        short_code=str(row[f"{kind}_short_code"]),
+        template_id=str(row[f"{kind}_template_id"]),
+        rarity=int(row[f"{kind}_rarity"]),
+        image_relpath=str(row.get(f"{kind}_image_relpath") or ""),
+        edition_code=f"{row['pig_edition_number']:08d}" if kind == "pig" and row.get("pig_edition_number") else "",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,6 +407,12 @@ class PlayerProfile:
     veteran_next_tier_level: int | None = 21
     veteran_next_tier_coin_reward: int | None = 1_000
     feast_status: tuple[str, ...] = ()
+    next_refresh: str = ""
+    quota_notes: tuple[str, ...] = ()
+    mirror_weather: str = ""
+    showcase_pig_edition: str = ""
+    pig_exhibit: ProfileExhibit | None = None
+    food_exhibit: ProfileExhibit | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,6 +454,7 @@ class CatalogEntry:
     first_acquired_at: str
     last_acquired_at: str
     display_tags: tuple[str, ...] = ()
+    is_public: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,12 +628,26 @@ def pig_view_from_row(
         giant_size_threshold_cm=giant_size_threshold_cm,
         giant_weight_threshold_kg=giant_weight_threshold_kg,
     )
+    try:
+        snapshot = json.loads(str(row.get("random_snapshot_json") or "{}"))
+    except ValueError:
+        snapshot = {}
+    if isinstance(snapshot, dict) and snapshot.get("mini_mirror") is True:
+        body = replace(
+            body, label=MINI_LABEL, description="在萝莉奇镜中获得，永久保留小体型。",
+            size_qualified=False, weight_qualified=False, giant_score=0,
+        )
     display_variant = str(row.get("display_variant") or "pig")
     image_relpath = str(row.get("image_relpath") or "")
     alternate_image_relpath = str(row.get("alternate_image_relpath") or "")
     if display_variant == "sticker" and alternate_image_relpath:
         image_relpath = alternate_image_relpath
+    sp = SP_BY_NAME.get(str(row["display_name_snapshot"]))
+    if sp and (int(row["rarity"]) != 6 or str(row["template_id"]) != sp.template_id):
+        sp = None
     return PigView(
+        edition_number=int(row["edition_number"]) if row.get("edition_number") else None,
+        edition_series=str(row.get("edition_series") or ""),
         pig_instance_id=str(row["pig_instance_id"]),
         short_code=str(row["short_code"]),
         scope_id=str(row["scope_id"]),
@@ -578,9 +671,9 @@ def pig_view_from_row(
         is_animated=bool(row.get("is_animated") or False),
         frame_count=int(row.get("frame_count") or 1),
         media_visible=bool(row.get("media_visible", True)),
-        collection_name=str(row.get("collection_name") or ""),
+        collection_name=THEMES_BY_ID[sp.band].band_name if sp else str(row.get("collection_name") or ""),
         collection_total=int(row.get("collection_total") or 0),
-        character_name=str(row.get("character_name") or ""),
+        character_name=CHARACTERS[sp.template_id].character if sp else str(row.get("character_name") or ""),
         stature_profile=stature_profile,
         is_size_record=bool(row.get("is_size_record") or False),
         is_weight_record=bool(row.get("is_weight_record") or False),
@@ -638,6 +731,7 @@ def _catalog_from_row(row: Mapping[str, object]) -> CatalogEntry:
         first_acquired_at=str(row["first_acquired_at"] or ""),
         last_acquired_at=str(row["last_acquired_at"] or ""),
         display_tags=(display_tags_from_json(row.get("display_tags_json")) if discovered else ()),
+        is_public=row.get("scope_type") == "common",
     )
 
 
@@ -687,8 +781,12 @@ def format_catch_summary(result: CatchResult) -> str:
     new_text = "NEW｜首次收入图鉴\n" if result.catalog_new else ""
     body_text = f"体格：{result.pig.body_label}｜{result.pig.body_description}\n" if result.pig.body_label else ""
     tags_text = f"标签：{' · '.join(result.pig.display_tags)}\n" if result.pig.display_tags else ""
-    effect_text = f"\n美食加成：{'；'.join(result.effect_summaries)}" if result.effect_summaries else ""
-    excluded_text = f"\n互斥未叠加：{'；'.join(result.excluded_summaries)}" if result.excluded_summaries else ""
+    effect_text = (
+        f"\n美食加成：{'；'.join(display_effects(result.effect_summaries))}" if result.effect_summaries else ""
+    )
+    excluded_text = (
+        f"\n互斥未叠加：{'；'.join(display_effects(result.excluded_summaries))}" if result.excluded_summaries else ""
+    )
     quota_text = "\n专属次数：本次未消耗正常抓猪额度" if result.quota_exempt_catch else ""
     veteran_text = (
         "\n资深里程碑："
@@ -706,18 +804,27 @@ def format_catch_summary(result: CatchResult) -> str:
     ]
     if result.item_name:
         probability_source_parts.append(f"道具·{result.item_name}")
-    if result.effect_summaries:
-        probability_source_parts.append(f"美食加成 ×{len(result.effect_summaries)}")
+    if applied := probability_effects(result.effect_summaries):
+        probability_source_parts.append(f"美食加成 ×{len(applied)}")
     probability_sources = (
         "六星菜独占规则（等级、升级、道具与其他菜品均未参与）"
         if result.exclusive_effect_active
         else "、".join(probability_source_parts)
     )
+    dessert = result.alice_dessert
+    gift = (
+        f"随猪赠送 ★★★★★★ 藏品美食 {dessert['name']}#{dessert['short_code']}\n"
+        f"/展示猪猪 {result.pig.selector} · /佩戴成就 爱丽丝猪 · /主题背景 舞台\n"
+        if dessert else ""
+    )
+    rate = f"萝莉奇镜 · 普通六星中爱丽丝 {result.alice_rate_percent}%\n" if result.alice_rate_percent else ""
     return (
         "【抓猪成功】\n"
         f"{result.pig.owner_display_name} 抓到了 {result.pig.stars} {result.pig.display_name}\n"
-        f"{new_text}"
-        f"编号：{result.pig.selector}\n"
+        f"{new_text}{gift}{rate}"
+        + (sp_summary(result.sp_draw) + "\n" if result.sp_draw else "")
+        + (f"{note}\n" if result.mirror_draw and (note := mirror_summary(result.mirror_draw)) else "")
+        + f"编号：{result.pig.selector}\n"
         f"品质：{result.pig.rarity_name}\n"
         f"体型：{format_length(result.pig.size_value)}\n"
         f"重量：{format_weight(result.pig.weight_value)}\n"
@@ -735,6 +842,45 @@ def format_catch_summary(result: CatchResult) -> str:
         f"概率来源：{probability_sources}\n"
         f"群纪录：{record_text}{effect_text}{excluded_text}{quota_text}{veteran_text}"
     )
+
+
+def _profile_quota_notes(
+    personal: tuple[ActiveFoodEffect, ...],
+    group: tuple[ActiveGroupFoodEffect, ...],
+    *,
+    moon_remaining: int,
+    blocked: bool,
+    restricted: bool,
+    christmas: bool = False,
+) -> tuple[str, ...]:
+    """展示未过期的余额，避免将互斥、暂停中的机会算作可立即抓取次数。"""
+    notes: list[str] = []
+    if christmas:
+        notes.append("12月25日至31日，随机五星有50%是圣诞老人猪。用它做菜必出圣诞大餐，吃菜拆十份礼物。")
+    if blocked:
+        notes.append("月栖萤光卷生效中，本时段暂停抓猪")
+    if restricted:
+        notes.append("本时段总次数受限，专属抓猪也计入上限")
+    reset = sum(e.granted_uses - e.consumed_uses for e in personal if e.effect_id == QUOTA_RESET_CHANCE)
+    if reset:
+        notes.append(f"糖醋排骨重置机会 {reset} 次 · 发送 /重置额度 使用")
+    extra = sum(e.granted_uses - e.consumed_uses for e in personal if e.effect_id in QUOTA_EXEMPT_CATCH_EFFECTS)
+    shared = 0
+    for effect in group:
+        count = effect.granted_uses_per_player - effect.consumed_uses
+        if count <= 0:
+            continue
+        params = resolve_food_effect(effect.effect_id, effect.params).params
+        if effect.effect_id == GROUP_WINDOW_HIGH_STAR_BOOST or (
+            effect.effect_id == GROUP_NEXT_EXCLUSIVE_HIGH_STAR_CATCH and params.get("quota_exempt")
+        ):
+            shared += count
+    pools = [f"{name} {count} 次" for name, count in (
+        ("个人美食", extra), ("群美食", shared), ("月栖萤光卷", moon_remaining)
+    ) if count > 0]
+    if pools:
+        notes.append("专属待用 · " + " / ".join(pools))
+    return tuple(notes)
 
 
 def format_profile_summary(profile: PlayerProfile) -> str:
@@ -786,9 +932,22 @@ def format_profile_summary(profile: PlayerProfile) -> str:
         f"{profile.veteran_cumulative_coin_reward:,} 猪币；{veteran_claim}（{veteran_next}）\n"
         f"本时段抓猪：{profile.daily_count}/{profile.daily_limit}\n"
         f"抓猪冷却：{profile.cooldown_remaining_seconds} 秒\n"
-        f"已装备抓猪道具：{armed}\n"
+        + (f"下次刷新：北京时间 {profile.next_refresh}\n" if profile.next_refresh else "")
+        + "".join(f"{note}\n" for note in profile.quota_notes)
+        + (f"{profile.mirror_weather}\n" if profile.mirror_weather else "")
+        + f"已装备抓猪道具：{armed}\n"
         f"已装备做菜道具：{cooking_armed}" + ("\n" + "\n".join(profile.feast_status) if profile.feast_status else "")
     )
+
+
+def ambiguous_pig_message(name: str, rows: Sequence[Mapping[str, object]]) -> str:
+    """只呈现可直接复制的公开选择器，实例定位仍使用仓储返回的内部 ID。"""
+    selectors = []
+    for row in rows[:8]:
+        code = f"{row['edition_number']:08d}" if row.get("edition_number") else row["short_code"]
+        selectors.append(f"{row['display_name_snapshot']}#{code}")
+    hint = "请带名称和编号重试" if any(row.get("edition_number") for row in rows) else "请带短编号重试"
+    return f"“{name or '该编号'}”有多只，{hint}：{'、'.join(selectors)}"
 
 
 def format_pig_detail_summary(pig: PigView) -> str:
@@ -805,8 +964,9 @@ def format_pig_detail_summary(pig: PigView) -> str:
         records.append("全群重量最高")
     if pig.is_giant_sighting:
         records.append("巨物目击留档")
+    score = "" if pig.body_label == MINI_LABEL else f"（巨物分 {pig.giant_score:.1f}）"
     body = (
-        f"体格：{pig.body_label}（巨物分 {pig.giant_score:.1f}）\n体格评价：{pig.body_description}\n"
+        f"体格：{pig.body_label}{score}\n体格评价：{pig.body_description}\n"
         if pig.body_label
         else ""
     )
@@ -815,10 +975,26 @@ def format_pig_detail_summary(pig: PigView) -> str:
         if pig.collection_name
         else "联动：非联动猪\n"
     )
+    if pig.edition_code:
+        collection += f"/展示猪猪 {pig.selector}\n"
+    if pig.edition_series.startswith("mirror:") and (
+        outfit := MIRROR_SETS.get(pig.edition_series.removeprefix("mirror:"))
+    ):
+        collection += (
+            f"抓到或由猪管发放后解锁「{outfit.theme}」套装，转手仅供展示。\n"
+            f"解锁后 /佩戴成就 {outfit.pig} · /主题背景 舞台 或 /主题背景 经典\n"
+        )
+    if pig.sp_band:
+        spec = SP_BANDS[pig.sp_band]
+        collection += (
+            "抓猪或猪管发放首获后，本群该团巡演粉丝和猪币永久 +10%，重复获得不叠加。\n"
+            f"套装 · /佩戴成就 {spec.achievement}\n"
+        )
+    code_line = f"本群收藏号 {pig.edition_code}" if pig.edition_code else f"编号：{pig.selector}"
     return (
         "【猪猪详情】\n"
         f"{pig.stars} {pig.display_name}（{pig.rarity_name}）\n"
-        f"编号：{pig.selector}{'（已收藏保护）' if pig.is_favorite else ''}\n"
+        f"{code_line}{'（已收藏保护）' if pig.is_favorite else ''}\n"
         f"状态：{pig.activity_label or '空闲'}\n"
         f"{collection}"
         f"体型：{format_length(pig.size_value, include_base=True)}（{size_label(pig.size_percentile)}）\n"
@@ -848,6 +1024,8 @@ def format_inventory_summary(result: InventoryPage) -> str:
         lines.append(
             f"{pig.stars} {pig.selector}｜{format_length(pig.size_value)}｜"
             f"{format_weight(pig.weight_value)}｜{pig.official_value}猪币"
+            + ("｜已收藏保护" if pig.is_favorite else "")
+            + (f"｜{pig.activity_label}" if pig.activity_label else "")
             + (f"｜{' · '.join(pig.display_tags[:2])}" if pig.display_tags else "")
         )
     return "\n".join(lines)
@@ -858,6 +1036,7 @@ def format_catalog_summary(result: CatalogPage) -> str:
 
     lines = [
         "【猪猪图鉴】",
+        "查获取条件：/猪猪百科 猪名　/猪猪百科 群专属",
         f"玩家：{result.display_name}",
         (
             f"按品质完整排列；本筛选 {result.total_count} 项；"
@@ -871,8 +1050,13 @@ def format_catalog_summary(result: CatalogPage) -> str:
         if entry.rarity != current_rarity:
             current_rarity = entry.rarity
             lines.append(f"【{current_rarity} 星品质】")
+        if entry.collection_id == "sp" and entry.display_name in SP_BY_NAME:
+            text = f"{entry.display_name} ×{entry.acquired_count} · 巡演 +10%" if entry.discovered else "尚未发现"
+            lines.append(f"{entry.collection_name} · {text}")
+            continue
         if not entry.discovered:
-            lines.append(f"{'★' * entry.rarity} ???｜尚未发现")
+            name = entry.display_name if entry.is_public else "???"
+            lines.append(f"{'★' * entry.rarity} {name}｜尚未发现")
             continue
         animation = "｜动态" if entry.is_animated else ""
         lines.append(
@@ -989,8 +1173,12 @@ class GameplayService:
         id_factory: Callable[[], str] | None = None,
         short_code_factory: Callable[[], str] | None = None,
         launch_campaign: LaunchCampaignSection | None = None,
+        sp_enabled: bool = True,
+        sp_data_dir: Path | None = None,
     ) -> None:
         self.database = database
+        self.sp_enabled = sp_enabled
+        self.sp_data_dir = sp_data_dir.resolve() if sp_data_dir is not None else None
         self.catching = catching
         self.ranking = ranking or RankingSection()
         self.repository = repository or GameplayRepository()
@@ -1009,10 +1197,11 @@ class GameplayService:
         self.short_code_factory = short_code_factory or new_short_code
         self.launch_campaign = launch_campaign or LaunchCampaignSection()
 
-    async def catch(self, identity: CommandIdentity) -> CatchResult:
+    async def catch(self, identity: CommandIdentity, *, mirror_target: str = "") -> CatchResult:
         """Commit exactly one catch for one source message."""
 
-        request_payload = {"command_version": 1}
+        request_payload = {"command_version": 1, **({"mirror_target": mirror_target} if mirror_target else {})}
+        received = _safe_datetime(self.clock.now())
         idempotency_key = MessageKeyFactory.build(identity, _CATCH_COMMAND)
         async with self.database.transaction() as session:
             now_datetime = _safe_datetime(self.clock.now())
@@ -1159,11 +1348,16 @@ class GameplayService:
                     extra_consumed=extra_consumed,
                 )
                 base_window_limit = quota_layers.base_window_limit
-            normal_daily_limit = quota_layers.effective_limit(used_count=daily_count)
             if transfer_target_active:
-                transferred_uses = int(window_transfer["transferred_uses"])
-                base_window_limit += transferred_uses
-                normal_daily_limit += transferred_uses
+                # 返还的额度属于本时段基础层。先合并再计已用次数，口径与档案相同，
+                # 否则超过原始上限后会把每次已用的平移额度再加回分母。
+                base_window_limit += int(window_transfer["transferred_uses"])
+                quota_layers = stack_catch_quota_layers(
+                    configured_base=base_window_limit,
+                    extra_granted=extra_granted,
+                    extra_consumed=extra_consumed,
+                )
+            normal_daily_limit = quota_layers.effective_limit(used_count=daily_count)
             # 只有目标自身指定额度 + 搬移额度享受固定概率；额外池与专属队列不会无限套用。
             transfer_fixed_limit = (
                 min(34, transfer_eligible + int(window_transfer["transferred_uses"])) if transfer_target_active else 0
@@ -1185,7 +1379,11 @@ class GameplayService:
             festival_templates = [
                 template for template in templates if str(template["template_id"]) in MID_AUTUMN_PIG_IDS
             ]
-            templates = [template for template in templates if str(template["template_id"]) not in MID_AUTUMN_PIG_IDS]
+            santa = next((row for row in templates if row["template_id"] == SANTA_PIG_ID and row["rarity"] == 5), None)
+            templates = [
+                row for row in templates
+                if row["template_id"] != SANTA_PIG_ID and row["template_id"] not in MID_AUTUMN_PIG_IDS
+            ]
             if not is_crazy_thursday(
                 now_datetime,
                 timezone_name=self.catching.daily_reset_timezone,
@@ -1208,6 +1406,7 @@ class GameplayService:
                 else active_effects
             )
             buckets = self._template_buckets(templates)
+            mini = await mini_status(session, identity.scope.value, received)
             feed_level = await self.repository.get_feed_level(
                 session,
                 player_id=identity.player_id,
@@ -1451,7 +1650,11 @@ class GameplayService:
             )
             if remaining:
                 raise CatchCooldownError(remaining)
-            settled_daily_count = daily_count + (0 if quota_exempt_catch else 1)
+            settled_daily_count = (
+                total_catch_count + 1
+                if catch_restriction is not None
+                else daily_count + (0 if quota_exempt_catch else 1)
+            )
             hidden_boost_chance = group_hidden_boost_chance(
                 group_effect_application,
                 active_group_effects,
@@ -1571,8 +1774,23 @@ class GameplayService:
                         template = available_festival_templates[selection_index]
                         festival_up_template_id = str(template["template_id"])
                         effect_summaries += ("中秋限定猪 UP：五星结果有 50% 概率变为随机中秋五星猪。",)
+            christmas_roll = None
+            christmas_hit = False
+            if (
+                rarity is Rarity.FIVE
+                and santa is not None
+                and christmas_active(now_datetime)
+                and not history_mirror_active
+                and not effect_application.collaboration_only
+            ):
+                christmas_roll = self.random_source.random()
+                christmas_hit = christmas_roll < SANTA_CHANCE
+                if christmas_hit:
+                    template = santa
+                    effect_summaries += ("圣诞特别 UP 命中！12 月 31 日结束前用它做菜必得五星圣诞大餐。",)
             if (
                 "catalog-guide" in achievement_catch_tickets
+                and not christmas_hit
                 and not festival_up_template_id
                 and rarity is not Rarity.SIX
                 and not effect_application.collaboration_only
@@ -1602,6 +1820,21 @@ class GameplayService:
                     )
                     catalog_guide_used = True
                     effect_summaries += ("图鉴引路券：在已确定品质内优先选择尚未发现的公共猪猪。",)
+            alice_roll = None
+            alice_rate = 0
+            if (
+                mini.active and not effect_application.targeted_mode
+                and not effect_application.collaboration_only and active_group_technique is None
+            ):
+                art = mirror_art(ALICE_TEMPLATE_ID)
+                base = next((t for t in templates if t["template_id"] == "pig-r1-basic"), None)
+                if art and base and candidate_buckets[Rarity.SIX]:
+                    alice_rate = mini.rate_percent
+                    if rarity is Rarity.SIX:
+                        alice_roll = randbelow(100)
+                        if alice_roll < alice_rate:
+                            template = await mirror_template(session, key="alice", now=now, template=base, art=art)
+            alice = template["template_id"] == ALICE_TEMPLATE_ID
             attribute_rolls = tuple(self.random_source.random() for _ in range(5))
             attributes = generate_pig_attributes(
                 rarity=rarity,
@@ -1650,6 +1883,8 @@ class GameplayService:
                         else "迷你复秤券：生成两套体型体重并保留更迷你的一套。"
                     ),
                 )
+            if mini.active:
+                attributes = shrink_pig(attributes, rarity)
             pig_instance_id = self._new_identifier()
             short_code = await self._new_unique_short_code(session)
             duplication_roll: float | None = None
@@ -1712,6 +1947,10 @@ class GameplayService:
                     )
             random_snapshot = {
                 "ruleset_version": RULESET_VERSION,
+                "mini_mirror": mini.active,
+                "alice_rate_percent": alice_rate,
+                "alice_roll": alice_roll,
+                **({"alice_receiver": identity.player_id} if alice else {}),
                 "base_weights": list(self.catching.weights()),
                 "normalized_weights": [round(value, 8) for value in weights],
                 "moon_feast_source": moon["source_food_instance_id"] if moon_active else "",
@@ -1760,6 +1999,8 @@ class GameplayService:
                 "launch_campaign_id": self.launch_campaign.campaign_id if self.launch_campaign.enabled else "",
                 "launch_first_day_active": first_day_active(self.launch_campaign, now_datetime),
                 "launch_high_star_multiplier_applied": campaign_probability_active,
+                "christmas_up_roll": christmas_roll,
+                "christmas_up_template_id": SANTA_PIG_ID if christmas_hit else "",
                 "mid_autumn_up_roll": festival_up_roll,
                 "mid_autumn_selection_roll": festival_selection_roll,
                 "mid_autumn_up_template_id": festival_up_template_id,
@@ -1797,6 +2038,28 @@ class GameplayService:
                     "updated_at": now,
                 },
             )
+            alice_dessert = None
+            alice_new = False
+            if alice:
+                from ..infrastructure.repositories.alice_dessert import grant_alice_dessert
+
+                previous_alice = await session.fetch_one(
+                    """SELECT 1 FROM pig_instances p
+                       WHERE p.scope_id=? AND p.template_id=? AND p.pig_instance_id!=?
+                         AND (json_extract(p.random_snapshot_json,'$.alice_receiver')=? OR EXISTS(
+                             SELECT 1 FROM asset_transfer_events e
+                             WHERE e.scope_id=p.scope_id AND e.asset_instance_id=p.pig_instance_id
+                               AND e.asset_kind='pig' AND e.to_player_id=?
+                         )) LIMIT 1""",
+                    (identity.scope.value, ALICE_TEMPLATE_ID, pig_instance_id, identity.player_id, identity.player_id),
+                )
+                alice_new = not previous_alice
+                await register_alice(
+                    session, scope_id=identity.scope.value, pig_instance_id=pig_instance_id, repository=self.repository
+                )
+                alice_dessert = await grant_alice_dessert(session, identity, pig_instance_id, now_datetime)
+                if not alice_dessert:
+                    raise RuntimeError("爱丽丝猪的随猪甜品未发放，本次抓猪未结算。")
             if (
                 window_resonance is not None
                 and not moon_active
@@ -1855,6 +2118,14 @@ class GameplayService:
                         "updated_at": now,
                     },
                 )
+                if alice:
+                    edition = await register_alice(
+                        session, scope_id=identity.scope.value, pig_instance_id=duplicated_pig_instance_id,
+                        repository=self.repository,
+                    )
+                    effect_summaries = tuple(
+                        line.replace(f"#{duplicated_short_code}", f"#{edition:08d}") for line in effect_summaries
+                    )
             technique_resolution: TechniqueCatchResolution | None = None
             from .mirror_food import grant_water_mirror_copies
 
@@ -1993,7 +2264,7 @@ class GameplayService:
                 now=now,
             )
             coin_balance = veteran_reward.balance_after
-            catalog_new = await self.repository.upsert_pig_catalog(
+            catalog_new = alice_new or await self.repository.upsert_pig_catalog(
                 session,
                 player_id=identity.player_id,
                 template_id=str(template["template_id"]),
@@ -2059,8 +2330,8 @@ class GameplayService:
                 size_value=attributes.size_value,
                 weight_value=attributes.weight_value,
                 giant_score=body.giant_score,
-                size_qualified=body.size_qualified,
-                weight_qualified=body.weight_qualified,
+                size_qualified=body.size_qualified and not mini.active,
+                weight_qualified=body.weight_qualified and not mini.active,
                 now=now,
             )
             if armed_item is not None:
@@ -2134,7 +2405,31 @@ class GameplayService:
                     (now, identity.player_id),
                 )
             pig = self._pig_view(pig_row)
+            sp_draw = None
+            if self.sp_enabled and technique_resolution is None:
+                sp_draw = await settle_sp_bonus(
+                    session, scope_id=identity.scope.value, player_id=identity.player_id,
+                    receipt_key=idempotency_key, now=now, templates=templates,
+                    repository=self.repository, new_id=self._new_identifier,
+                    new_code=self._new_unique_short_code, data_dir=self.sp_data_dir, mini=mini.active,
+                )
+            mirror_draw = None
+            if technique_resolution is None:
+                mirror_draw = await settle_mirror(
+                    session, scope_id=identity.scope.value, player_id=identity.player_id,
+                    receipt_key=idempotency_key, now=received, timestamp=now, target=mirror_target,
+                    templates=templates, repository=self.repository, new_id=self._new_identifier,
+                    new_code=self._new_unique_short_code,
+                    mini=mini.active,
+                )
+            elif mirror_target:
+                raise DomainValidationError("当前群术式不能点名奇镜猪，请先正常 /抓猪。")
             payload: dict[str, Any] = {
+                **({"mirror_draw": mirror_draw} if mirror_draw else {}),
+                **({"sp_draw": sp_draw} if sp_draw else {}),
+                **({"alice_dessert": alice_dessert} if alice_dessert else {}),
+                "alice_rate_percent": alice_rate,
+                "alice_roll": alice_roll,
                 "daily_count": settled_daily_count,
                 "daily_limit": daily_limit,
                 "quota_window": quota_window.label,
@@ -2191,6 +2486,9 @@ class GameplayService:
                 updated_at=now,
             )
             provisional = CatchResult(
+                alice_dessert=alice_dessert, alice_rate_percent=alice_rate, alice_roll=alice_roll,
+                mirror_draw=mirror_draw,
+                sp_draw=sp_draw,
                 pig=pig,
                 receipt=provisional_receipt,
                 receipt_created=True,
@@ -2240,7 +2538,22 @@ class GameplayService:
                 now=now,
                 catch_quota_cost=0 if quota_exempt_catch else 1,
             )
+            if reservation.created and sp_draw and sp_draw["won"]:
+                from .achievements import grant_sp_achievement
+
+                await grant_sp_achievement(session, receipt=reservation.receipt, band=sp_draw["band"])
+            if reservation.created and mirror_draw and mirror_draw["won"] and mirror_draw["key"] == "clock":
+                from .achievements import grant_clock_achievement
+
+                await grant_clock_achievement(session, receipt=reservation.receipt)
+            if reservation.created and alice:
+                from .achievements import grant_alice_achievement
+
+                await grant_alice_achievement(session, receipt=reservation.receipt)
             return CatchResult(
+                alice_dessert=alice_dessert, alice_rate_percent=alice_rate, alice_roll=alice_roll,
+                mirror_draw=mirror_draw,
+                sp_draw=sp_draw,
                 pig=pig,
                 receipt=reservation.receipt,
                 receipt_created=reservation.created,
@@ -2724,7 +3037,8 @@ class GameplayService:
 
         source_template_id = str(template["template_id"])
         is_gojo_pig = source_template_id == GOJO_PIG_TEMPLATE_ID
-        if is_gojo_pig:
+        christmas_meal = santa_cooking(source_template_id, datetime.fromisoformat(now))
+        if is_gojo_pig or christmas_meal:
             weights = normalize_weights((0, 0, 0, 0, 100, 0))
         else:
             weights = domain_cooking_weights(int(rarity))
@@ -2786,7 +3100,9 @@ class GameplayService:
             if not special_template_id:
                 raise TechniqueError("领域抽到六星菜，但原料猪没有对应定制菜。")
         elif int(output_rarity) == 5:
-            if source_template_id == SUKUNA_PIG_TEMPLATE_ID:
+            if christmas_meal:
+                special_template_id = FEAST_ID
+            elif source_template_id == SUKUNA_PIG_TEMPLATE_ID:
                 special_roll = self.random_source.random()
                 if special_roll < 0.20:
                     special_template_id = SUKUNA_FOOD_TEMPLATE_ID
@@ -2998,6 +3314,21 @@ class GameplayService:
         label = alternate_label if new_variant == "sticker" else "默认立绘"
         return count, new_variant, (f"已将{display_name} {target['short_code']} 切换为{label}。")
 
+    async def last_effect_details(self, identity: CommandIdentity, *, cooking: bool, page: int) -> str:
+        """查询自己在本群最近一次成功操作的原始效果，不重放结算。"""
+        row = await self.database.fetch_one(
+            """SELECT result_json FROM command_receipts
+               WHERE player_id=? AND scope_id=? AND command_name=? AND business_status='committed'
+               ORDER BY created_at DESC,rowid DESC LIMIT 1""",
+            (identity.player_id, identity.scope.value, "pig-catcher.cook" if cooking else _CATCH_COMMAND),
+        )
+        if row is None:
+            return "还没有做菜记录。" if cooking else "还没有抓猪记录。"
+        payload = json.loads(row[0])
+        return detail_page(
+            payload.get("effect_summaries", []), payload.get("excluded_summaries", []), cooking=cooking, page=page
+        )
+
     async def profile(self, identity: CommandIdentity) -> PlayerProfile:
         """Read the current-group player profile."""
 
@@ -3022,7 +3353,8 @@ class GameplayService:
             )
             if row is None:
                 raise RuntimeError("玩家档案初始化后无法读取。")
-            daily_count, _, last_acquired_at = await self.repository.catch_usage(
+            mini = await mini_status(session, identity.scope.value, now_datetime)
+            daily_count, total_catches_in_window, last_acquired_at = await self.repository.catch_usage(
                 session,
                 player_id=identity.player_id,
                 window_start=window_start,
@@ -3141,6 +3473,12 @@ class GameplayService:
                 now=now,
             )
             feast_lines = await feast_status(session, identity.player_id, now)
+            group_effects = tuple(
+                active_group_effect_from_row(effect)
+                for effect in await self.economy_repository.list_active_group_food_effects(
+                    session, scope_id=identity.scope.value, player_id=identity.player_id, now=now
+                )
+            )
             profile_moon = await active_moon(session, identity.player_id, now)
             moon_blocked = bool(profile_moon and profile_moon["blocked_start"] <= now < profile_moon["blocked_end"])
             quota_adjustment = 0
@@ -3166,6 +3504,8 @@ class GameplayService:
             base_weights,
             player_level=progress.level,
         )
+        pig_exhibit = _profile_exhibit(showcase_row, "pig")
+        food_exhibit = _profile_exhibit(showcase_row, "food")
         return PlayerProfile(
             display_name=str(row["display_name"]),
             coin_balance=int(row["coin_balance"]),
@@ -3176,7 +3516,8 @@ class GameplayService:
             catalog_count=visible_collected,
             visible_catalog_total=visible_total,
             held_records=int(row["held_records"]),
-            daily_count=daily_count,
+            # 监管期会把专属抓取也计入硬上限，应与实际抓取门禁一致。
+            daily_count=total_catches_in_window if catch_restriction is not None else daily_count,
             daily_limit=self._restricted_daily_limit(
                 normal_limit=0 if moon_blocked else quota_layers.effective_limit(used_count=daily_count),
                 restriction=catch_restriction,
@@ -3197,16 +3538,11 @@ class GameplayService:
             armed_cooking_item=cooking_item,
             armed_cooking_item_quantity=cooking_item_quantity,
             collections=_format_collection_rows(collection_rows),
-            showcase_pig=(
-                f"{showcase_row.get('pig_display_name')}#{showcase_row.get('pig_short_code')}"
-                if showcase_row.get("pig_display_name") and showcase_row.get("pig_short_code")
-                else ""
-            ),
-            showcase_food=(
-                f"{showcase_row.get('food_display_name')}#{showcase_row.get('food_short_code')}"
-                if showcase_row.get("food_display_name") and showcase_row.get("food_short_code")
-                else ""
-            ),
+            showcase_pig=pig_exhibit.selector if pig_exhibit else "",
+            showcase_food=food_exhibit.selector if food_exhibit else "",
+            showcase_pig_edition=pig_exhibit.edition_code if pig_exhibit else "",
+            pig_exhibit=pig_exhibit,
+            food_exhibit=food_exhibit,
             level_catch_base_high_percent=sum(base_weights[3:]),
             level_catch_adjusted_high_percent=sum(level_weights[3:]),
             level_cooking_bonus_percent=(level_cooking_higher_rarity_multiplier(progress.level) - 1.0) * 100.0,
@@ -3220,6 +3556,20 @@ class GameplayService:
             veteran_next_tier_level=benefits.next_tier_level,
             veteran_next_tier_coin_reward=benefits.next_tier_coin_reward,
             feast_status=feast_lines,
+            next_refresh=quota_window.next_refresh_label,
+            mirror_weather=f"奇镜 · {weather_label(identity.scope.value, now_datetime)}　/猪猪图鉴 奇镜\n{mini.label}",
+            quota_notes=_profile_quota_notes(
+                active_effects,
+                group_effects,
+                moon_remaining=(
+                    MOON_REWARD_CATCHES - int(profile_moon["used"])
+                    if profile_moon and profile_moon["target_start"] <= now < profile_moon["target_end"]
+                    else 0
+                ),
+                blocked=moon_blocked,
+                restricted=catch_restriction is not None,
+                christmas=christmas_active(now_datetime),
+            ),
         )
 
     async def pig_detail(self, identity: CommandIdentity, selector_text: str) -> PigView:
@@ -3241,8 +3591,7 @@ class GameplayService:
         if not rows:
             raise PigNotFoundError(f"你的猪猪背包中找不到“{selector_text.strip()}”。")
         if len(rows) > 1:
-            candidates = "、".join(f"{row['display_name_snapshot']}#{row['short_code']}" for row in rows[:8])
-            raise AmbiguousPigSelectorError(f"“{selector.name}”有多只，请带短编号重试：{candidates}")
+            raise AmbiguousPigSelectorError(ambiguous_pig_message(selector.name, rows))
         return self._pig_view(rows[0])
 
     async def inventory(
@@ -3282,6 +3631,47 @@ class GameplayService:
             sort=sort,
             pigs=tuple(self._pig_view(row) for row in rows),
         )
+
+    async def sp_image(self, *, scope_id: str, band: str) -> str:
+        """重新核对队伍图源，旧回执不会恢复已撤下的图片。"""
+        spec = SP_BANDS[band]
+        async with self.database.transaction() as session:
+            row = await session.fetch_one(
+                """SELECT image_relpath FROM pig_templates WHERE template_id=?
+                   AND scope_type='common' AND enabled=1
+                   AND EXISTS(SELECT 1 FROM sp_band_unlocks WHERE scope_id=? AND band=?)""",
+                (spec.template_id, scope_id, band),
+            )
+        return str(row["image_relpath"]) if row else ""
+
+    async def mirror_catalog(self, identity: CommandIdentity) -> tuple[CatalogPage, str]:
+        now = _safe_datetime(self.clock.now())
+        async with self.database.transaction() as session:
+            await self.framework_repository.touch_identity(session, identity=identity, now=iso_timestamp(now))
+            rows, note = await mirror_catalog_rows(
+                session, scope_id=identity.scope.value, player_id=identity.player_id, now=now,
+            )
+        return CatalogPage(
+            display_name=identity.display_name, total_count=len(rows), rarity=6, undiscovered_only=False,
+            collected_count=sum(bool(r["discovered"]) for r in rows), visible_catalog_total=len(rows),
+            entries=tuple(_catalog_from_row(r) for r in rows), collections=(),
+        ), note
+
+    async def sp_catalog(self, identity: CommandIdentity) -> tuple[CatalogPage, str]:
+        async with self.database.transaction() as session:
+            await self.framework_repository.touch_identity(
+                session, identity=identity, now=iso_timestamp(self.clock.now())
+            )
+            templates = await self.repository.list_drawable_pig_templates(session, scope_id=identity.scope.value)
+            rows, note = await sp_catalog_rows(
+                session, scope_id=identity.scope.value, player_id=identity.player_id,
+                templates=templates, data_dir=self.sp_data_dir,
+            )
+        return CatalogPage(
+            display_name=identity.display_name, total_count=len(rows), rarity=6, undiscovered_only=False,
+            collected_count=sum(bool(r["discovered"]) for r in rows), visible_catalog_total=len(rows),
+            entries=tuple(_catalog_from_row(r) for r in rows), collections=(),
+        ), note
 
     async def catalog(
         self,
@@ -3700,6 +4090,11 @@ class GameplayService:
             # 新回执重放保持当时标签；旧回执没有此字段时使用兼容的当前模板。
             row["display_tags_json"] = json.dumps(payload["display_tags"], ensure_ascii=False)
         return CatchResult(
+            mirror_draw=payload.get("mirror_draw"),
+            alice_dessert=payload.get("alice_dessert"),
+            alice_rate_percent=int(payload.get("alice_rate_percent") or 0),
+            alice_roll=payload.get("alice_roll"),
+            sp_draw=payload.get("sp_draw"),
             pig=self._pig_view(row),
             receipt=receipt,
             receipt_created=receipt_created,

@@ -94,6 +94,8 @@ class AssetRepository:
 
     async def _ensure_stable_identity(self, session: DatabaseSession, asset: ValidatedAsset) -> None:
         entry = asset.entry
+        if entry.template_id.casefold().startswith(("pig-mirror-", "food-mirror-", "food-sp-", "food-birthday-")):
+            raise AssetImportError("奇镜专用、SP 赠品和生日蛋糕编号不能导入普通素材库。")
         pig_row = await session.fetch_one(
             "SELECT rarity, scope_type FROM pig_templates WHERE template_id = ?",
             (entry.template_id,),

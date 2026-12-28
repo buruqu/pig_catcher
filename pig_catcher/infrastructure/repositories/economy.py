@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from ...domain.collectible_food import ADMIN_FOOD_PREFIX, BIRTHDAY_ALIAS, COLLECTIBLE_TEMPLATES, split_birthday_name
 from ...domain.feasts import discounted_price
 from ...domain.feature_shop import (
     FEATURE_SHOP_PRODUCTS_BY_ID,
@@ -15,10 +16,12 @@ from ...domain.food_templates import is_reward_only_food, is_zero_value_food, te
 from ...domain.models import AssetSelector
 from ..database import DatabaseSession
 from .activity_locks import unoccupied_clause
+from .asset_aliases import resolve_owned_selector
 from .batch_safety import (
     highest_collaboration_pig_ids_per_template,
     highest_instance_ids_per_template,
 )
+from .collectible_food import admin_grant_sql, collectible_code_sql, collectible_sql
 
 _FOOD_INVENTORY_ORDER_SQL = {
     "获得时间": "instance.acquired_at DESC, instance.food_instance_id",
@@ -879,9 +882,33 @@ class EconomyRepository:
         selector: AssetSelector,
         prefer_highest: bool = False,
     ) -> list[dict[str, object]]:
-        # 精确匹配优先；若未命中再按“去空白 + 忽略英文大小写”的紧凑名兜底。
-        compact_name = "".join(selector.name.split())
-        parameters: list[object] = [player_id, selector.name, compact_name]
+        admin_only = selector.name.startswith(ADMIN_FOOD_PREFIX)
+        name, year = split_birthday_name(selector.name.removeprefix(ADMIN_FOOD_PREFIX))
+        birthday = name == BIRTHDAY_ALIAS or bool(year)
+        if not birthday and not admin_only and name == selector.name:
+            selector = await resolve_owned_selector(session, player_id=player_id, selector=selector, pig=False)
+            name = selector.name
+        parameters: list[object] = [player_id]
+        if birthday:
+            name_clause = """AND EXISTS (
+                SELECT 1 FROM birthday_gifts g WHERE g.food_instance_id=instance.food_instance_id
+                AND g.scope_id=instance.scope_id AND g.player_id=instance.owner_player_id
+                AND instance.template_id='food-birthday-'||g.identity
+            """
+            if year:
+                name_clause += " AND instance.display_name_snapshot=? AND substr(g.event_date,1,4)=?"
+                parameters.extend((name, year))
+            name_clause += ")"
+            if not year:
+                name_clause = (
+                    f"AND ({name_clause.removeprefix('AND ')} OR "
+                    f"(instance.template_id GLOB 'food-birthday-*' AND {admin_grant_sql('instance')}))"
+                )
+        else:
+            name_clause = "AND instance.display_name_snapshot = ?"
+            parameters.append(name)
+        if admin_only:
+            name_clause += f" AND {admin_grant_sql('instance')}"
         short_code_clause = ""
         if selector.short_code is not None:
             short_code_clause = "AND instance.short_code COLLATE NOCASE = ?"
@@ -899,11 +926,7 @@ class EconomyRepository:
             WHERE instance.owner_player_id = ?
               AND instance.state = 'active'
               AND instance.locked_trade_id IS NULL
-              AND (
-                  instance.display_name_snapshot = ?
-                  OR REPLACE(REPLACE(instance.display_name_snapshot, ' ', ''), '　', '')
-                     = ? COLLATE NOCASE
-              )
+              {name_clause}
               {short_code_clause}
             ORDER BY {order_sql}
             LIMIT {limit}
@@ -974,6 +997,7 @@ class EconomyRepository:
                 food.display_name_snapshot,
                 food.rarity,
                 food.official_value,
+                food.owner_player_id, food.scope_id,
                 food.state,
                 food.locked_trade_id
             FROM pending_food_confirmations AS pending
@@ -1054,8 +1078,21 @@ class EconomyRepository:
             raise ValueError("asset_kind must be pig or food")
         table = "pig_instances" if asset_kind == "pig" else "food_instances"
         id_column = "pig_instance_id" if asset_kind == "pig" else "food_instance_id"
-        compact_name = "".join(selector.name.split())
-        parameters: list[object] = [player_id, scope_id, selector.name, compact_name]
+        admin = asset_kind == "food" and selector.name.startswith(ADMIN_FOOD_PREFIX)
+        name, year = (split_birthday_name(selector.name.removeprefix(ADMIN_FOOD_PREFIX))
+                      if asset_kind == "food" else (selector.name, ""))
+        if not admin and name == selector.name:
+            selector = await resolve_owned_selector(
+                session, player_id=player_id, selector=selector, pig=asset_kind == "pig"
+            )
+            name = selector.name
+        parameters: list[object] = [player_id, scope_id, name]
+        source_clause = f"AND {admin_grant_sql('instance')}" if admin else ""
+        if year:
+            source_clause += """ AND EXISTS (SELECT 1 FROM birthday_gifts g
+                WHERE g.food_instance_id=instance.food_instance_id AND g.player_id=instance.owner_player_id
+                AND g.scope_id=instance.scope_id AND substr(g.event_date,1,4)=?)"""
+            parameters.append(year)
         short_code_clause = ""
         if selector.short_code is not None:
             short_code_clause = "AND short_code COLLATE NOCASE = ?"
@@ -1064,19 +1101,17 @@ class EconomyRepository:
             f"""
             SELECT
                 {id_column} AS asset_id,
+                template_id,
                 display_name_snapshot,
                 short_code,
                 is_favorite
-            FROM {table}
+            FROM {table} AS instance
             WHERE owner_player_id = ?
               AND scope_id = ?
               AND state = 'active'
               AND locked_trade_id IS NULL
-              AND (
-                  display_name_snapshot = ?
-                  OR REPLACE(REPLACE(display_name_snapshot, ' ', ''), '　', '')
-                     = ? COLLATE NOCASE
-              )
+              AND display_name_snapshot = ?
+              {source_clause}
               {short_code_clause}
             ORDER BY official_value DESC, acquired_at, {id_column}
             """,
@@ -1298,9 +1333,14 @@ class EconomyRepository:
         food_instance_id: str,
     ) -> dict[str, object] | None:
         row = await session.fetch_one(
-            """
+            f"""
             SELECT
                 instance.*,
+                {admin_grant_sql("instance")} AS admin_gift,
+                (SELECT g.event_date FROM birthday_gifts g WHERE g.food_instance_id=instance.food_instance_id
+                   AND g.player_id=instance.owner_player_id AND g.scope_id=instance.scope_id
+                   AND instance.template_id='food-birthday-'||g.identity) AS birthday_date,
+                CASE WHEN {collectible_sql("instance")} THEN {collectible_code_sql("instance")} END AS collectible_code,
                 template.description,
                 template.image_relpath,
                 template.image_fit,
@@ -1313,9 +1353,10 @@ class EconomyRepository:
                 player.display_name AS owner_display_name,
                 source.display_name_snapshot AS source_pig_name,
                 source.short_code AS source_pig_short_code,
+                source_edition.edition_number AS source_pig_edition_number,
                 CASE
                     WHEN template.scope_type = 'common' THEN 1
-                    WHEN EXISTS(
+                    WHEN template.consent_status = 'granted' AND EXISTS(
                         SELECT 1
                         FROM scope_food_templates AS allowed
                         WHERE allowed.scope_id = instance.scope_id
@@ -1332,6 +1373,9 @@ class EconomyRepository:
               ON player.player_id = instance.owner_player_id
             LEFT JOIN pig_instances AS source
               ON source.pig_instance_id = instance.source_pig_instance_id
+            LEFT JOIN pig_editions AS source_edition
+              ON source_edition.pig_instance_id = source.pig_instance_id
+             AND source_edition.scope_id = instance.scope_id
             WHERE instance.food_instance_id = ?
             """,
             (food_instance_id,),
@@ -1471,8 +1515,8 @@ class EconomyRepository:
         now: str,
     ) -> bool:
         cursor = await session.execute(
-            """
-            UPDATE food_instances
+            f"""
+            UPDATE food_instances AS instance
             SET state = 'sold',
                 disposed_at = ?,
                 updated_at = ?
@@ -1480,6 +1524,8 @@ class EconomyRepository:
               AND owner_player_id = ?
               AND scope_id = ?
               AND state = 'active'
+              AND template_id NOT GLOB 'food-birthday-*'
+              AND NOT {admin_grant_sql('instance')}
               AND locked_trade_id IS NULL
               AND is_favorite = 0
             """,
@@ -1510,18 +1556,18 @@ class EconomyRepository:
                 """
                 UPDATE players
                 SET coin_balance = coin_balance + ?, updated_at = ?
-                WHERE player_id = ? AND coin_balance >= ?
+                WHERE player_id = ? AND scope_id = ? AND coin_balance >= ?
                 """,
-                (amount, now, player_id, -amount),
+                (amount, now, player_id, scope_id, -amount),
             )
         else:
             cursor = await session.execute(
                 """
                 UPDATE players
                 SET coin_balance = coin_balance + ?, updated_at = ?
-                WHERE player_id = ?
+                WHERE player_id = ? AND scope_id = ?
                 """,
-                (amount, now, player_id),
+                (amount, now, player_id, scope_id),
             )
         if cursor.rowcount != 1:
             return None
@@ -1611,6 +1657,9 @@ class EconomyRepository:
         portion_weight: float,
         now: str,
     ) -> bool:
+        # 转赠与交易同样不能把应援甜品记入普通美食图鉴分子。
+        if template_id in COLLECTIBLE_TEMPLATES:
+            return False
         existing = await session.fetch_one(
             """
             SELECT 1
@@ -1828,7 +1877,10 @@ class EconomyRepository:
         sort: str,
         limit: int,
         offset: int,
+        collectibles_only: bool = False,
     ) -> tuple[int, list[dict[str, object]]]:
+        archive = collectible_sql("instance")
+        state = archive if collectibles_only else f"(instance.state = 'active' OR {archive})"
         rarity_clause = ""
         parameters: list[object] = [player_id]
         if rarity is not None:
@@ -1839,7 +1891,7 @@ class EconomyRepository:
             SELECT COUNT(*) AS total_count
             FROM food_instances AS instance
             WHERE instance.owner_player_id = ?
-              AND instance.state = 'active'
+              AND {state}
               {rarity_clause}
             """,
             parameters,
@@ -1850,9 +1902,9 @@ class EconomyRepository:
             SELECT instance.food_instance_id
             FROM food_instances AS instance
             WHERE instance.owner_player_id = ?
-              AND instance.state = 'active'
+              AND {state}
               {rarity_clause}
-            ORDER BY {order_sql}
+            ORDER BY {order_sql}, instance.food_instance_id
             LIMIT ? OFFSET ?
             """,
             (*parameters, limit, offset),

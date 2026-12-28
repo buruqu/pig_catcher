@@ -1,5 +1,12 @@
 <!doctype html>
 {% from 'asset_components.html' import asset_media_state %}
+{% macro pig_shadow(item) %}
+  <div class="shadow-wrap{% if item.guide_label == 'SP 乐队' %} shadow-live{% elif '奇镜' in item.guide_label %} shadow-mirror{% endif %}">
+    {% if item.shadow_url %}<div class="pig-shadow" style="mask-image:url('{{ item.shadow_url }}')"></div>{% endif %}
+    <span class="shadow-query{% if not item.shadow_url %} shadow-fallback{% endif %}">?</span>
+    {% if item.guide_label == 'SP 乐队' %}<b>SP</b>{% elif '奇镜' in item.guide_label %}<b>奇镜</b>{% endif %}
+  </div>
+{% endmacro %}
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -7,24 +14,100 @@
   <style>
     :root { --font-family: {{ font_family }}; }
     {{ theme_css | safe }}
+    .shadow-wrap{width:100%;height:100%;position:relative;display:grid;place-items:center;isolation:isolate}
+    .pig-shadow{position:absolute;inset:6% 3%;background:#694e68;mask-size:contain;mask-repeat:no-repeat;
+      mask-position:center;mask-mode:luminance}
+    .shadow-query{position:relative;z-index:1;font:900 38px/1 Arial,sans-serif;color:#fff9fc;
+      text-shadow:0 1px 4px #513943,0 0 5px #674353}
+    .shadow-fallback{color:#937486;text-shadow:none}
+    .shadow-live .pig-shadow{background:linear-gradient(150deg,#383456,#685384)}
+    .shadow-mirror .pig-shadow{background:linear-gradient(150deg,#305966,#427882)}
+    .shadow-wrap b{position:absolute;z-index:2;left:3px;bottom:2px;border-radius:9px;padding:3px 9px;
+      background:#413956;color:#ffe899;font-size:15px}
+    .shadow-mirror b{color:#edfffa;background:#305966}
+    .guide-portrait .shadow-wrap .shadow-query {font-size:44px;color:white}
+    .guide-portrait .shadow-wrap .shadow-fallback {color:#937486}
+    .catalog-item--unknown .catalog-item__media {background:linear-gradient(125deg,#fff5f4,#f8edf8)}
+    .catalog-item--unknown .catalog-item__facts {font-size:15px;color:#865574}
+    .catalog-hint {margin:14px 34px 0;padding:13px 22px;background:#fff2f6;border:1px solid #f4d2df;
+      border-radius:15px;font-size:22px;line-height:1.5;color:#854258}
+    .catalog-hint b {color:#b13964}
+    .guide-list {padding:22px 32px 30px;display:grid;gap:18px}
+    .guide-entry {display:grid;grid-template-columns:214px minmax(0,1fr);align-items:center;
+      column-gap:27px;background:#fff;border-radius:24px;border:2px solid #f2dce4;padding:24px}
+    .guide-portrait {display:grid;place-items:center;grid-template-rows:175px auto;gap:12px;
+      border-radius:18px;background:linear-gradient(140deg,#fff7f0,#f9eff7);padding:14px 8px}
+    .guide-portrait img {width:100%;height:100%;object-fit:contain;border-radius:11px}
+    .guide-portrait span {font-size:20px;line-height:1.4;color:#77596e;font-weight:700}
+    .guide-name {margin:0;line-height:1.35;color:#472d40;font-size:35px;font-weight:900}
+    .guide-name small {display:inline-block;vertical-align:middle;margin-left:12px;border-radius:18px;
+      color:#ab3a68;background:#ffedf3;padding:5px 17px;font-size:20px}
+    .guide-stars {font-size:21px;color:#cd8623;letter-spacing:2px;margin:0 0 4px}
+    .guide-entry p {margin:9px 0 0;color:#523945;font-size:26px;line-height:1.52}
+    .guide-entry p.guide-tip {color:#745965;font-size:23px}
+    .guide-action {display:inline-block;max-width:100%;margin-top:14px;padding:8px 20px;color:#a32454;
+      background:#fff0f5;border-radius:14px;font-weight:800;font-size:25px;line-height:1.44}
+    .guide-entry, .guide-page .game-footer {overflow-wrap:anywhere}
+    .guide-page .game-footer {font-size:22px;gap:12px;flex-wrap:wrap}
+    .guide-page .game-footer strong {white-space:pre-line;line-height:1.5;min-width:0;max-width:100%}
+    .guide-page .game-header__copy, .guide-page .game-header__meta {min-width:0;overflow-wrap:anywhere}
+    .guide-page .game-header__meta strong {font-size:23px}
   </style>
 </head>
 <body>
-  <main class="game-sheet catalog-sheet" data-pig-catcher-root data-render-ready="true">
+    {% set sp_mode = view.sp_mode|default(false) %}
+  <main class="game-sheet catalog-sheet{% if view.guide_mode %} guide-page{% endif %}{% if sp_mode %} catalog-stage{% endif %}{% if view.page_label %} catalog-page{% endif %}" data-pig-catcher-root data-render-ready="true">
     <header class="game-header">
       <div class="game-header__copy">
-        <p class="game-header__eyebrow">猪猪图鉴 · 历史发现永久保留</p>
+        {% if view.guide_mode %}
+        <p class="game-header__eyebrow">收集手册 · 获取条件</p>
+        <h1>猪猪百科</h1>
+        {% else %}
+        <p class="game-header__eyebrow">{{ 'SP 乐队图鉴 · 十团限定舞台' if sp_mode else '猪猪图鉴 · 历史发现永久保留' }}</p>
         <h1 style="font-size: {% if view.display_name|length > 60 %}16{% elif view.display_name|length > 40 %}20{% elif view.display_name|length > 24 %}31{% else %}42{% endif %}px">{{ view.display_name }}</h1>
+        {% endif %}
       </div>
       <div class="game-header__meta">
+        {% if view.guide_mode %}
+        <span>查询结果</span>
+        <strong>{{ view.total_count }} 项</strong>
+        {% else %}
         <span>总收集进度</span>
         <strong>{{ view.collected_count }}/{{ view.visible_catalog_total }}</strong>
+        {% endif %}
       </div>
     </header>
     {% include 'achievement_strip.html' %}
 
+    {% if view.guide_mode %}
+    <section class="guide-list">
+      {% for item in view.items %}
+      <article class="guide-entry">
+        <div class="guide-portrait">
+          {% if item.discovered and item.media_visible and media_data_urls.get(item.key) %}
+          <img src="{{ media_data_urls[item.key] }}" alt="{{ item.display_name }}">
+          {% else %}
+          {{ pig_shadow(item) }}
+          {% endif %}
+          <span>{{ '已收集' if item.discovered else '未收集' }}</span>
+        </div>
+        {% if item.is_public or item.discovered %}
+        <div>
+          <div class="guide-stars">{{ "★" * item.rarity }}</div>
+          <h2 class="guide-name">{{ item.display_name }}<small>{{ item.guide_label }}</small></h2>
+          <p>{{ item.guide_condition }}</p>
+          {% if item.guide_tip %}<p class="guide-tip">{{ item.guide_tip }}</p>{% endif %}
+          {% if item.guide_action %}<div class="guide-action">{{ item.guide_action }}</div>{% endif %}
+        </div>
+        {% else %}<p>群专属 · 尚未发现</p>{% endif %}
+      </article>
+      {% endfor %}
+    </section>
+    <footer class="game-footer"><span>查获取条件　/猪猪百科 猪名</span><strong>{{ view.page_label }}</strong></footer>
+    {% else %}
+    <div class="catalog-hint">查看获取条件　<b>/猪猪百科 {{ "SP" if sp_mode else "日菜" }}</b>　可换成猪名、角色名或乐队名</div>
     <section class="list-summary">
-      <p>按品质完整排列 · 当前显示 {{ view.total_count }} 项</p>
+      <p>{% if view.page_label %}{{ view.page_label }}{% else %}按品质完整排列 · 当前显示 {{ view.total_count }} 项{% endif %}</p>
       <div class="pill-row">
         <span class="pill">{{ view.rarity ~ " 星" if view.rarity is not none else "全部品质" }}</span>
         {% if view.undiscovered_only %}<span class="pill pill--strong">仅看未收集</span>{% endif %}
@@ -48,40 +131,43 @@
         <header class="catalog-rarity-header">
           <div>
             <span class="catalog-rarity-header__stars">{{ "★" * rarity }}</span>
-            <h2>{{ rarity }} 星品质</h2>
+            <h2>{% if sp_mode %}六星 · 安可舞台{% else %}{{ rarity }} 星品质{% endif %}</h2>
           </div>
           <strong>{{ rarity_items|selectattr("discovered")|list|length }}/{{ rarity_items|length }}</strong>
         </header>
         <div class="catalog-rarity-grid">
           {% for item in rarity_items %}
-          <article class="catalog-item rarity-{{ item.rarity }}{% if not item.discovered %} catalog-item--unknown{% endif %}">
+          {% set stage = cosmetic_detail(item.display_name, kind='frame') if item.discovered and item.media_visible and item.display_name.startswith('SP·') else none %}
+          <article {% if stage and stage.stage_band|default('') %}data-sp-tile="{{ stage.stage_band }}" style="--live:{{ stage.color }};--live-sky:url('{{ stage.stage_data_url }}')" {% endif %}class="catalog-item rarity-{{ item.rarity }}{% if not item.discovered %} catalog-item--unknown{% endif %}">
             <span class="catalog-item__stars">{{ "★" * item.rarity }}</span>
             <div class="catalog-item__media">
               {% if not item.discovered %}
-              {{ asset_media_state('hidden' if item.rarity == 6 else 'unseen') }}
+              {{ pig_shadow(item) }}
               {% elif item.media_visible and media_data_urls.get(item.key) %}
               <img src="{{ media_data_urls[item.key] }}" alt="{{ item.display_name }}" style="object-fit: {{ item.image_fit }}">
-              {% elif item.is_animated and item.media_visible %}
-              {{ asset_media_state('animated') }}
               {% elif not item.media_visible %}
               {{ asset_media_state('private') }}
               {% else %}
-              {{ asset_media_state('missing') }}
+              {{ asset_media_state('animated' if item.is_animated else 'missing') }}
               {% endif %}
             </div>
-            <h2 style="font-size: {% if item.display_name|length > 50 %}9{% elif item.display_name|length > 32 %}11{% elif item.display_name|length > 20 %}13{% else %}16{% endif %}px">{{ item.display_name if item.discovered else "???" }}</h2>
+            <h2 style="font-size: {% if item.display_name|length > 50 %}9{% elif item.display_name|length > 32 %}11{% elif item.display_name|length > 20 %}13{% else %}16{% endif %}px">{{ item.display_name if item.discovered or item.is_public else (item.collection_name if sp_mode and item.collection_name else "???") }}</h2>
             <div class="catalog-item__facts">
               {% if item.discovered %}
-              已抓 {{ item.acquired_count }} 次<br>
-              最佳 {{ (item.best_size or 0)|physical_length }} / {{ (item.best_weight or 0)|physical_weight }}
+              {% if sp_mode %}已捕获 {{ item.acquired_count }} 次<br>巡演 +10%
+              {% else %}已抓 {{ item.acquired_count }} 次
+              {% if item.best_size is not none and item.best_weight is not none %}
+              <br>最佳 {{ item.best_size|physical_length }} / {{ item.best_weight|physical_weight }}{% endif %}{% endif %}
               {% else %}
-              尚未发现
+              {% if sp_mode %}等待安可
+              {% elif item.is_public %}未收集{% if item.guide_label %} · {{ item.guide_label }}{% endif %}
+              {% else %}群专属 · 尚未发现{% endif %}
               {% endif %}
             </div>
             {% if item.discovered and item.collection_name %}
             <div class="catalog-item__collection">{{ item.collection_name }}{% if item.character_name %} · {{ item.character_name }}{% endif %}</div>
             {% endif %}
-            {% if item.discovered and item.media_visible and item.display_tags %}
+            {% if not sp_mode and item.discovered and item.media_visible and item.display_tags %}
             <div class="asset-display-tags asset-display-tags--catalog">
               {% for tag in item.display_tags[:2] %}<span class="asset-display-tag">{{ asset_icon(tag) }}{{ tag }}</span>{% endfor %}
               {% if item.display_tags|length > 2 %}<span class="asset-display-tag asset-display-tag--more">+{{ item.display_tags|length - 2 }}</span>{% endif %}
@@ -90,6 +176,7 @@
           </article>
           {% endfor %}
         </div>
+      </section>
       {% endfor %}
     </section>
     {% else %}
@@ -97,9 +184,10 @@
     {% endif %}
 
     <footer class="game-footer">
-      <span>授权群专属六星在发现前仅显示保密占位</span>
+      <span>{{ '/猪猪成就 SP乐队　查看套装和解锁条件' if sp_mode else '群专属猪的获取方法　/猪猪百科 群专属' }}</span>
       <strong>{{ view.collected_count }}/{{ view.visible_catalog_total }}</strong>
     </footer>
+    {% endif %}
   </main>
 </body>
 </html>

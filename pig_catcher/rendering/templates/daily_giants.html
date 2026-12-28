@@ -45,10 +45,8 @@
             {{ asset_media_state('private') }}
             {% elif media_data_urls.get(item.key) %}
             <img src="{{ media_data_urls[item.key] }}" alt="{{ item.display_name }}" style="object-fit:{{ item.image_fit }}">
-            {% elif item.is_animated %}
-            {{ asset_media_state('animated') }}
             {% else %}
-            {{ asset_media_state('missing') }}
+            {{ asset_media_state('animated' if item.is_animated else 'missing') }}
             {% endif %}
           </div>
           <div class="daily-giant-row__copy">

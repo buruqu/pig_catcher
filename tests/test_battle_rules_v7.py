@@ -31,11 +31,9 @@ DANIYA_DOMAIN = next(move for move in DANIYA_COMMON_MOVES if move.move_id == "da
 
 def state(left: str = "daniya", right: str = "asamu") -> dict:
     return new_state(
-        [
-            {"fighter_id": fighter_id, "level": 0, "trait_bonus": 0, "tool_id": ""}
-            for fighter_id in (left, right)
-        ],
+        [{"fighter_id": fighter_id, "level": 0, "trait_bonus": 0, "tool_id": ""} for fighter_id in (left, right)],
         seed="v7",
+        version=19,
     )
 
 
@@ -50,7 +48,7 @@ def record(player: dict, move, side: int, *, seed: str = "v7", **kwargs) -> dict
         seed=seed,
         round_number=1,
         side=side,
-        version=BATTLE_RULE_VERSION,
+        version=19,
         **kwargs,
     )
     event.update(round=1, side=side, fighter_id=player["snapshot"]["fighter_id"])
@@ -121,7 +119,7 @@ def test_daniya_domain_weight_modifiers_and_timed_collapse_are_exact():
 
     collapse_player = state()["sides"][0]
     ready(collapse_player)
-    collapse = apply_move(collapse_player, DANIYA_COMMON_MOVES[2])
+    collapse = apply_move(collapse_player, DANIYA_COMMON_MOVES[2], version=19)
     assert collapse["gain"] == 0
     assert collapse["opponent_reduction"] == 0
     assert collapse["daniya_domain_steps_after"] == 0
@@ -131,24 +129,24 @@ def test_asamu_new_growth_chain_dynamic_weights_and_two_domain_copies():
     current = state("asamu", "daniya")
     player = current["sides"][0]
     ready(player, 6)
-    apply_move(player, ASAMU_MOVES[0])
-    assert move_weight_units(player, ASAMU_MOVES[1]) == 15000
-    apply_move(player, ASAMU_MOVES[1])
-    assert move_weight_units(player, ASAMU_MOVES[1]) == 10000
-    assert move_weight_units(player, ASAMU_MOVES[3]) == 3000
-    sleep = apply_move(player, ASAMU_MOVES[2])
+    apply_move(player, ASAMU_MOVES[0], version=19)
+    assert move_weight_units(player, ASAMU_MOVES[1], version=19) == 15000
+    apply_move(player, ASAMU_MOVES[1], version=19)
+    assert move_weight_units(player, ASAMU_MOVES[1], version=19) == 10000
+    assert move_weight_units(player, ASAMU_MOVES[3], version=19) == 3000
+    sleep = apply_move(player, ASAMU_MOVES[2], version=19)
     assert sleep["gain"] == 1 and player["asamu_future_gain_bonus"] == 5
-    charge = apply_move(player, ASAMU_MOVES[4])
-    assert charge["gain"] == 5 and move_weight_units(player, ASAMU_MOVES[3]) == 13000
-    prime = apply_move(player, ASAMU_MOVES[3])
-    assert prime["gain"] == 35 and move_weight_units(player, ASAMU_MOVES[3]) == 3000
+    charge = apply_move(player, ASAMU_MOVES[4], version=19)
+    assert charge["gain"] == 5 and move_weight_units(player, ASAMU_MOVES[3], version=19) == 13000
+    prime = apply_move(player, ASAMU_MOVES[3], version=19)
+    assert prime["gain"] == 35 and move_weight_units(player, ASAMU_MOVES[3], version=19) == 3000
 
     player["injury_state"] = "none"
-    assert move_weight_units(player, ASAMU_MOVES[5]) == 5000
+    assert move_weight_units(player, ASAMU_MOVES[5], version=19) == 5000
     player["injury_state"] = "light"
-    assert move_weight_units(player, ASAMU_MOVES[5]) == 10000
+    assert move_weight_units(player, ASAMU_MOVES[5], version=19) == 10000
     player["injury_state"] = "heavy"
-    assert move_weight_units(player, ASAMU_MOVES[5]) == 20000
+    assert move_weight_units(player, ASAMU_MOVES[5], version=19) == 20000
 
     domain = {
         "hit_side": 0,
@@ -166,14 +164,14 @@ def test_yilu_markers_babel_redeploy_operator_cap_and_true_damage():
     current = state("yilu", "sukuna")
     player = current["sides"][0]
     ready(player)
-    vanguard = apply_move(player, YILU_MOVES[0])
+    vanguard = apply_move(player, YILU_MOVES[0], version=19)
     assert vanguard["gain"] == 5
     assert player["yilu_markers"] == 2 and player["yilu_future_base_bonus"] == 2
     assert player["turn"]["pending"] == 1
 
     # 巴别塔下一抽严格来自七名干员，且完整效果重复两次。
     player["turn"].update(pending=1, done=False)
-    babel = apply_move(player, YILU_MOVES[-1])
+    babel = apply_move(player, YILU_MOVES[-1], version=19)
     assert babel["extra_draws"] == 1 and player["turn"]["yilu_double_operator_draws"] == 1
     generated = play_chunk(current, 0, "v7-babel", chunk_size=1)[0]
     assert generated["yilu_babel_redeploy"]
@@ -182,7 +180,7 @@ def test_yilu_markers_babel_redeploy_operator_cap_and_true_damage():
 
     # 第10名干员落地即终止己方连锁。
     player["turn"].update(pending=20, done=False, yilu_operator_placements=9)
-    apply_move(player, YILU_MOVES[2])
+    apply_move(player, YILU_MOVES[2], version=19)
     assert player["turn"]["yilu_operator_placements"] == 10
     assert player["turn"]["done"] and player["turn"]["pending"] == 0
 
@@ -204,11 +202,9 @@ def test_yilu_medic_recovers_heavy_and_specialist_redeploys_only_other_operators
     player = current["sides"][0]
     player.update(heavy=True, risk=2, injury_state="heavy", yilu_markers=7)
     ready(player)
-    medic = apply_move(player, YILU_MOVES[5])
+    medic = apply_move(player, YILU_MOVES[5], version=19)
     assert medic["yilu_consumed_markers"] == 7
-    assert medic["yilu_medic_recoveries"] == [
-        {"repeat": 1, "before": "heavy", "after": "light", "recovered": True}
-    ]
+    assert medic["yilu_medic_recoveries"] == [{"repeat": 1, "before": "heavy", "after": "light", "recovered": True}]
     assert not player["heavy"] and player["risk"] == 1 and player["injury_state"] == "light"
     assert player["yilu_markers"] == 2
     wheel, modifiers = _dynamic_injury_wheel(current, 0)
@@ -220,7 +216,7 @@ def test_yilu_medic_recovers_heavy_and_specialist_redeploys_only_other_operators
 
     player["yilu_markers"] = 6
     player["turn"].update(pending=1, done=False)
-    specialist = apply_move(player, YILU_MOVES[6])
+    specialist = apply_move(player, YILU_MOVES[6], version=19)
     assert specialist["yilu_consumed_markers"] == 6
     assert specialist["yilu_specialist_draws_added"] == 2
     assert player["yilu_markers"] == 1
@@ -255,7 +251,7 @@ def test_yilu_domain_hope_uses_real_clash_or_solo_hit():
             f"v7-yilu-domain-{index}",
             "1:domain:clash",
             wheel,
-            version=BATTLE_RULE_VERSION,
+            version=19,
         )[0]
         == "side-0"
     )
@@ -277,7 +273,7 @@ def test_yilu_domain_hope_uses_real_clash_or_solo_hit():
             f"v11-yilu-solo-{index}",
             "1:domain:solo:0",
             solo_wheel,
-            version=BATTLE_RULE_VERSION,
+            version=19,
         )[0]
         == "hit"
     )

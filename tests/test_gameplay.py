@@ -1005,7 +1005,7 @@ async def test_group_six_star_catch_displays_activator_and_consumes_per_player(
     )
     clock = MutableClock(datetime(2026, 8, 11, 4, 0, tzinfo=UTC))
     activator = _identity(
-        user_id="1455722694",
+        user_id="1000000001",
         message_id="activator",
         display_name="千早の花火",
     )
@@ -1103,7 +1103,7 @@ async def test_group_six_star_catch_displays_activator_and_consumes_per_player(
         "发动群友：千早の花火" in summary
         for summary in first.effect_summaries
     )
-    assert all("1455722694" not in summary for summary in first.effect_summaries)
+    assert all("1000000001" not in summary for summary in first.effect_summaries)
     assert any("未生效且未消耗" in text for text in first.excluded_summaries)
     assert "发动群友：千早の花火" in format_catch_summary(first)
     assert "发动群友：千早の花火" in pig_card_view(
@@ -1117,7 +1117,7 @@ async def test_group_six_star_catch_displays_activator_and_consumes_per_player(
     )
     assert snapshot_row is not None
     snapshot = json.loads(str(snapshot_row["random_snapshot_json"]))
-    assert snapshot["group_effect_source_user_id"] == "1455722694"
+    assert snapshot["group_effect_source_user_id"] == "1000000001"
     assert snapshot["group_effect_source_display_name"] == "千早の花火"
     usage = await database.fetch_one(
         "SELECT consumed_uses FROM group_food_effect_usage "
@@ -1229,6 +1229,68 @@ async def test_six_star_is_drawn_only_in_its_authorized_group(tmp_path: Path) ->
     assert all(entry.template_id != "group-six" for entry in other_catalog.entries)
     assert other_catalog.visible_catalog_total == 1
     await database.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "collection_id,band_name,suffixes,characters",
+    [
+        (
+            "bandori-millsage",
+            "millsage",
+            ("hotaru", "natsume", "nagi", "mahoro", "houka"),
+            ("汐见萤", "伊泽枣", "琴平凪", "滨崎茉幌", "和泉朋花"),
+        ),
+        (
+            "bandori-ikka-dumb-rock",
+            "一家Dumb Rock!",
+            ("raika", "miku", "yomogi", "chieri", "shizuku"),
+            ("须贺蕾叶", "马桥心玖", "矢仓蓬咲", "梅里千樱梨", "四宫宁月"),
+        ),
+    ],
+    ids=("millsage", "ikka-dumb-rock"),
+)
+async def test_band_five_public_slots_can_be_caught_and_progress_is_per_group(
+    tmp_path: Path, collection_id: str, band_name: str, suffixes: tuple[str, ...], characters: tuple[str, ...]
+) -> None:
+    """使用正式模板定义和离线图片，逐只验证普通抓取、收藏槽和跨群隔离。"""
+    source = Path(__file__).resolve().parents[1] / "catalogs/formal/pig-and-food-definitions.json"
+    members = [
+        row
+        for row in json.loads(source.read_text(encoding="utf-8"))["entries"]
+        if (row.get("collection") or {}).get("collection_id") == collection_id
+    ]
+    members.sort(key=lambda member: member["collection"]["slot"])
+    assert [row["collection"]["slot"] for row in members] == [1, 2, 3, 4, 5]
+    assert [row["template_id"] for row in members] == [f"pig-{collection_id}-{suffix}" for suffix in suffixes]
+    assert tuple(row["collection"]["character_name"] for row in members) == characters
+    assert all(row["kind"] == "pig" and row["rarity"] == 5 and not row.get("group_scope_id") for row in members)
+    entries = []
+    for member in members:
+        entry = _pig_entry(member["template_id"], rarity=member["rarity"])
+        entry.update({key: value for key, value in member.items() if key != "source_path"})
+        entries.append(entry)
+    database = await _database_with_catalog(tmp_path, entries, manifest_version=4)
+    try:
+        rolls = [roll for i in range(5) for roll in _catch_rolls(template_roll=(i + 0.5) / 5)]
+        service = GameplayService(database, CatchingSection(cooldown_seconds=0), random_source=SequenceRandom(*rolls))
+        caught = set()
+        for i in range(5):
+            result = await service.catch(_identity(message_id=f"{collection_id}-{i}"))
+            assert result.pig.rarity == 5 and result.pig.collection_name == band_name
+            caught.add(result.pig.template_id)
+        assert caught == {row["template_id"] for row in members}
+        for group_id, count in (("100", 5), ("200", 0)):
+            page = await service.catalog(_identity(group_id=group_id), rarity=5, undiscovered_only=False)
+            assert page.visible_catalog_total == 5 and page.collected_count == count
+            progress, = page.collections
+            assert progress.collection_id == collection_id and progress.collection_name == band_name
+            assert progress.display_progress == f"{count}/5" and progress.available_count == 5
+            if count:
+                by_slot = sorted(page.entries, key=lambda entry: entry.collection_slot)
+                assert tuple(entry.character_name for entry in by_slot) == characters
+    finally:
+        await database.close()
 
 
 @pytest.mark.asyncio

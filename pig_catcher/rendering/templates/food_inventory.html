@@ -13,7 +13,7 @@
   <main class="game-sheet inventory-sheet" data-pig-catcher-root data-render-ready="true">
     <header class="game-header">
       <div class="game-header__copy">
-        <p class="game-header__eyebrow">美食背包 · 当前群个人库存</p>
+        <p class="game-header__eyebrow">{{ "藏品美食 · 已享用" if view.collectibles_only else "美食背包 · 当前群个人库存" }}</p>
         <h1 style="font-size: {% if view.display_name|length > 60 %}16{% elif view.display_name|length > 40 %}20{% elif view.display_name|length > 24 %}31{% else %}42{% endif %}px">{{ view.display_name }}</h1>
       </div>
       <div class="game-header__meta">
@@ -27,32 +27,33 @@
       <p>第 {{ view.page }}/{{ view.page_count }} 页 · 排序：{{ view.sort }}</p>
       <div class="pill-row">
         <span class="pill">{{ view.rarity ~ " 星" if view.rarity is not none else "全部品质" }}</span>
-        <span class="pill pill--strong">选择器：名称#短编号</span>
+        <span class="pill pill--strong">{{ "仅展示 · 不可重复享用" if view.collectibles_only else "指定单份用 名称#短编号" }}</span>
       </div>
     </section>
 
     {% if view.items %}
     <section class="inventory-grid">
       {% for item in view.items %}
-      <article class="inventory-item rarity-{{ item.rarity }}">
+      {% set stage = cosmetic_detail('frame-sp-' ~ item.sp_band, kind='frame') if item.media_visible and item.sp_band|default('') else none %}
+      <article class="inventory-item rarity-{{ item.rarity }}"{% if stage %} data-sp-tile="{{ stage.stage_band }}" style="--live:{{ stage.color }};--live-sky:url('{{ stage.stage_data_url }}')"{% endif %}>
         <div class="inventory-item__media">
           {% if item.media_visible and media_data_urls.get(item.key) %}
           <img src="{{ media_data_urls[item.key] }}" alt="{{ item.display_name }}" style="object-fit: {{ item.image_fit }}">
-          {% elif item.is_animated and item.media_visible %}
-          {{ asset_media_state('animated', '美食') }}
           {% elif not item.media_visible %}
           {{ asset_media_state('private', '美食') }}
           {% else %}
-          {{ asset_media_state('missing', '美食') }}
+          {{ asset_media_state('animated' if item.is_animated else 'missing', '美食') }}
           {% endif %}
         </div>
-        <h2 style="font-size: {% if item.display_name|length > 45 %}12{% elif item.display_name|length > 28 %}15{% elif item.display_name|length > 18 %}18{% else %}21{% endif %}px">{{ item.display_name }}</h2>
-        <div class="inventory-item__code">{{ "★" * item.rarity }} · #{{ item.short_code }}</div>
+        <h2 style="font-size: {% if item.display_name|length > 45 %}12{% elif item.display_name|length > 28 %}15{% elif item.display_name|length > 18 %}18{% else %}24{% endif %}px">{{ item.display_name }}</h2>
+        <div class="inventory-item__code">
+          <span>{{ "★" * item.rarity }}</span><strong>#{{ item.short_code }}</strong>
+        </div>
         {% if item.is_favorite %}<div class="asset-state-row">{{ asset_chip('favorite', '已收藏') }}</div>{% endif %}
         <div class="inventory-item__facts">
           <span class="asset-caption">{{ asset_icon('weight') }}{{ item.portion_weight|physical_weight }}</span>
-          <span>{{ item.fat_label }}</span>
-          <span class="inventory-item__value">{{ item.official_value }} 猪币</span>
+          <span>{{ '已使用' if item.is_collectible else '藏品美食' if item.is_collectible_food else item.fat_label }}</span>
+          <span class="inventory-item__value">{{ "仅展示" if item.is_collectible else "仅本人享用" if item.birthday_dish or item.admin_gift else "可享用" if item.is_collectible_food else item.official_value ~ " 猪币" }}</span>
         </div>
       </article>
       {% endfor %}
@@ -62,7 +63,11 @@
     {% endif %}
 
     <footer class="game-footer">
-      <span>名称直选会处理最低价值未收藏实例；{{ asset_icon('favorite') }} 收藏资产不会被自动或批量处理</span>
+      {% if view.collectibles_only %}
+      <span>/美食详情 藏品·名称#编号　·　/设置展示 美食 藏品·名称#编号</span>
+      {% else %}
+      <span>只写名称时优先处理价值最低的可用项 · {{ asset_icon('favorite') }} 收藏后不参与自动或批量操作</span>
+      {% endif %}
       <strong>{{ view.page }}/{{ view.page_count }}</strong>
     </footer>
   </main>

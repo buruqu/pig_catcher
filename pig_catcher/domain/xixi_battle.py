@@ -1,4 +1,4 @@
-"""西西 Battle v19 本源资源和共同结算事实；无 I/O，无浮点抽签。
+"""西西 Battle v19/v20 本源资源和共同结算事实；无 I/O，无浮点抽签。
 
 玩家字段和事件可以直接使用 battle.dumps/loads 保存。随机性仅由调用者
 注入的 choose 决定；复制招式永远不能创建海克斯、装备冷却或帝境资源。
@@ -7,12 +7,21 @@
 from copy import deepcopy
 from fractions import Fraction
 
+from . import battle_balance
+from .trio_v26 import MARK_BONUS
 from .xixi_battle_catalog import (
+    ALL_MOVES_BONUS_V20,
     BACK_TO_BASICS_SIMPLE_DOMAIN_CHANCE,
+    COUNT_FEEDBACK_DIVISOR_V20,
     EMPEROR_GAIN,
     EQUIPMENT_IDS,
     HEXTECH_NAMES,
     HEXTECH_SPECS,
+    HEXTECH_SPECS_V20,
+    OVERLOAD_GROWTH_V20,
+    OVERLOAD_WEIGHT_CAP_V20,
+    OVERLOAD_WEIGHT_INCREMENT_V20,
+    SURGE_CHAIN_BONUS_V20,
     XIXI_FORM_CELESTIAL,
     XIXI_FORM_EMPEROR,
 )
@@ -47,10 +56,11 @@ def emperor(player):
     return native(player) and player.get("xixi_form") == XIXI_FORM_EMPEROR
 
 
-def count_wheel(player, wheel):
+def count_wheel(player, wheel, *, version=19):
     if not native(player):
         return wheel
-    ratio = min(Fraction(200), max(Fraction(0), Fraction(player.get("weight", 0)))) / 200
+    divisor = COUNT_FEEDBACK_DIVISOR_V20 if version >= 20 else 200
+    ratio = min(Fraction(200), max(Fraction(0), Fraction(player.get("weight", 0)))) / divisor
     return tuple((n, Fraction(weight) * (1 + ratio * (n - 1))) for n, weight in wheel)
 
 
@@ -67,10 +77,11 @@ def move_weight_units(player, move, round_number, base_units=None):
     return max(Fraction(0), units)
 
 
-def permanent_gain(player):
+def permanent_gain(player, *, version=19):
     if not native(player):
         return 0
-    total = sum(gain for key, _name, gain, _w in HEXTECH_SPECS if key in player.get("xixi_hextech", ()))
+    specs = HEXTECH_SPECS_V20 if version >= 20 else HEXTECH_SPECS
+    total = sum(gain for key, _name, gain, _w in specs if key in player.get("xixi_hextech", ()))
     return total + (EMPEROR_GAIN if emperor(player) else 0)
 
 
@@ -85,7 +96,7 @@ def simple_domain_chance(player):
     return None
 
 
-def local_move(player, move_id, base, round_number, *, automatic=False, disabled=False, copied=False):
+def local_move(player, move_id, base, round_number, *, automatic=False, disabled=False, copied=False, version=19):
     """在主引擎计算等级等通用收益之前调用，返回基础数值与可审计功能事实。
 
     符文禁锢的 auto_overload 由引擎紧接本事件后施放，不消费 pending；
@@ -95,24 +106,27 @@ def local_move(player, move_id, base, round_number, *, automatic=False, disabled
         return Fraction(base), {}
     ensure_player(player)
     turn = player["turn"]
+    if version >= 20:
+        turn["round"] = round_number
     before = min(1, int(player["xixi_mark"]))
     fact = {
         "native": True,
         "mark_before": before,
         "automatic": automatic,
         "form_before": player["xixi_form"],
-        "permanent_gain": permanent_gain(player),
+        "permanent_gain": permanent_gain(player, version=version),
     }
     value = Fraction(base) + fact["permanent_gain"]
     if move_id == "xixi-surge":
         if turn.get("xixi_previous_move") == "xixi-surge":
-            turn["xixi_surge_chain_bonus"] = int(turn.get("xixi_surge_chain_bonus", 0)) + 4
-            fact["consecutive_surge_bonus"] = 4
+            chain_bonus = SURGE_CHAIN_BONUS_V20 if version >= 20 else 4
+            turn["xixi_surge_chain_bonus"] = int(turn.get("xixi_surge_chain_bonus", 0)) + chain_bonus
+            fact["consecutive_surge_bonus"] = chain_bonus
         player["xixi_mark"] = 1
-        player["xixi_overload_weight_units"] += 3500
+        _increase_overload_weight(player, version)
     elif move_id == "xixi-prison":
         fact["ignore_count"] = 1
-        player["xixi_overload_weight_units"] += 3500
+        _increase_overload_weight(player, version)
         if before:
             player["xixi_mark"] = 0
             fact.update(auto_overload=True, opponent_next_debt=1, mark_consumed=True)
@@ -120,7 +134,11 @@ def local_move(player, move_id, base, round_number, *, automatic=False, disabled
         value += int(player["xixi_overload_bonus"])
         fact["overload_growth"] = int(player["xixi_overload_bonus"])
         if before:
-            value *= 2
+            if version >= 26:
+                value += MARK_BONUS
+                fact["mark_bonus"] = MARK_BONUS
+            else:
+                value *= 2
             player["xixi_mark"] = 0
             fact["mark_consumed"] = True
         if not automatic:
@@ -141,7 +159,7 @@ def local_move(player, move_id, base, round_number, *, automatic=False, disabled
     elif move_id == "xixi-sidestep":
         fact["ignore_count"] = 1
     elif move_id == "xixi-realm-warp":
-        player["xixi_overload_bonus"] += 6
+        player["xixi_overload_bonus"] += OVERLOAD_GROWTH_V20 if version >= 20 else 6
         fact["overload_growth_after"] = int(player["xixi_overload_bonus"])
         if "back-to-basics" in player["xixi_hextech"]:
             fact.update(domain_eligible=False, delayed_hextech_round=round_number + 3)
@@ -158,6 +176,25 @@ def local_move(player, move_id, base, round_number, *, automatic=False, disabled
         form_after=player["xixi_form"],
     )
     return value, fact
+
+
+def _increase_overload_weight(player, version):
+    if version >= 20:
+        player["xixi_overload_weight_units"] = min(
+            OVERLOAD_WEIGHT_CAP_V20, int(player["xixi_overload_weight_units"]) + OVERLOAD_WEIGHT_INCREMENT_V20
+        )
+    else:
+        player["xixi_overload_weight_units"] += 3500
+
+
+def _grant_next_action(player, round_number, version):
+    """v20 的领域与超负荷共享每轮一次额外招数，永久基本功独立保留。"""
+    if version >= 20:
+        if player.get("xixi_next_action_bonus_round") == round_number:
+            return 0
+        player["xixi_next_action_bonus_round"] = round_number
+    player["next_action_bonus"] = int(player.get("next_action_bonus", 0)) + 1
+    return 1
 
 
 def event_context(player, event, fact):
@@ -185,13 +222,14 @@ def _add_gain(player, event, amount):
             later["total"] = Fraction(later.get("total", 0)) + amount
 
 
-def finalize_turn(player):
+def finalize_turn(player, *, version=19):
     """对最终有效的整轮总招数统一加成；幂等，不以动作先后提供优势。"""
     if not native(player):
         return []
     turn = player["turn"]
     total = int(turn.get("draws", 0)) + (0 if turn.get("xixi_hourglass") else int(turn.get("pending", 0)))
-    bonus = max(0, total - 1) * 2 + int(turn.get("xixi_surge_chain_bonus", 0))
+    per_move = ALL_MOVES_BONUS_V20 if version >= 20 else 2
+    bonus = max(0, total - 1) * per_move + int(turn.get("xixi_surge_chain_bonus", 0))
     records = []
     for event in turn.get("events", ()):
         if not event.get("xixi", {}).get("native") or event.get("effects_disabled"):
@@ -199,23 +237,51 @@ def finalize_turn(player):
         previous = Fraction(event.get("xixi_all_moves_bonus", 0))
         delta = bonus - previous
         if delta:
-            _add_gain(player, event, delta)
+            direction = -1 if delta < 0 else 1
+            applied_delta = direction * battle_balance.number(
+                player, abs(delta), version, event=event, stage="xixi-flat-bonus",
+            ) if version >= 22 else delta
+            if 22 <= version < 26 and direction < 0:
+                event["balance_adjustments"][-1].update(raw=delta, effective=applied_delta)
+            _add_gain(player, event, applied_delta)
+            if "balance" in event:
+                event["balance"]["raw_gain"] += delta
+                event["balance"]["native_raw_gain"] += delta
+                event["balance"]["effective_gain"] += applied_delta
             event["xixi_all_moves_bonus"] = bonus
             records.append({"ordinal": event["ordinal"], "bonus": bonus, "delta": delta, "effective_total": total})
     if int(turn.get("xixi_overload_count", 0)) >= 2 and not turn.get("xixi_overload_next_granted"):
-        player["next_action_bonus"] = int(player.get("next_action_bonus", 0)) + 1
+        granted = _grant_next_action(player, int(turn.get("round", 0)), version)
         turn["xixi_overload_next_granted"] = True
-        records.append({"overload_next_action_bonus": 1})
+        record = {"overload_next_action_bonus": granted}
+        if version >= 20 and not granted:
+            record["next_action_reason"] = "round-cap"
+        records.append(record)
     turn["xixi_effective_total"] = total
     return records
 
 
-def gain_hextech(player, seed, key, *, choose, version=19):
+def gain_hextech(player, seed, key, *, choose, version=19, round_number=None):
     if not ensure_player(player):
         return {"available": False, "reason": "not-native"}
     pool = tuple((item, weight) for item, _name, _gain, weight in HEXTECH_SPECS if item not in player["xixi_hextech"])
     if not pool:
         return {"available": False, "reason": "empty", "wheel": ()}
+    acquisition_round = int(
+        round_number if version >= 20 and round_number is not None else player["turn"].get("round", 0)
+    )
+    if version >= 20 and player.get("xixi_hextech_acquired_round") == acquisition_round:
+        fact = {
+            "available": False,
+            "reason": "round-cap",
+            "round": acquisition_round,
+            "key": key,
+            "blocked_by": deepcopy(player["xixi_hextech_acquisition"]),
+        }
+        audit = player["turn"].setdefault("xixi_hextech_blocked", [])
+        if fact not in audit:
+            audit.append(deepcopy(fact))
+        return fact
     selected, roll = choose(seed, key, pool, version=version)
     if selected not in dict(pool):
         raise ValueError("海克斯抽签返回池外结果")
@@ -228,13 +294,17 @@ def gain_hextech(player, seed, key, *, choose, version=19):
         "wheel": pool,
         "count": len(player["xixi_hextech"]),
     }
+    if version >= 20:
+        player["xixi_hextech_acquired_round"] = acquisition_round
+        player["xixi_hextech_acquisition"] = {"round": acquisition_round, "key": key, "hextech": selected}
+        fact["round"] = acquisition_round
     if selected == "mind-over-matter":
         player["xixi_shield"] = True
     elif selected == "goliath":
         # 起点仅记本轮当前有效事件的标识，后续共同结算从这些事件之后开始累计。
         player["xixi_goliath_gain"] = Fraction(0)
         player["xixi_goliath_acquired"] = {
-            "round": int(player["turn"].get("round", 0)),
+            "round": acquisition_round,
             "ordinal": int(player["turn"].get("draws", 0)),
         }
         player["turn"]["xixi_goliath_acquired_this_turn"] = True
@@ -260,9 +330,12 @@ def begin_round(player, round_number, seed="", *, choose=None, version=19):
     for queued in player["xixi_hextech_queue"]:
         if queued["due"] <= round_number and choose is not None:
             result = gain_hextech(
-                player, seed, f"{round_number}:xixi:delayed:{queued['token']}", choose=choose, version=version
+                player, seed, f"{round_number}:xixi:delayed:{queued['token']}",
+                choose=choose, version=version, round_number=round_number
             )
             records.append({"token": queued["token"], "due": queued["due"], "result": result})
+            if version >= 20 and result.get("reason") == "round-cap":
+                pending.append(queued)
             if result.get("hextech") == "goliath":
                 # 延迟抽取在开轮时兑现；这一轮所有敌方有效收益都在取得之后。
                 player["turn"]["xixi_goliath_acquired_this_turn"] = False
@@ -281,14 +354,17 @@ def domain_hit(player, event, round_number, seed, *, choose, version=19):
     if event.get("xixi_domain_followup_done"):
         return {}
     event["xixi_domain_followup_done"] = True
-    player["next_action_bonus"] = int(player.get("next_action_bonus", 0)) + 1
+    granted = _grant_next_action(player, round_number, version)
     fact = {
         "ignore_count": 2,
-        "next_action_bonus": 1,
+        "next_action_bonus": granted,
         "hextech": gain_hextech(
-            player, seed, f"{round_number}:xixi:domain:{event['ordinal']}", choose=choose, version=version
+            player, seed, f"{round_number}:xixi:domain:{event['ordinal']}", choose=choose, version=version,
+            round_number=round_number
         ),
     }
+    if version >= 20 and not granted:
+        fact["next_action_reason"] = "round-cap"
     event["xixi_domain_hit"] = deepcopy(fact)
     return fact
 
@@ -300,7 +376,7 @@ def core_hextech(player, round_number, seed, *, choose, version=19):
     cached = player["xixi_core_hextech_results"].get(key)
     if cached is not None:
         return {**deepcopy(cached), "replayed": True}
-    fact = gain_hextech(player, seed, key, choose=choose, version=version)
+    fact = gain_hextech(player, seed, key, choose=choose, version=version, round_number=round_number)
     player["xixi_core_hextech_results"][key] = deepcopy(fact)
     return fact
 
@@ -353,7 +429,7 @@ def prepare_interactions(state, domain, cancelled, protected, seed, *, choose, r
     records = []
     for side, player in enumerate(sides):
         if native(player):
-            records.extend({"side": side, **r} for r in finalize_turn(player))
+            records.extend({"side": side, **r} for r in finalize_turn(player, version=state["version"]))
     # 先冻结所有候选序号，再取消：双方的无视不相互删去候选。
     candidates = [[e for e in events if not e.get("effects_disabled")] for events in snapshots]
     for side, player in enumerate(sides):
@@ -398,7 +474,8 @@ def prepare_interactions(state, domain, cancelled, protected, seed, *, choose, r
         own_reality = bool(player["turn"].get("xixi_reality"))
         enemy = sides[1 - side]
         enemy_reality = bool(enemy["turn"].get("xixi_reality"))
-        factor = (Fraction(13, 10) if own_reality else 1) * (Fraction(7, 10) if enemy_reality else 1)
+        enemy_factor = Fraction(7, 10)
+        factor = (Fraction(13, 10) if own_reality else 1) * (enemy_factor if enemy_reality else 1)
         if enemy["turn"].get("xixi_hourglass"):
             factor = Fraction(0)
         turn = player["turn"]

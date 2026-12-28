@@ -72,6 +72,7 @@ def test_blank_domain_now_consumes_humidity_without_legacy_reconstruction(monkey
     state = state_for()
     for side in state["sides"]:
         side["turn"].update(raw=1, effective=1, pending=1, done=False)
+    state["sides"][0]["miumiu_humidity"] = 2
     move = MIUMIU_MOVES[-1]
     event = battle.apply_move(state["sides"][0], move, side=0)
     event.update(side=0, fighter_id="miumiu", round=1)
@@ -125,6 +126,7 @@ async def test_humidity_service_receipts_are_atomic_and_replayable(world, monkey
     match = await world.match()
     state = battle.loads(match["state_json"])
     state["sides"][0]["snapshot"].update(fighter_id="miumiu", name="空白缪缪流形猪")
+    state["sides"][0]["miumiu_humidity"] = 2
     state["round_origin"] = deepcopy(state["sides"])
     async with world.db.transaction() as session:
         await session.execute(
@@ -169,5 +171,5 @@ async def test_every_registered_wheel_is_queryable_with_public_miumiu_descriptio
     preview = await world.send("轮盘 空白缪缪流形猪")
     assert "流形与润化招式盘" in preview.view.text()
     assert "25%" in preview.view.text() and "无上限" in preview.view.text()
-    assert "润化" in preview.view.text() and "最终结算点数" in preview.view.text()
+    assert "润化" in preview.view.text() and "每层敌最终权重-10" in preview.view.text()
     assert "力竭保护" not in preview.view.text() and "回合重构" not in preview.view.text()

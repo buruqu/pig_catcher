@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,15 +13,28 @@ from pig_catcher.commands.context import extract_command_identity
 from pig_catcher.domain.achievements import ACHIEVEMENT_DEFINITIONS
 from pig_catcher.domain.models import CommandReceipt, ReceiptSendStatus
 from pig_catcher.infrastructure.repositories import AchievementRepository
+from pig_catcher.services.achievements import AchievementService
 from pig_catcher.version import RULESET_VERSION, SCHEMA_VERSION
 
 from .helpers import build_message, create_test_plugin
 from .test_plugin import _command_kwargs, _install_test_pig
 
 
+def test_mirror_recipient_names_cannot_trigger_food_achievements() -> None:
+    service = AchievementService(None)
+    receipt = SimpleNamespace(result_type="pig", command_name="pig-catcher.catch")
+    payload = {"effect_summaries": ["流形水镜冻：为珍猪奶茶小马猪蒙布朗复制了一只猪。"]}
+    flags, additions, _ = service._event_signals(receipt, payload, {})
+    assert not flags.get("pearl_effect_used") and not flags.get("xiaoma_effect_used")
+    assert "pearl_copy_results" not in additions
+    payload["effect_summaries"].append("珍猪奶茶：触发效果")
+    flags, _, _ = service._event_signals(receipt, payload, {"effect_source_names": {"小马猪蒙布朗"}})
+    assert flags["pearl_effect_used"] and flags["xiaoma_effect_used"]
+
+
 def test_v2_registry_contains_the_frozen_first_season_shape() -> None:
     ids = [item.achievement_id for item in ACHIEVEMENT_DEFINITIONS]
-    assert len(ids) == len(set(ids)) == 131
+    assert len(ids) == len(set(ids)) == 143
     categories = Counter(item.category for item in ACHIEVEMENT_DEFINITIONS)
     assert (
         sum(
@@ -40,8 +54,11 @@ def test_v2_registry_contains_the_frozen_first_season_shape() -> None:
     assert categories["联动印章"] == 11
     assert categories["隐藏彩蛋"] == 20
     assert categories["终极收藏"] == 2
-    assert SCHEMA_VERSION == 73
-    assert RULESET_VERSION == 75
+    assert categories["中秋限定"] == 1
+    assert categories["SP乐队"] == 10
+    assert categories["奇镜"] == 2
+    assert SCHEMA_VERSION == 92
+    assert RULESET_VERSION == 99
 
 
 @pytest.mark.asyncio

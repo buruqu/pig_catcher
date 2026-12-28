@@ -59,7 +59,10 @@ class ReceiptRepository:
                 request_fingerprint, result_type, result_object_id, result_json,
                 text_summary, catch_quota_cost, send_status, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
+            WHERE ? IS NULL OR EXISTS (
+                SELECT 1 FROM players WHERE player_id = ? AND scope_id = ?
+            )
             ON CONFLICT(idempotency_key) DO NOTHING
             """,
             (
@@ -76,6 +79,9 @@ class ReceiptRepository:
                 catch_quota_cost,
                 now,
                 now,
+                player_id,
+                player_id,
+                scope_id,
             ),
         )
         row = await session.fetch_one(
@@ -83,10 +89,10 @@ class ReceiptRepository:
             (idempotency_key,),
         )
         if row is None:
-            raise ReceiptConflictError("幂等收据写入后无法读取。")
+            raise ReceiptConflictError("幂等收据未写入，请核对玩家和群范围。")
         receipt = _receipt_from_row(row)
-        if receipt.scope_id != scope_id or receipt.command_name != command_name:
-            raise ReceiptConflictError("同一幂等键已经被其他范围或命令占用。")
+        if receipt.scope_id != scope_id or receipt.player_id != player_id or receipt.command_name != command_name:
+            raise ReceiptConflictError("同一幂等键已经被其他范围、玩家或命令占用。")
         if receipt.request_fingerprint != request_fingerprint:
             raise ReceiptConflictError("同一消息 ID 对应了不同的业务参数。")
         return ReceiptReservation(receipt=receipt, created=cursor.rowcount == 1)
@@ -97,6 +103,31 @@ class ReceiptRepository:
             (idempotency_key,),
         )
         return _receipt_from_row(row) if row is not None else None
+
+    async def pending_notices(
+        self, session: DatabaseSession, *, command: str, scheduled: bool = False
+    ) -> list[tuple[str, CommandReceipt]]:
+        """同一快照取回群级公告和可投递的本群聊天流，避免逐条再查询。"""
+
+        # 群公告没有归属玩家，显式约束后可用已有的 (player_id, command_name, created_at) 索引。
+        campaign = (
+            "JOIN scheduled_reward_scopes g ON g.receipt_id=r.receipt_id "
+            "AND g.scope_id=r.scope_id AND g.campaign_id=r.result_object_id"
+            if scheduled else ""
+        )
+        order = "r.scope_id,r.created_at" if scheduled else "r.created_at,r.scope_id"
+        rows = await session.fetch_all(
+            f"""
+            SELECT r.*, s.stream_id FROM command_receipts r
+            JOIN scopes s ON s.scope_id=r.scope_id
+            {campaign}
+            WHERE r.player_id IS NULL AND r.command_name=? AND r.send_status='pending'
+              AND s.enabled=1 AND s.stream_id<>''
+            ORDER BY {order}
+            """,
+            (command,),
+        )
+        return [(str(row["stream_id"]), _receipt_from_row(row)) for row in rows]
 
     async def claim_send(self, session: DatabaseSession, *, receipt_id: str, now: str) -> bool:
         cursor = await session.execute(

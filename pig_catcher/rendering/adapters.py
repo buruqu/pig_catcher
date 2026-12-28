@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 from ..domain.achievements import TIER_LABELS, AchievementReward
+from ..domain.birthdays import BIRTHDAY_FOODS
+from ..domain.collectible_food import (
+    ADMIN_FOOD_PREFIX,
+    ALICE_IMAGE,
+    BIRTHDAY_IMAGES,
+    COLLECTIBLE_PREFIX,
+    split_birthday_name,
+)
 from ..domain.economy import (
     adjusted_cooking_weights,
     cookware_higher_rarity_multiplier,
 )
+from ..domain.effect_display import display_effects, probability_effects
 from ..domain.errors import RenderError
 from ..domain.food_effects import (
     GROUP_COIN_TRIBUTE,
@@ -21,8 +31,11 @@ from ..domain.food_effects import (
     effect_summary,
 )
 from ..domain.gameplay import level_progress, size_label, weight_label
+from ..domain.mirror_outfits import MIRROR_SETS
+from ..domain.mirrors import ALICE_DISH, ALICE_FOOD_ID, MIRRORS
 from ..domain.rules import catch_weights, cooking_weights
 from ..domain.social import TRADE_STATUS_LABELS
+from ..domain.sp_bands import SP_BY_NAME
 from ..domain.special_content import (
     GOJO_PIG_TEMPLATE_ID,
     TECHNIQUE_DISPLAY_NAMES,
@@ -54,10 +67,13 @@ from ..services.gameplay import (
     ItemActionResult,
     PigView,
     PlayerProfile,
+    ProfileExhibit,
     RecordsPage,
     TechniqueActivationResult,
     TechniqueFoodView,
 )
+from ..services.mirror_catch import mirror_art
+from ..services.pig_guide import GuideResult
 from ..services.quota import CatchQuotaResetResult
 from ..services.social import (
     GiftResult,
@@ -105,6 +121,7 @@ from .models import (
     RankingViewModel,
     RecordItemViewModel,
     RecordsViewModel,
+    ShowcaseReceiptItem,
     StoreConsumableProbabilityRowViewModel,
     StoreProbabilityRowViewModel,
     StoreProductViewModel,
@@ -115,6 +132,8 @@ from .models import (
     WeeklyCompetitionRowViewModel,
     WeeklyCompetitionViewModel,
 )
+from .pig_shadows import silhouette
+from .sp_stage import dessert_band, pig_poster, stage_asset
 
 _BEIJING_TIMEZONE = timezone(timedelta(hours=8), "Asia/Shanghai")
 
@@ -226,8 +245,20 @@ def pig_card_view(
             command_name, variant_names = variants[pig.display_name]
             selector = f" {pig.short_code}" if pig.short_code else ""
             tutorial_text = f"输入 /切换 {command_name}{selector} 可在{variant_names}之间切换"
+    if catch and catch.sp_draw and not catch.sp_draw["won"]:
+        from ..services.sp_catch import sp_summary
+
+        tutorial_text = " · ".join(filter(None, (sp_summary(catch.sp_draw), tutorial_text)))
+    if catch and catch.alice_dessert:
+        dish = catch.alice_dessert
+        gift = f"随猪赠送 · 藏品美食 {dish['name']}#{dish['short_code']}　享用后保留藏品"
+        tutorial_text = " · ".join(filter(None, (gift, tutorial_text)))
     return PigCardViewModel(
         mode_label=mode_label,
+        sp_band=pig.sp_band,
+        edition_code=pig.edition_code,
+        mirror_series=pig.edition_series if pig.edition_series.startswith("mirror:") else "",
+        is_favorite=pig.is_favorite,
         display_name=pig.display_name,
         activity_label=pig.activity_label,
         display_tags=pig.display_tags if pig.media_visible else (),
@@ -276,8 +307,8 @@ def pig_card_view(
         giant_sighting=(catch.giant_sighting if catch is not None else pig.is_giant_sighting),
         size_label=size_label(pig.size_percentile),
         weight_label=weight_label(pig.weight_percentile),
-        effect_summaries=(catch.effect_summaries if catch is not None else ()),
-        excluded_summaries=(catch.excluded_summaries if catch is not None else ()),
+        effect_summaries=(display_effects(catch.effect_summaries) if catch is not None else ()),
+        excluded_summaries=(display_effects(catch.excluded_summaries) if catch is not None else ()),
         tutorial_text=tutorial_text,
         probability_line=(_probability_line(catch.weights) if catch is not None else ""),
         probability_sources=(
@@ -286,14 +317,17 @@ def pig_card_view(
                 feed_level=catch.feed_level,
                 cookware_level=None,
                 item_name=catch.item_name,
-                effect_count=len(catch.effect_summaries),
+                effect_count=len(probability_effects(catch.effect_summaries)),
                 exclusive_effect_active=catch.exclusive_effect_active,
                 growth_modifiers_excluded=catch.growth_modifiers_excluded,
             )
             if catch is not None
             else ""
         ),
-        achievement_firework=(catch is not None and any("成就礼花券" in summary for summary in catch.effect_summaries)),
+        achievement_firework=(
+            catch is not None
+            and any("成就礼花券" in summary for summary in probability_effects(catch.effect_summaries))
+        ),
     )
 
 
@@ -330,6 +364,7 @@ def profile_view(profile: PlayerProfile) -> ProfileViewModel:
         armed_cooking_item_quantity=profile.armed_cooking_item_quantity,
         collections=tuple(_collection_view(item) for item in profile.collections),
         showcase_pig=profile.showcase_pig,
+        showcase_pig_edition=profile.showcase_pig_edition,
         showcase_food=profile.showcase_food,
         level_catch_base_high_percent=profile.level_catch_base_high_percent,
         level_catch_adjusted_high_percent=(profile.level_catch_adjusted_high_percent),
@@ -345,6 +380,9 @@ def profile_view(profile: PlayerProfile) -> ProfileViewModel:
         veteran_next_tier_level=profile.veteran_next_tier_level,
         veteran_next_tier_coin_reward=profile.veteran_next_tier_coin_reward,
         feast_status=profile.feast_status,
+        next_refresh=profile.next_refresh,
+        quota_notes=profile.quota_notes,
+        mirror_weather=profile.mirror_weather,
     )
 
 
@@ -363,6 +401,7 @@ def inventory_view(page: InventoryPage) -> InventoryViewModel:
                 key=pig.pig_instance_id,
                 display_name=pig.display_name,
                 short_code=pig.short_code,
+                edition_code=pig.edition_code,
                 rarity=pig.rarity,
                 size_value=pig.size_value,
                 weight_value=pig.weight_value,
@@ -412,6 +451,8 @@ def catalog_view(page: CatalogPage) -> CatalogViewModel:
                 collection_name=entry.collection_name,
                 character_name=entry.character_name,
                 display_tags=entry.display_tags if entry.discovered else (),
+                is_public=entry.is_public and entry.collection_id != "sp",
+                shadow_url=silhouette(entry),
                 media_visible=entry.discovered,
                 is_animated=entry.is_animated,
                 image_fit=entry.image_fit,
@@ -420,6 +461,27 @@ def catalog_view(page: CatalogPage) -> CatalogViewModel:
         ),
         collections=tuple(_collection_view(item) for item in page.collections),
     )
+
+
+def pig_guide_view(guide: GuideResult, data_dir: Path) -> tuple[CatalogViewModel, dict[str, Path]]:
+    """普通与 SP 可共用模板编号，按条目单独取已解锁立绘。"""
+    base = catalog_view(guide.page)
+    items = []
+    paths = {}
+    for index, (entry, tile, source) in enumerate(
+        zip(guide.page.entries, base.items, guide.sources, strict=True)
+    ):
+        key = f"guide-{index}"
+        if entry.discovered:
+            media = catalog_media_paths(data_dir, replace(guide.page, entries=(entry,)))
+            if entry.template_id in media:
+                paths[key] = media[entry.template_id]
+        items.append(replace(
+            tile, key=key, is_public=entry.is_public, guide_label=source.label, guide_condition=source.condition,
+            guide_action=source.action, guide_tip=source.tip,
+        ))
+    heading = guide.heading + (f" · {guide.next_page}" if guide.next_page else "")
+    return replace(base, items=tuple(items), guide_mode=True, page_label=heading), paths
 
 
 def records_view(page: RecordsPage) -> RecordsViewModel:
@@ -538,8 +600,17 @@ def food_card_view(
         bonus_selector = "、".join(item.selector for item in cooking.foods[1:])
     progress = level_progress(cooking.total_experience) if cooking is not None else None
     return FoodCardViewModel(
-        mode_label=mode_label,
-        display_name=food.display_name,
+        mode_label="藏品美食 · 已使用" if food.is_collectible else mode_label,
+        is_collectible=food.is_collectible,
+        is_collectible_food=food.is_collectible_food,
+        alice_dish=food.template_id == ALICE_FOOD_ID,
+        birthday_dish=food.is_birthday,
+        admin_gift=food.admin_gift,
+        sp_band=(
+            dessert_band(food.display_name, food.rarity, food.template_id) if food.media_visible else ""
+        ),
+        is_favorite=food.is_favorite,
+        display_name=food.display_label,
         owner_display_name=food.owner_display_name,
         rarity=food.rarity,
         rarity_name=food.rarity_name,
@@ -550,7 +621,9 @@ def food_card_view(
         official_value=food.official_value,
         acquired_at=_display_time(food.acquired_at),
         source_selector=food.source_selector,
-        effect_summary=effect_summary(food.effect_id, food.effect_params),
+        effect_summary=(
+            "已使用 · 只供展示" if food.is_collectible else effect_summary(food.effect_id, food.effect_params)
+        ),
         image_fit=food.image_fit,
         media_visible=food.media_visible,
         is_animated=food.is_animated,
@@ -572,11 +645,11 @@ def food_card_view(
         bonus_selector=bonus_selector,
         bonus_label=("大份餐盒 / 美食加餐" if cooking and cooking.bonus_serving else "彩彩慕斯加餐"),
         probability_summary=(cooking.probability_summary if cooking is not None else ""),
-        effect_summaries=(cooking.effect_summaries if cooking is not None else ()),
+        effect_summaries=(display_effects(cooking.effect_summaries, cooking=True) if cooking is not None else ()),
         achievement_firework=(
             cooking is not None and any("成就礼花券" in summary for summary in cooking.effect_summaries)
         ),
-        excluded_summaries=(cooking.excluded_summaries if cooking is not None else ()),
+        excluded_summaries=(display_effects(cooking.excluded_summaries, cooking=True) if cooking is not None else ()),
         probability_line=(_probability_line(cooking.weights) if cooking is not None else ""),
         probability_sources=(
             _probability_sources(
@@ -584,7 +657,7 @@ def food_card_view(
                 feed_level=None,
                 cookware_level=(cooking.cookware_level if cooking is not None else None),
                 item_name=cooking.item_name if cooking is not None else "",
-                effect_count=(len(cooking.effect_summaries) if cooking is not None else 0),
+                effect_count=(len(probability_effects(cooking.effect_summaries)) if cooking is not None else 0),
                 exclusive_effect_active=(cooking.exclusive_effect_active if cooking is not None else False),
             )
             if cooking is not None
@@ -598,6 +671,7 @@ def food_inventory_view(page: FoodInventoryPage) -> FoodInventoryViewModel:
 
     return FoodInventoryViewModel(
         display_name=page.display_name,
+        collectibles_only=page.collectibles_only,
         page=page.page,
         page_count=page.page_count,
         total_count=page.total_count,
@@ -606,7 +680,14 @@ def food_inventory_view(page: FoodInventoryPage) -> FoodInventoryViewModel:
         items=tuple(
             FoodInventoryItemViewModel(
                 key=food.food_instance_id,
-                display_name=food.display_name,
+                is_collectible=food.is_collectible,
+                is_collectible_food=food.is_collectible_food,
+                birthday_dish=food.is_birthday,
+                admin_gift=food.admin_gift,
+                sp_band=(
+                    dessert_band(food.display_name, food.rarity, food.template_id) if food.media_visible else ""
+                ),
+                display_name=food.display_label,
                 short_code=food.short_code,
                 rarity=food.rarity,
                 portion_weight=food.portion_weight,
@@ -900,15 +981,17 @@ def eat_receipt_view(result: EatResult) -> EconomyReceiptViewModel:
                 f"{levels} · +{result.veteran_coin_reward:,} 猪币",
             )
         )
-    if result.effect.granted_uses > 1:
+    if result.effect.granted_uses > 1 and not result.food.is_birthday:
         rows.append(
             EconomyReceiptRowViewModel(
                 "效果可用次数",
                 f"{result.effect.granted_uses} 次",
             )
         )
+    if result.food.is_collectible_food:
+        rows.append(EconomyReceiptRowViewModel("藏品美食", "已留存 · /美食背包 藏品"))
     return EconomyReceiptViewModel(
-        eyebrow="美食品鉴 · 成功后消耗一份",
+        eyebrow="美食品鉴 · 已留作藏品" if result.food.is_collectible_food else "美食品鉴 · 成功后消耗一份",
         title="开饭啦",
         badge_label="当前猪币",
         badge_value=str(result.coin_balance),
@@ -1649,6 +1732,13 @@ def showcase_receipt_view(result: ShowcaseResult) -> EconomyReceiptViewModel:
             ),
         ),
         note="排行榜会优先展示该资产；取消后自动回退到当前持有的高价值资产。",
+        showcase=ShowcaseReceiptItem(
+            kind=result.asset_kind.value,
+            name=result.asset.display_name,
+            code=result.asset.display_code,
+            is_edition=bool(result.asset.edition_code),
+            stars="★" * result.asset.rarity,
+        ) if result.asset and not result.cleared else None,
     )
 
 
@@ -1666,7 +1756,7 @@ def trade_list_view(page: TradePage) -> TradeListViewModel:
                 trade_id=entry.trade_id,
                 status_label=entry.status_label,
                 asset_name=entry.asset.display_name,
-                asset_code=entry.asset.short_code,
+                asset_code=entry.asset.display_code,
                 rarity=entry.asset.rarity,
                 price=entry.price,
                 sender_name=entry.sender_display_name,
@@ -1733,6 +1823,15 @@ def ranking_view(page: RankingPage) -> RankingViewModel:
 def media_path(data_dir: Path, relative_path: str) -> Path:
     """Resolve a persisted media path without allowing data-dir escape."""
 
+    if relative_path == ALICE_IMAGE or relative_path in BIRTHDAY_IMAGES:
+        path = Path(__file__).resolve().parent / relative_path
+        if path.resolve() != path:
+            raise RenderError("专属甜品路径不正确。")
+        return path
+    if relative_path in {f"mirror_art/{key}.png" for key in MIRRORS}:
+        poster = mirror_art("pig-mirror-" + Path(relative_path).stem)
+        if poster:
+            return poster
     root = Path(data_dir).resolve()
     normalized = Path(str(relative_path or ""))
     candidate = (root / normalized).resolve()
@@ -1746,27 +1845,107 @@ def pig_media_path(data_dir: Path, pig: PigView) -> Path | None:
 
     if not pig.media_visible:
         return None
-    return media_path(data_dir, pig.image_relpath)
+    if pig.edition_series.startswith("mirror:"):
+        return mirror_art(pig.template_id)
+    return stage_asset(pig.sp_band, "pig.png") or media_path(data_dir, pig.image_relpath)
 
 
-def food_media_path(data_dir: Path, food: FoodView) -> Path | None:
+def food_media_path(data_dir: Path, food: FoodView | TechniqueFoodView) -> Path | None:
     """Resolve one visible food's source media."""
 
     if not food.media_visible:
         return None
-    return media_path(data_dir, food.image_relpath)
+    spec = BIRTHDAY_FOODS.get(getattr(food, "template_id", ""))
+    if spec:
+        if (
+            food.display_name != spec.food_name or food.rarity != 6
+            or food.image_relpath != f"birthday_art/{spec.identity}.png"
+        ):
+            return None
+        return media_path(data_dir, food.image_relpath)
+    if food.image_relpath.startswith("birthday_art/"):
+        return None
+    band = dessert_band(food.display_name, food.rarity, getattr(food, "template_id", ""))
+    return stage_asset(band, "dish.png") or media_path(data_dir, food.image_relpath)
+
+
+def _exhibit_path(data_dir: Path, kind: str, item: ProfileExhibit) -> Path | None:
+    if kind == "pig":
+        if item.template_id.startswith("pig-mirror-"):
+            spec = MIRRORS.get(item.template_id.removeprefix("pig-mirror-"))
+            if not spec or item.rarity != 6 or item.name != spec.name:
+                return None
+            path = mirror_art(item.template_id)
+            return path if path and path.resolve() == path.absolute() else None
+        if item.rarity == 6 and item.name in SP_BY_NAME:
+            return pig_poster(item.name, item.rarity, item.template_id)
+    elif spec := BIRTHDAY_FOODS.get(item.template_id):
+        name = item.name.removeprefix(COLLECTIBLE_PREFIX)
+        manager = name.startswith(ADMIN_FOOD_PREFIX)
+        label = name.removeprefix(ADMIN_FOOD_PREFIX)
+        name, year = split_birthday_name(label)
+        if (
+            name == spec.food_name and (label == spec.cake_name or year or manager) and item.rarity == 6
+            and item.image_relpath == f"birthday_art/{spec.identity}.png"
+        ):
+            return media_path(data_dir, item.image_relpath)
+        return None
+    elif item.template_id == ALICE_FOOD_ID:
+        if (
+            item.rarity == 6
+            and item.name.removeprefix(COLLECTIBLE_PREFIX).removeprefix(ADMIN_FOOD_PREFIX) == ALICE_DISH
+            and item.image_relpath == ALICE_IMAGE
+        ):
+            return media_path(data_dir, ALICE_IMAGE)
+        return None
+    elif item.template_id.startswith("food-sp-"):
+        name = item.name.removeprefix(COLLECTIBLE_PREFIX).removeprefix(ADMIN_FOOD_PREFIX)
+        return stage_asset(dessert_band(name, item.rarity, item.template_id), "dish.png")
+    # 内置图只按登记身份选择，普通素材不允许借相对路径引用包内图。
+    if not item.image_relpath or item.image_relpath.startswith(("mirror_art/", "sp_art/", "birthday_art/")):
+        return None
+    path = media_path(data_dir, item.image_relpath)
+    return path if path == data_dir.resolve() / item.image_relpath else None
+
+
+def exhibit_media_path(data_dir: Path, kind: str, item: ProfileExhibit | None) -> Path | None:
+    """状态卡和设置回执共用路径检查，单格失效时只保留文字。"""
+    if item is None:
+        return None
+    try:
+        path = _exhibit_path(data_dir, kind, item)
+        return path if path is not None and path.is_file() else None
+    except (RenderError, OSError, ValueError, RuntimeError):
+        return None
+
+
+def profile_media_paths(data_dir: Path, profile: PlayerProfile) -> dict[str, Path]:
+    """逐格检查路径；授权在读取展示位与当前归属的同一条查询中校验。"""
+    paths = {}
+    for kind, item in (("pig", profile.pig_exhibit), ("food", profile.food_exhibit)):
+        path = exhibit_media_path(data_dir, kind, item)
+        if path is not None:
+            paths[kind] = path
+    return paths
 
 
 def inventory_media_paths(data_dir: Path, page: InventoryPage) -> dict[str, Path]:
     """Resolve visible inventory media; GIFs are previewed by the renderer."""
 
-    return {pig.pig_instance_id: media_path(data_dir, pig.image_relpath) for pig in page.pigs if pig.media_visible}
+    return {pig.pig_instance_id: path for pig in page.pigs if (path := pig_media_path(data_dir, pig))}
 
 
 def catalog_media_paths(data_dir: Path, page: CatalogPage) -> dict[str, Path]:
     """Resolve discovered catalog media, including animated sources."""
 
-    return {entry.template_id: media_path(data_dir, entry.image_relpath) for entry in page.entries if entry.discovered}
+    return {
+        entry.template_id: (
+            mirror_art(entry.template_id) if entry.template_id.startswith("pig-mirror-") else
+            pig_poster(entry.display_name, entry.rarity, entry.template_id)
+            or media_path(data_dir, entry.image_relpath)
+        )
+        for entry in page.entries if entry.discovered
+    }
 
 
 def food_inventory_media_paths(
@@ -1775,9 +1954,7 @@ def food_inventory_media_paths(
 ) -> dict[str, Path]:
     """Resolve visible food inventory media, including animated sources."""
 
-    return {
-        food.food_instance_id: media_path(data_dir, food.image_relpath) for food in page.foods if food.media_visible
-    }
+    return {food.food_instance_id: path for food in page.foods if (path := food_media_path(data_dir, food))}
 
 
 def food_catalog_media_paths(
@@ -1786,7 +1963,13 @@ def food_catalog_media_paths(
 ) -> dict[str, Path]:
     """Resolve discovered food catalog media, including animated sources."""
 
-    return {entry.template_id: media_path(data_dir, entry.image_relpath) for entry in page.entries if entry.discovered}
+    return {
+        entry.template_id: (
+            stage_asset(dessert_band(entry.display_name, entry.rarity, entry.template_id), "dish.png")
+            or media_path(data_dir, entry.image_relpath)
+        )
+        for entry in page.entries if entry.discovered
+    }
 
 
 def ranking_media_paths(
@@ -1800,7 +1983,16 @@ def ranking_media_paths(
         showcase = _ranking_showcase(entry, page.ranking_type)
         if showcase is None or not showcase.media_visible:
             continue
-        result[entry.player_id] = media_path(data_dir, showcase.image_relpath)
+        result[entry.player_id] = (
+            pig_poster(showcase.display_name, showcase.rarity)
+            or stage_asset(
+                dessert_band(
+                    showcase.display_name.removeprefix(COLLECTIBLE_PREFIX).removeprefix(ADMIN_FOOD_PREFIX),
+                    showcase.rarity,
+                ), "dish.png",
+            )
+            or media_path(data_dir, showcase.image_relpath)
+        )
     return result
 
 
@@ -1818,9 +2010,8 @@ def daily_giants_media_paths(
         for entry in entries:
             if not entry.media_visible:
                 continue
-            paths[f"{metric}:{entry.pig_instance_id}"] = media_path(
-                data_dir,
-                entry.image_relpath,
+            paths[f"{metric}:{entry.pig_instance_id}"] = (
+                pig_poster(entry.display_name, entry.rarity) or media_path(data_dir, entry.image_relpath)
             )
     return paths
 
@@ -1856,6 +2047,7 @@ def achievement_row_view(entry: object) -> AchievementRowViewModel:
         reward_text="解锁后揭晓" if entry.hidden and not entry.unlocked else _achievement_reward_text(entry.rewards),
         unlocked_at=entry.unlocked_at,
         cosmetics=cosmetic_cards(entry.rewards, revealed=not entry.hidden or entry.unlocked),
+        next_step=getattr(entry, "next_step", ""),
     )
 
 
@@ -1880,8 +2072,12 @@ def achievement_overview_view(result: object) -> AchievementOverviewViewModel:
         next_milestone_text=(f"{result.next_milestone} 点" if result.next_milestone else "已完成全部里程碑"),
         reward_inventory_text=reward_text,
         recent=tuple(achievement_row_view(entry) for entry in result.recent),
+        sp_unlocked_count=getattr(result, "sp_unlocked_count", 0),
+        sp_total_count=getattr(result, "sp_total_count", 0),
+        mirror_unlocked_count=getattr(result, "mirror_unlocked_count", 0),
         achievement_title=result.equipped_title_id,
         achievement_frame=result.equipped_frame_id,
+        theme_mode=getattr(result, "theme_mode", "stage"),
         achievement_badges=result.badge_ids,
         achievement_badge_capacity=result.badge_capacity,
     )
@@ -1904,6 +2100,8 @@ def achievement_unlock_view(display_name: str, unlocks: Sequence[object]) -> Ach
 
     rows = []
     for unlock in unlocks[:UNLOCK_SUMMARY_LIMIT]:
+        series, _, key = unlock.achievement_id.partition("-")
+        outfit = MIRROR_SETS.get(key) if series == "mirror" else None
         rows.append(
             AchievementRowViewModel(
                 achievement_id=unlock.achievement_id,
@@ -1912,13 +2110,26 @@ def achievement_unlock_view(display_name: str, unlocks: Sequence[object]) -> Ach
                 tier_label=TIER_LABELS[unlock.tier],
                 unlocked=True,
                 hidden=False,
-                description="成就条件已经完成，奖励已原子结算。",
+                description=(
+                    "称号、名牌和边框已收藏，佩戴边框时点亮主题背景。"
+                    if unlock.achievement_id.startswith("sp-") else
+                    f"{outfit.theme}套装已收藏，原搭配不变。佩戴后可用 /主题背景 切换。"
+                    if outfit
+                    else "奖励已到账。"
+                ),
                 progress=1,
                 target=1,
                 points=unlock.points,
                 reward_text=_achievement_reward_text(unlock.rewards),
                 unlocked_at=unlock.unlocked_at,
                 cosmetics=cosmetic_cards(unlock.rewards),
+                next_step=(
+                    f"/佩戴成就 {outfit.pig}"
+                    if outfit else
+                    f"/佩戴成就 {unlock.name}"
+                    if any(reward.reward_type in {"title", "frame", "badge"} for reward in unlock.rewards)
+                    else "/猪猪成就 指引"
+                ),
             )
         )
     return AchievementUnlockViewModel(

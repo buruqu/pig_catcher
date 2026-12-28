@@ -6,11 +6,15 @@
 .ach-stat span,.ach-row span{display:block;color:#896f79;font-size:15px}.ach-stat strong{display:block;margin-top:6px;font-size:26px}
 .ach-progress{height:14px;background:#f6e7ed;border-radius:8px;overflow:hidden;margin:22px 0}
 .ach-progress i{display:block;height:100%;background:linear-gradient(90deg,#e85d94,#f0a4c1)}
+.game-sheet:has(>.cosmetic-stage[data-stage-set="mirror-alice"]) .ach-section {
+  background:#f6fbffef;border:1px solid #a7e9ff;border-radius:15px;padding:1px 20px 16px
+}
 .ach-section{margin-top:26px}.ach-section h2{font-size:24px}.ach-list{display:grid;gap:10px}
 .ach-row{display:grid;grid-template-columns:120px minmax(0,1fr) 150px;align-items:center;gap:10px}
 .ach-row b{font-size:20px}.ach-row em{font-style:normal;text-align:right;color:#b23f70;font-weight:700}
 .ach-prose{line-height:1.8;color:#765d68;overflow-wrap:anywhere}
 </style></head><body>
+{% from 'cosmetic_components.html' import cosmetic_set %}
 <main class="game-sheet" data-pig-catcher-root data-render-ready="true" data-achievement-frame="{{ view.frame_text }}">
 <header class="game-header"><div class="game-header__copy"><p class="game-header__eyebrow">PiG Dream! · 成就总览</p><h1>{{ view.display_name }}</h1></div><div class="game-header__meta"><span>成就点</span><strong>{{ view.points }}</strong></div></header>
 {% include 'achievement_strip.html' %}
@@ -22,13 +26,22 @@
   <div class="ach-stat"><span>徽章展示架</span><strong style="font-size:18px">{{ view.showcase_text }}</strong></div>
 </div>
 <div class="ach-progress"><i style="width:{{ view.completion_percent }}%"></i></div>
+<section class="ach-route">
+  <div><strong>/猪猪成就 指引</strong><span>看看接下来能完成什么</span></div>
+  <div><strong>/猪猪成就 SP乐队</strong><span>{% if view.sp_total_count|default(0) %}限定收藏 {{ view.sp_unlocked_count }}/{{ view.sp_total_count }} · 查套装{% else %}查限定舞台与套装奖励{% endif %}</span></div>
+  <div><strong>/猪猪成就 奇镜</strong><span>奇镜套装 {{ view.mirror_unlocked_count|default(0) }}/{{ mirror_sets|length }}</span></div>
+  <div><strong>/主题背景</strong><span>预览经典和舞台背景</span></div>
+  <div><strong>/猪猪成就 装扮</strong><span>挑一套已解锁的外观</span></div>
+  <div><strong>/成就徽章</strong><span>管理展示位，混搭徽章</span></div>
+</section>
 <div class="ach-section"><h2>最近解锁</h2><div class="ach-list">
 {% for item in view.recent %}
   <div class="ach-row"><span>{{ item.tier_label }}</span><b>{{ item.name }}</b><em>+{{ item.points }} 点</em></div>
-  {% if item.cosmetics %}{% from 'cosmetic_components.html' import cosmetic_preview %}<div class="cosmetic-gallery">{% for art in item.cosmetics %}{{ cosmetic_preview(art) }}{% endfor %}</div>{% endif %}
+  {% if item.cosmetics %}{{ cosmetic_set(item.cosmetics) }}
+  {% if item.next_step|default('') %}<div class="ach-next">{{ item.next_step }}</div>{% endif %}{% endif %}
 {% else %}<div class="empty-state">尚未解锁成就，完成一次抓猪就会开始记录。</div>{% endfor %}
 </div></div>
-<div class="ach-section"><h2>奖励库存</h2><p class="ach-prose">{{ view.reward_inventory_text }}</p><p class="ach-prose">/成就奖励 查看三系统材料与专用券，预览、确认后使用。<br>/成就徽章 查看已拥有的徽章并管理展示位。</p></div>
+<div class="ach-section"><h2>奖励库存</h2><p class="ach-prose">{{ view.reward_inventory_text }}</p><p class="ach-prose">/成就奖励　查看库存和使用方法</p></div>
 </section>
 <footer class="game-footer"><span>/猪猪成就 分类 页码 · /成就详情 名称</span><strong>三章同行 · 原创纪念</strong></footer>
 </main></body></html>

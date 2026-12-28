@@ -17,6 +17,11 @@ from threading import RLock
 from types import MappingProxyType
 from typing import Any
 
+from . import mirror_themes, pixel_quest
+from .concert_art import concert
+from .sp_cosmetics import add_stage_definitions, stage_art
+from .sp_outfits import clear_outfits, outfit_image
+
 _ROOT = Path(__file__).resolve().parent / "assets/ui/cosmetics"
 _ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,79}\Z")
 _COLOR_PATTERN = re.compile(r"#[0-9a-fA-F]{6}\Z")
@@ -34,6 +39,9 @@ def load_cosmetic_definitions() -> dict[str, Any]:
     data = json.loads((_ROOT / "definitions.json").read_text(encoding="utf-8"))
     if data.get("schema_version") != 1:
         raise ValueError("不支持的外观登记表版本")
+    add_stage_definitions(data)
+    pixel_quest.register(data)
+    mirror_themes.register(data)
     themes = data.get("themes", {})
     seen = set()
     for item in data.get("entries", []):
@@ -94,6 +102,13 @@ def clear_cosmetic_cache() -> None:
     global _CACHE_BYTES, _MANIFEST
     with _LOCK:
         _CACHE.clear()
+        stage_art.cache_clear()
+        clear_outfits()
+        concert.cache_clear()
+        pixel_quest.art.cache_clear()
+        pixel_quest.scene.cache_clear()
+        mirror_themes.art.cache_clear()
+        mirror_themes.scene.cache_clear()
         _CACHE_BYTES = 0
         _MANIFEST = None
 
@@ -195,7 +210,24 @@ def cosmetic_detail(
     theme = _DEFINITIONS["themes"][definition["theme"]]
     is_plate = definition["kind"] == "title" or bool(definition.get("rank"))
     image_variant = "png" if variant == "detail" else "compact"
-    data_url = _image(key, image_variant)
+    stage_band = definition.get("stage_band")
+    scene = {}
+    if stage_band:
+        if stage_band in {pixel_quest.KEY, mirror_themes.KEY}:
+            design = pixel_quest if stage_band == pixel_quest.KEY else mirror_themes
+            data_url, frame_url, backdrop = design.art(definition["kind"])
+            if backdrop:
+                scene = design.scene()
+        else:
+            data_url, frame_url, backdrop = stage_art(stage_band, definition["kind"])
+            if backdrop:
+                backdrop = outfit_image(stage_band, "scene") or backdrop
+                scene = concert(stage_band)
+        is_plate = definition["kind"] in {"title", "badge"}
+    else:
+        data_url = _image(key, image_variant)
+        frame_url = _image(key, "border") if definition["kind"] == "frame" else ""
+        backdrop = ""
     return {
         "id": key,
         "name": definition["name"],
@@ -206,7 +238,11 @@ def cosmetic_detail(
         "available": bool(data_url),
         "masked": False,
         "image_data_url": data_url,
-        "frame_data_url": _image(key, "border") if definition["kind"] == "frame" else "",
+        "frame_data_url": frame_url,
+        "stage_data_url": backdrop,
+        "stage_band": stage_band or "",
+        "concert": scene,
+        "stage_achievement": definition.get("stage_achievement", ""),
         "is_plate": is_plate,
         "rank": int(definition.get("rank", 0)),
         "width": 1200 if is_plate else (480 if definition["kind"] == "frame" else 256),

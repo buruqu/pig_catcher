@@ -27,3 +27,14 @@ tools/local/
 *.db
 *.db-shm
 *.db-wal
+
+# 运行配置、账号与验收产物
+/config.toml
+/PRODUCTION_RELEASE_BUILD.json
+.env*
+*.sqlite*
+*.db-journal
+*.pem
+*.key
+*.log
+/asset_library/candidates/

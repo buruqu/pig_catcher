@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from ...domain.admin_grants import GRANT_RESOURCES_BY_ID, GrantResource, validate_grant_quantity
-from ...domain.dispatch import MATERIAL_SCALE
 from ...domain.errors import DomainValidationError
 from ...domain.feature_shop import FEATURE_SHOP_PRODUCTS_BY_ID
 from ...domain.item_bag import COUPONS
@@ -12,7 +11,6 @@ from .achievements import AchievementRepository
 from .battle import BattleRepository
 from .economy import EconomyRepository
 from .item_bag import ItemBagRepository
-from .materials import MaterialRepository
 
 
 class AdminGrantRepository:
@@ -72,18 +70,6 @@ class AdminGrantRepository:
                     (player_id, resource.reward_type, key),
                 )
                 after = int(row[0])
-        elif resource.storage == "material":
-            after = await MaterialRepository().change(
-                session,
-                player_id=player_id,
-                scope_id=scope_id,
-                material_id=key,
-                delta_units=quantity * MATERIAL_SCALE,
-                source_kind="admin-grant",
-                source_id=source_id,
-                entry_key=f"admin:{source_id}:{player_id}:{key}",
-                now=now,
-            )
         elif resource.storage == "feature":
             product = FEATURE_SHOP_PRODUCTS_BY_ID[key]
             # 表名只能来自固定分支；目录和用户输入都不能拼接任意SQL标识符。

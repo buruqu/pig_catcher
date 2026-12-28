@@ -12,18 +12,17 @@ from ...domain.battle_catalog import (
     DAILY_BATTLE_ROLE_LIMIT,
     FIGHTERS_BY_TEMPLATE,
     LOOT_ATTEMPTS,
-    MATERIAL_IDS,
     TOOLS_BY_ID,
     BattleError,
 )
-from ...domain.dispatch import MATERIAL_SCALE, safe_display_name
+from ...domain.dispatch import safe_display_name
 from ...domain.models import CommandIdentity
 from ...domain.selectors import parse_asset_selector
 from ..database import DatabaseSession
 from .achievement_coupons import AchievementCouponRepository
+from .asset_aliases import resolve_owned_selector
 from .dispatch import DispatchRepository, iso_ms, timestamp_ms
 from .economy import EconomyRepository
-from .materials import MaterialRepository
 
 
 def beijing_day(now_ms: int) -> str:
@@ -183,7 +182,9 @@ class BattleRepository:
                     "阿萨姆猪或熠～噜猪；+0即可参战。"
                 )
             return await self.member(session, identity.player_id, profile["pig_instance_id"], available=True)
-        selector = parse_asset_selector(selector_text)
+        selector = await resolve_owned_selector(
+            session, player_id=identity.player_id, selector=parse_asset_selector(selector_text), pig=True,
+        )
         clause = "AND p.short_code=? COLLATE NOCASE" if selector.short_code else "AND p.is_favorite=0"
         params = [identity.player_id, identity.scope.value, selector.name, "".join(selector.name.split())]
         if selector.short_code:
@@ -207,38 +208,81 @@ class BattleRepository:
             (pig_id, player_id, scope_id),
         )
 
-    async def snapshot(self, session: DatabaseSession, player_id: str, scope_id: str, now_ms: int) -> dict:
+    async def candidate(
+        self, session: DatabaseSession, player_id: str, scope_id: str, preferred: str = "", *, form: str | None = None
+    ) -> str:
+        """只从本群空闲、非收藏、可展示的战斗猪中选择；临时参战也须遵守西西猪的手动选形态规则。"""
+        templates = tuple(
+            template for template, fighter in FIGHTERS_BY_TEMPLATE.items()
+            if fighter.fighter_id != "xixi" or form in {None, "xixi-celestial"}
+        )
+        row = await session.fetch_one(
+            f"""SELECT p.pig_instance_id FROM pig_instances p
+            JOIN pig_templates t ON t.template_id=p.template_id
+            LEFT JOIN battle_training b ON b.pig_instance_id=p.pig_instance_id
+            WHERE p.owner_player_id=? AND p.scope_id=? AND p.state='active'
+            AND p.locked_trade_id IS NULL AND p.is_favorite=0
+            AND p.template_id IN ({",".join("?" for _ in templates)})
+            AND NOT EXISTS(SELECT 1 FROM asset_occupancies o WHERE o.pig_instance_id=p.pig_instance_id)
+            AND (t.scope_type='common' OR EXISTS(SELECT 1 FROM scope_pig_templates s
+                WHERE s.scope_id=p.scope_id AND s.template_id=p.template_id
+                AND s.authorized=1 AND s.consent_status='granted'))
+            ORDER BY (p.pig_instance_id=?) DESC,COALESCE(b.level,0) DESC,
+            p.official_value,p.acquired_at,p.pig_instance_id LIMIT 1""",
+            (player_id, scope_id, *templates, preferred or ""),
+        )
+        return row[0] if row else ""
+
+    async def snapshot(
+        self, session: DatabaseSession, player_id: str, scope_id: str, now_ms: int, *, temporary: bool = False
+    ) -> dict:
         row = await session.fetch_one("SELECT * FROM players WHERE player_id=? AND scope_id=?", (player_id, scope_id))
         if not row:
             raise BattleError("只能挑战本群已设置战斗猪的另一位玩家。")
         await DispatchRepository().settle_elapsed(session, player_id, iso_ms(now_ms))
-        profile = await self.profile(session, player_id)
-        if not profile["pig_instance_id"]:
-            raise BattleError(f"{safe_display_name(row['display_name'], row['platform_user_id'])}还没有设置战斗猪。")
-        member = await self.member(session, player_id, profile["pig_instance_id"], available=True)
-        if member["fighter_id"] == "xixi" and profile["battle_form_id"] != "xixi-celestial":
+        profile = await session.fetch_one("SELECT * FROM battle_profiles WHERE player_id=?", (player_id,))
+        if not profile:
+            profile = {"pig_instance_id": None, "tool_id": "", "battle_form_id": "", "revision": 1}
+        name = safe_display_name(row["display_name"], row["platform_user_id"])
+        pig_id = profile["pig_instance_id"]
+        if temporary:
+            pig_id = await self.candidate(session, player_id, scope_id, pig_id, form=profile["battle_form_id"])
+            if not pig_id:
+                raise BattleError(
+                    f"{name}没有可临时参战的空闲非收藏猪。请用 /战斗猪 查看候选，西西猪需先选形态，收藏猪需手动指定。"
+                )
+        elif not pig_id:
+            raise BattleError(f"{name}还没有设置战斗猪。可发 /比划比划 自动 @群友 临时选猪。")
+        member = await self.member(session, player_id, pig_id, available=True)
+        form = profile["battle_form_id"]
+        if member["fighter_id"] == "xixi" and form != "xixi-celestial":
             raise BattleError("西西猪参战前，请先发送 /战斗猪 形态 西天帝；原型战斗盘尚未开放。")
-        tool = profile["tool_id"]
+        tool = "" if temporary else profile["tool_id"]
         if tool:
             balance = await session.fetch_one(
                 "SELECT quantity FROM battle_tools WHERE player_id=? AND tool_id=?", (player_id, tool)
             )
             if tool not in TOOLS_BY_ID or not balance or balance[0] < 1:
-                raise BattleError("已选择的对战器具不足，请先制作或 /战斗猪 器具 无。")
+                raise BattleError("已选择的对战器具不足，请先到 /猪猪商城 对战 购买或 /战斗猪 器具 无。")
         return {
             **member,
-            **({"battle_form_id": profile["battle_form_id"]} if member["fighter_id"] == "xixi" else {}),
+            **({"battle_form_id": form} if member["fighter_id"] == "xixi" else {}),
+            **({"temporary": True} if temporary else {}),
             "player_id": player_id,
-            "player_name": safe_display_name(row["display_name"], row["platform_user_id"]),
+            "player_name": name,
             "tool_id": tool,
             "profile_revision": profile["revision"],
-            "achievement_coupons": await AchievementCouponRepository().selected(session, player_id, ("battle-visual",)),
-            "coupon_preview": await AchievementCouponRepository().preview(session, player_id, ("battle-visual",)),
+            "achievement_coupons": {}
+            if temporary
+            else await AchievementCouponRepository().selected(session, player_id, ("battle-visual",)),
+            "coupon_preview": []
+            if temporary
+            else await AchievementCouponRepository().preview(session, player_id, ("battle-visual",)),
         }
 
     @staticmethod
     def fingerprint(snapshot: dict) -> dict:
-        return {
+        result = {
             key: snapshot[key]
             for key in (
                 "pig_instance_id",
@@ -252,12 +296,16 @@ class BattleRepository:
                 "achievement_coupons",
             )
         }
+        if snapshot.get("temporary"):
+            result["temporary"] = True
+        return result
 
     async def spend(
         self, session: DatabaseSession, identity: CommandIdentity, costs: dict, key: str, now_ms: int
     ) -> None:
-        amounts = {MATERIAL_IDS.get(material, material): amount for material, amount in costs.items()}
-        coins = amounts.pop("coins", 0)
+        coins = costs.get("coins")
+        if set(costs) != {"coins"} or type(coins) is not int or coins < 0:
+            raise BattleError("强化费用已变化，请重新预览。")
         if coins:
             balance = await EconomyRepository().apply_currency_change(
                 session,
@@ -274,18 +322,6 @@ class BattleRepository:
             )
             if balance is None:
                 raise BattleError("猪币不足；本次未消耗任何资源。")
-        for material, amount in amounts.items():
-            await MaterialRepository().change(
-                session,
-                player_id=identity.player_id,
-                scope_id=identity.scope.value,
-                material_id=material,
-                delta_units=-amount * MATERIAL_SCALE,
-                source_kind="battle-spend",
-                source_id=key,
-                entry_key=f"battle:{key}:{material}",
-                now=iso_ms(now_ms),
-            )
 
     async def tool_change(
         self,
@@ -392,13 +428,14 @@ class BattleRepository:
                 now_ms,
                 {
                     "status": status,
-                    "natural_end": status == "completed",
+                    "natural_end": status == "completed" and not state.get("draw", False),
+                    "draw": bool(state.get("draw")),
                     "winner_id": winner_id,
                     "state": state,
                     "quota_refund": False,
                 },
             )
-        if status == "completed":
+        if status == "completed" and not state.get("draw"):
             loser = match["opponent_id"] if winner_id == match["initiator_id"] else match["initiator_id"]
             await session.execute(
                 """INSERT INTO battle_loot(

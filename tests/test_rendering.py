@@ -1564,7 +1564,7 @@ async def test_group_event_templates_render_three_distinct_major_announcements(
     assert '<svg class="feature-icon"' in reset_media
     assert "aria-label=" in reset_media
     assert "<img" not in reset_media  # 无素材也展示安全的事件图形，而不是伪造六星图片。
-    assert "1455722694" not in reset_html
+    assert "1000000001" not in reset_html
 
 
 @pytest.mark.asyncio

@@ -94,15 +94,15 @@ async def test_grants_each_feature_system_accumulates_and_records_exact_ledger(
     connection, session = feature_shop_database
     repository = EconomyRepository()
 
-    assert await _grant(repository, session, name="区域地图", quantity=2, key="buy-map-1") == 2
-    assert await _grant(repository, session, name="区域地图", quantity=3, key="buy-map-2") == 5
+    assert await _grant(repository, session, name="纪念相机", quantity=2, key="buy-snap-1") == 2
+    assert await _grant(repository, session, name="纪念相机", quantity=3, key="buy-snap-2") == 5
     assert await _grant(repository, session, name="备用线缆", quantity=1, key="buy-cable") == 1
     assert await _grant(repository, session, name="练习护腕", quantity=4, key="buy-wristband") == 4
 
     assert (
         await (
             await connection.execute(
-                "SELECT quantity FROM dispatch_tools WHERE player_id=? AND tool_id='region-map'",
+                "SELECT quantity FROM dispatch_tools WHERE player_id=? AND tool_id='souvenir-camera'",
                 (PLAYER_ID,),
             )
         ).fetchone()
@@ -152,32 +152,32 @@ async def test_grants_each_feature_system_accumulates_and_records_exact_ledger(
             NOW,
         ),
         (
-            "buy-map-1",
+            "buy-snap-1",
             PLAYER_ID,
             SCOPE_ID,
             "dispatch",
-            "feature-dispatch-region-map",
-            "region-map",
+            "feature-dispatch-souvenir-camera",
+            "souvenir-camera",
             2,
             2,
-            460,
+            640,
             2,
-            920,
+            1280,
             "store-purchase",
             NOW,
         ),
         (
-            "buy-map-2",
+            "buy-snap-2",
             PLAYER_ID,
             SCOPE_ID,
             "dispatch",
-            "feature-dispatch-region-map",
-            "region-map",
+            "feature-dispatch-souvenir-camera",
+            "souvenir-camera",
             3,
             5,
-            460,
+            640,
             3,
-            1380,
+            1920,
             "store-purchase",
             NOW,
         ),
@@ -206,14 +206,14 @@ async def test_same_ledger_key_replays_once_and_conflicting_replay_is_rejected(
     connection, session = feature_shop_database
     repository = EconomyRepository()
 
-    assert await _grant(repository, session, name="区域地图", quantity=2, key="same-key") == 2
-    assert await _grant(repository, session, name="区域地图", quantity=2, key="same-key") == 2
+    assert await _grant(repository, session, name="纪念相机", quantity=2, key="same-key") == 2
+    assert await _grant(repository, session, name="纪念相机", quantity=2, key="same-key") == 2
     with pytest.raises(ValueError, match="重放参数冲突"):
-        await _grant(repository, session, name="区域地图", quantity=3, key="same-key")
+        await _grant(repository, session, name="纪念相机", quantity=3, key="same-key")
 
     inventory = await (
         await connection.execute(
-            "SELECT quantity FROM dispatch_tools WHERE player_id=? AND tool_id='region-map'",
+            "SELECT quantity FROM dispatch_tools WHERE player_id=? AND tool_id='souvenir-camera'",
             (PLAYER_ID,),
         )
     ).fetchone()
@@ -228,7 +228,7 @@ async def test_same_ledger_key_replays_once_and_conflicting_replay_is_rejected(
 async def test_forged_target_inventory_is_rejected_without_any_write(feature_shop_database) -> None:
     connection, session = feature_shop_database
     repository = EconomyRepository()
-    product = feature_shop_product_by_name("区域地图")
+    product = feature_shop_product_by_name("纪念相机")
     forged = replace(product, target_inventory="arbitrary_user_table")
     await connection.execute("CREATE TABLE arbitrary_user_table(value TEXT)")
 

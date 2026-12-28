@@ -32,10 +32,12 @@
       <article class="ranking-row ranking-row--{{ item.rank if item.rank <= 3 else 'standard' }}">
         <div class="ranking-row__rank">{{ item.rank }}</div>
         <div class="ranking-row__media">
-          {% if media_data_urls.get(item.key) %}
+          {% if item.media_visible and media_data_urls.get(item.key) %}
           <img src="{{ media_data_urls[item.key] }}" alt="{{ item.showcase_name }}" style="object-fit:{{ item.image_fit }}">
-          {% elif item.is_animated %}
-          <span>GIF<br>动态展示</span>
+          {% elif item.media_visible and item.is_animated %}
+          <span>动态展示<br>GIF / WebP<br>图片暂缺</span>
+          {% elif item.showcase_name and item.media_visible %}
+          <span>图片暂缺</span>
           {% elif item.showcase_name %}
           <span>{{ item.showcase_kind }}<br>{{ "★" * item.showcase_rarity }}</span>
           {% else %}

@@ -106,8 +106,8 @@ def test_juejue_domain_draw_weight_stays_one_while_clash_strength_stays_two_poin
 
     assert sand_domain.resolved_draw_weight_units == MOVE_WEIGHT_SCALE
     assert chaos_domain.resolved_draw_weight_units == MOVE_WEIGHT_SCALE
-    assert move_weight_units(player, sand_domain) == MOVE_WEIGHT_SCALE
-    assert move_weight_units(player, chaos_domain) == MOVE_WEIGHT_SCALE
+    assert move_weight_units(player, sand_domain, version=18) == MOVE_WEIGHT_SCALE
+    assert move_weight_units(player, chaos_domain, version=18) == MOVE_WEIGHT_SCALE
 
     player["turn"].update(raw=1, effective=1, pending=1, done=False)
     record(player, sand_domain, 0, functional_fighter_id="juejue")
@@ -135,24 +135,24 @@ def test_daniya_two_forms_share_seven_common_moves_and_keep_five_distinct_moves_
 def test_daniya_staging_accumulates_domain_draw_weight_and_domain_draw_clears_it():
     player = state()["sides"][0]
     domain = DANIYA_DOMAIN
-    assert move_weight_units(player, domain) == 10000
+    assert move_weight_units(player, domain, version=18) == 10000
     ready(player, 3)
-    first = apply_move(player, DANIYA_STAGING_MOVES[0])
-    second = apply_move(player, DANIYA_STAGING_MOVES[1])
+    first = apply_move(player, DANIYA_STAGING_MOVES[0], version=18)
+    second = apply_move(player, DANIYA_STAGING_MOVES[1], version=18)
     assert first["daniya_domain_steps_after"] == 3
     assert second["daniya_domain_steps_after"] == 6
-    assert move_weight_units(player, domain) == 16000
-    domain_event = apply_move(player, domain)
+    assert move_weight_units(player, domain, version=18) == 16000
+    domain_event = apply_move(player, domain, version=18)
     assert domain_event["daniya_domain_steps_before"] == 6
     assert domain_event["daniya_domain_carried_units"] == 6
     assert domain_event["daniya_domain_steps_after"] == 0
-    assert move_weight_units(player, domain) == 10000
+    assert move_weight_units(player, domain, version=18) == 10000
 
 
 def test_v5_move_cards_display_real_numeric_base_and_tenth_step_scales():
     daniya = state()["sides"][0]
     ready(daniya)
-    staging = apply_move(daniya, DANIYA_STAGING_MOVES[0])
+    staging = apply_move(daniya, DANIYA_STAGING_MOVES[0], version=18)
     staging.update(fighter_id="daniya")
     staging_line = move_line(staging)
     assert staging_line.value.startswith("+12")
@@ -160,14 +160,14 @@ def test_v5_move_cards_display_real_numeric_base_and_tenth_step_scales():
 
     collapse_player = state()["sides"][0]
     ready(collapse_player)
-    collapse = apply_move(collapse_player, DANIYA_COMMON_MOVES[2])
+    collapse = apply_move(collapse_player, DANIYA_COMMON_MOVES[2], version=18)
     collapse.update(fighter_id="daniya")
     collapse_line = move_line(collapse)
     assert "追加1层计时溃灭被动" in collapse_line.note
 
     juejue = state(left="juejue")["sides"][0]
     ready(juejue)
-    sculpt = apply_move(juejue, JUEJUE_TIME_MOVES[0], functional_fighter_id="juejue")
+    sculpt = apply_move(juejue, JUEJUE_TIME_MOVES[0], functional_fighter_id="juejue", version=18)
     sculpt.update(fighter_id="juejue")
     assert "荒时之沙出现权重累计+0.1" in move_line(sculpt).note
     assert "荒时之沙抽取权重+0.1" in _juejue_state_projection(juejue)[2]
@@ -176,7 +176,7 @@ def test_v5_move_cards_display_real_numeric_base_and_tenth_step_scales():
 def test_daniya_rendered_form_track_keeps_staging_to_disillusion_order():
     player = state()["sides"][0]
     ready(player)
-    event = apply_move(player, DANIYA_DOMAIN)
+    event = apply_move(player, DANIYA_DOMAIN, version=18)
     event.update(fighter_id="daniya")
     player["turn"]["events"].append(event)
     player["daniya_form"] = DANIYA_FORM_DISILLUSION
@@ -231,8 +231,8 @@ def test_daniya_solo_domain_hit_switches_form():
 def test_daniya_timed_collapse_does_not_consume_pending_loan_double():
     player = state()["sides"][0]
     ready(player, 2)
-    loan = apply_move(player, DANIYA_COMMON_MOVES[1])
-    collapse = apply_move(player, DANIYA_COMMON_MOVES[2])
+    loan = apply_move(player, DANIYA_COMMON_MOVES[1], version=18)
+    collapse = apply_move(player, DANIYA_COMMON_MOVES[2], version=18)
     assert loan["loan"] and loan["gain"] == 0 and loan["double_pending"]
     assert collapse["special_base"] == 0
     assert collapse["multiplier"] == 1
@@ -248,8 +248,8 @@ def test_daniya_loan_doubles_both_own_gain_and_opponent_reduction():
     player = state()["sides"][0]
     player["daniya_form"] = DANIYA_FORM_DISILLUSION
     ready(player, 2)
-    apply_move(player, DANIYA_COMMON_MOVES[1])
-    event = apply_move(player, DANIYA_DISILLUSION_MOVES[1])
+    apply_move(player, DANIYA_COMMON_MOVES[1], version=18)
+    event = apply_move(player, DANIYA_DISILLUSION_MOVES[1], version=18)
     assert event["gain"] == 18
     assert event["opponent_reduction"] == 18
     assert event["opponent_exhaust_bonus_units"] == 3
@@ -331,27 +331,32 @@ def test_daniya_timed_collapse_stacks_with_passive_for_current_round_only():
 def test_asamu_dynamic_move_weights_use_exact_thousandths_and_reset_at_use():
     player = state(left="asamu")["sides"][0]
     bathe, tea, sleep, prime = ASAMU_MOVES[:4]
-    assert [move_weight_units(player, move) for move in (bathe, tea, sleep, prime)] == [10000, 10000, 10000, 2000]
+    assert [move_weight_units(player, move, version=18) for move in (bathe, tea, sleep, prime)] == [
+        10000,
+        10000,
+        10000,
+        2000,
+    ]
     ready(player, 3)
-    apply_move(player, bathe)
-    assert move_weight_units(player, tea) == 15000
-    apply_move(player, tea)
-    assert move_weight_units(player, tea) == 10000
-    assert move_weight_units(player, prime) == 3000
-    apply_move(player, sleep)
-    assert move_weight_units(player, sleep) == 10000
-    assert move_weight_units(player, prime) == 3000
+    apply_move(player, bathe, version=18)
+    assert move_weight_units(player, tea, version=18) == 15000
+    apply_move(player, tea, version=18)
+    assert move_weight_units(player, tea, version=18) == 10000
+    assert move_weight_units(player, prime, version=18) == 3000
+    apply_move(player, sleep, version=18)
+    assert move_weight_units(player, sleep, version=18) == 10000
+    assert move_weight_units(player, prime, version=18) == 3000
 
 
 def test_asamu_sleep_adds_five_to_later_moves_and_charge_only_buffs_prime_weight():
     player = state(left="asamu")["sides"][0]
     charge, hit, sleep = ASAMU_MOVES[4], ASAMU_MOVES[0], ASAMU_MOVES[2]
     ready(player, 4)
-    first = apply_move(player, charge)
-    second = apply_move(player, hit)
-    third = apply_move(player, sleep)
-    fourth = apply_move(player, hit)
-    assert first["gain"] == 0 and move_weight_units(player, ASAMU_MOVES[3]) == 12000
+    first = apply_move(player, charge, version=18)
+    second = apply_move(player, hit, version=18)
+    third = apply_move(player, sleep, version=18)
+    fourth = apply_move(player, hit, version=18)
+    assert first["gain"] == 0 and move_weight_units(player, ASAMU_MOVES[3], version=18) == 12000
     assert second["gain"] == 10
     assert third["gain"] == 1
     assert fourth["gain"] == 15 and fourth["asamu_future_gain"] == 5

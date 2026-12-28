@@ -87,6 +87,15 @@ def collect(state: dict, metric: str, values) -> None:
     groups[metric] = sorted(set(groups.get(metric, ())) | set(values))
 
 
+def credited_dispatch_trips(values: dict) -> int:
+    """Old progress and normal returns overlap. Count whichever is higher."""
+    return max(
+        values.get("dispatch.reward_trips", 0),
+        values.get("dispatch.completed_trips", 0),
+        values.get("dispatch.natural_main_materials", 0) // 100,
+    )
+
+
 def _natural(state: dict, rewards: list, kinds: set[str]) -> None:
     # Finish contains an informational copy of encounter rewards. Those are
     # credited from their own event/choice only, not again at completion.
@@ -95,6 +104,8 @@ def _natural(state: dict, rewards: list, kinds: set[str]) -> None:
         for r in rewards
         if r.get("source_kind") in kinds and r.get("material_id") in MAIN_MATERIALS and int(r.get("delta_units", 0)) > 0
     )
+    if not units:
+        return
     add(state, "dispatch.natural_main_units", units)
     state["values"]["dispatch.natural_main_materials"] = (
         state["values"]["dispatch.natural_main_units"] // MATERIAL_SCALE
@@ -113,12 +124,16 @@ def dispatch(state: dict, event: str, source: str, at: int, data: dict) -> None:
         collect(state, "dispatch.natural_souvenirs", (r["souvenir_id"] for r in rewards if "souvenir_id" in r))
     elif event in {"completed", "recalled"}:
         snap, progress = data["snapshot"], data["progress"]
+        # 未结算的旧行程可能同时带有原材料和返程记录，不能重复记一趟。
+        values = state.setdefault("values", {})
+        previous = credited_dispatch_trips(values)
         _natural(state, progress.get("rewards", []), {"dispatch-base", "dispatch-bonus"})
         if event != "completed" or progress["settled_hours"] < 4:
             return
         hours, members = progress["settled_hours"], snap["members"]
         full_low = len(members) == 3 and all(1 <= m["rarity"] <= 3 for m in members)
         add(state, "dispatch.completed_trips")
+        values["dispatch.reward_trips"] = max(previous + 1, credited_dispatch_trips(values))
         collect(state, "journey.three_systems", ["dispatch"])
         if full_low:
             add(state, "dispatch.low_full_team_trips")
@@ -167,8 +182,7 @@ def tour(state: dict, event: str, source: str, at: int, data: dict) -> None:
         if data["own_experience_after"] >= 2200 and data["experience_after"] >= 2200:
             flag(state, "tour.own_member_level10")
     elif event == "equipment-upgraded":
-        amount = data["costs"].get("stage-components", 0)
-        if data.get("paid") and amount > 0 and data["natural_stage_components_before_units"] >= amount * MATERIAL_SCALE:
+        if data.get("paid"):
             state.setdefault("own_stage_equipment", {})[str(data["level"])] = at
     elif event == "completed":
         stages = data.get("stages", [])
@@ -236,8 +250,7 @@ def battle(state: dict, event: str, source: str, at: int, data: dict, player_id:
             own.append(level)
         if level == 1 and data["from_level"] == 0:
             flag(state, "battle.own_upgrade_one")
-            if data["natural_ore_units_before"] >= 60 * MATERIAL_SCALE:
-                state.setdefault("mine_trained", {})[pig_id] = at
+            state.setdefault("mine_trained", {})[pig_id] = at
         if set(own) >= {1, 2, 3, 4, 5}:
             flag(state, "battle.own_full_training")
         if data.get("archetype") in {"sukuna", "gojo"}:
@@ -325,8 +338,10 @@ def reduce_fact(state: dict, fact: dict, payload: dict) -> None:
     handler = REDUCERS.get(fact["source_type"])
     if handler is None:
         return
-    if fact.get("definition_version", 1) != 1:
-        # Do not silently dequeue evidence whose meaning this build cannot read.
+    # 派遣 v2 改为返程发猪币，出发、时长、奇遇和返程的成就字段仍兼容 v1。
+    # 只放行已核验的版本，后续新格式仍须保留在队列中。
+    version = fact.get("definition_version", 1)
+    if version != 1 and not (fact["source_type"] == "dispatch" and version == 2):
         raise ValueError("Unsupported activity fact definition version")
     args = (state, fact["subevent_id"], fact["source_id"], fact["occurred_ms"], payload)
     if fact["source_type"] == "battle":
@@ -338,6 +353,9 @@ def reduce_fact(state: dict, fact: dict, payload: dict) -> None:
 def progress(state: dict, definition, unlocked: set[str]) -> tuple[int, dict]:
     condition = definition.condition
     metric = condition.metric
+    if metric == "dispatch.reward_trips":
+        count = credited_dispatch_trips(state.get("values", {}))
+        return min(condition.target, count), {"target": condition.target}
     if metric == "journey.public_pack_complete":
         items = unlocked & FIXED_SETS["three-systems-public-v1"]
         return len(items), {"items": sorted(items), "target": condition.target}
@@ -345,6 +363,8 @@ def progress(state: dict, definition, unlocked: set[str]) -> tuple[int, dict]:
         items = set(state.get("sets", {}).get(metric, ()))
         snapshot = condition.parameters.get("snapshot")
         if snapshot:
-            items &= FIXED_SETS[snapshot]
+            # 地图和整理箱下架，旧行程已完成的种类仍算数。
+            eligible = FIXED_SETS["dispatch-tools-v1"] if snapshot == "dispatch-tools-v2" else FIXED_SETS[snapshot]
+            items &= eligible
         return min(condition.target, len(items)), {"items": sorted(items), "target": condition.target}
     return min(condition.target, state.get("values", {}).get(metric, 0)), {"target": condition.target}

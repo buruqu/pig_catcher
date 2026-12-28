@@ -10,7 +10,21 @@ from fractions import Fraction
 from math import lcm
 from typing import Any
 
-from . import daniya_battle, firefly_battle, mirror_battle, miumiu, xixi_battle
+from . import (
+    battle_balance,
+    battle_v26,
+    daniya_battle,
+    daniya_resonance,
+    daniya_v26,
+    daniya_v29,
+    firefly_battle,
+    luoli_resources,
+    march_battle,
+    march_battle_bridge,
+    mirror_battle,
+    miumiu,
+    xixi_battle,
+)
 from .battle_catalog import (
     ASAMU_MOVES,
     BATTLE_RULE_VERSION,
@@ -25,20 +39,23 @@ from .battle_catalog import (
     HEAVY_COUNT_WHEEL,
     INJURY_WHEELS,
     JUEJUE_ACCELERATION_TIERS,
+    JUEJUE_ACCELERATION_TIERS_V28,
     JUEJUE_DELAY_TIERS,
     JUEJUE_FORM_TIME,
     JUEJUE_FORM_VIRTUAL,
+    JUEJUE_ZERO_GAIN_V28,
     LEGACY_LOOT_WEIGHTS,
     LOOT_WEIGHTS,
     MOVE_CHUNK_SIZE,
     MOVE_WEIGHT_SCALE,
     VICTORY_WEIGHT_SCALE,
-    YILU_MOVES,
     BattleError,
     Move,
     fighter_form_moves,
     fighter_moves,
+    juejue_realization_gain,
 )
+from .battle_numbers import round_victory
 from .food_effects import apply_six_star_progress
 from .rules import catch_weights
 
@@ -75,11 +92,16 @@ def loads(value: str) -> Any:
 def weight_label(value: int | Fraction) -> str:
     exact = Fraction(value)
     if exact.denominator != 1:
-        if exact.denominator in {2, 5, 10}:
-            sign = "-" if exact < 0 else ""
-            numerator = abs(exact.numerator) * (10 // exact.denominator)
-            return f"{sign}{numerator // 10}.{numerator % 10}"
-        return f"{exact.numerator}/{exact.denominator}"
+        # 胜权在 v20 取整；必要的小数概率/粒子与旧战报用短小数展示，
+        # 不把精确内部存储的巨大分子/分母直接铺进图卡。
+        scale = 1_000_000
+        scaled = round_victory(exact * scale)
+        whole, decimal = divmod(abs(scaled), scale)
+        if whole.bit_length() > 200:
+            return weight_label(round_victory(exact))
+        digits = f"{decimal:06d}".rstrip("0")
+        value = ("-" if scaled < 0 else "") + str(whole) + (f".{digits}" if digits else "")
+        return ("" if Fraction(scaled, scale) == exact else "≈") + value
     integer = exact.numerator
     if abs(integer).bit_length() <= 200:
         return str(integer)
@@ -224,11 +246,33 @@ def _frozen_mimic_pool(version: int = BATTLE_VERSION) -> dict[str, list[dict]]:
     return pool
 
 
+def _start_round_v23(state: dict) -> None:
+    from . import juejue_battle_v23
+
+    transitions = daniya_resonance.start_round(state)
+    for player in state["sides"]:
+        if state["version"] >= 26:
+            battle_v26.start_round(player, state["round"])
+        if state["version"] >= 25:
+            luoli_resources.start_round(player, state["round"])
+        juejue_battle_v23.start_round(player, state["round"], version=state["version"])
+        march_battle.start_round(player, state["round"], version=state["version"])
+    if not state.get("dual_elite"):
+        _register_dual_elite(state)
+        if state.get("dual_elite"):
+            state["dual_elite"].update(deadline_round=state["round"] + 2, phase="round-start")
+    if transitions:
+        state["daniya_resonance_start_facts"] = transitions
+    else:
+        state.pop("daniya_resonance_start_facts", None)
+
+
 def new_state(fighters: list[dict], *, seed: str = "", version: int = BATTLE_VERSION) -> dict:
     if len(fighters) != 2:
         raise BattleError("对战必须有两名玩家。")
     sides = []
-    mimic_pool = _frozen_mimic_pool(version)
+    # 撅撅猪的虚拟模仿保持原有大小池、数值和分类。
+    mimic_pool = _frozen_mimic_pool(min(version, 25))
     for side, snapshot in enumerate(fighters):
         if (
             snapshot.get("fighter_id") not in FIGHTERS_BY_ID
@@ -298,11 +342,14 @@ def new_state(fighters: list[dict], *, seed: str = "", version: int = BATTLE_VER
                 "turn": fresh_turn(),
             }
         )
+    if version >= 22:
+        for player in sides:
+            battle_balance.freeze(player, version)
     if version >= 19:
         for player in sides:
-            daniya_battle.ensure_player(player)
+            daniya_battle.ensure_player(player, version=version)
             xixi_battle.ensure_player(player)
-    return {
+    state = {
         "version": version,
         "round": 1,
         "status": "active",
@@ -311,10 +358,14 @@ def new_state(fighters: list[dict], *, seed: str = "", version: int = BATTLE_VER
         "round_origin": deepcopy(sides),
         "mimic_pool": deepcopy(mimic_pool),
     }
+    if version >= 23:
+        _start_round_v23(state)
+        state["round_origin"] = deepcopy(sides)
+    return state
 
 
 def _side(state: dict, side: int) -> dict:
-    if state["version"] not in {17, 18, BATTLE_VERSION}:
+    if state["version"] not in {17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, BATTLE_VERSION}:
         raise BattleError("该对战使用另一版本规则，需要相应规则引擎恢复，不能重新抽取。")
     if state["status"] != "active" or side not in (0, 1):
         raise BattleError("对战已结束或不是本场参与者。")
@@ -368,8 +419,9 @@ def _side(state: dict, side: int) -> dict:
     for key, value in fresh_turn().items():
         player["turn"].setdefault(key, deepcopy(value))
     if state["version"] >= 19:
-        daniya_battle.ensure_player(player)
+        daniya_battle.ensure_player(player, version=state["version"])
         xixi_battle.ensure_player(player)
+    march_battle.ensure_player(player, version=state["version"])
     return player
 
 
@@ -380,18 +432,44 @@ def roll_count(state: dict, side: int, seed: str) -> dict:
         return {"changed": False, **deepcopy(turn)}
     if state["version"] >= 19:
         xixi_battle.begin_round(player, state["round"], seed, choose=choose, version=state["version"])
+    if state["version"] >= 23 and not state.get("dual_elite"):
+        _register_dual_elite(state)
+        if state.get("dual_elite") and all(not side["turn"]["draws"] for side in state["sides"]):
+            state["dual_elite"].update(deadline_round=state["round"] + 2,
+                                       phase="round-start-before-first-move")
     wheel = HEAVY_COUNT_WHEEL if player["heavy"] else COUNT_WHEEL
     if state["version"] >= 19:
-        wheel = xixi_battle.count_wheel(player, wheel)
+        wheel = xixi_battle.count_wheel(player, wheel, version=state["version"])
     turn["count_wheel"] = deepcopy(wheel)
     raw, roll = choose(seed, f"{state['round']}:{side}:count", wheel, version=state["version"])
     debt = player["next_debt"]
     bonus = player["next_action_bonus"] + (
         int(player.get("xixi_permanent_action_bonus", 0)) if state["version"] >= 19 else 0
     )
+    if state["version"] >= 20:
+        bonus += int(turn.get("luoli_sleep_bonus", 0))
+    if state["version"] >= 23:
+        from . import juejue_battle_v23
+
+        juejue_battle_v23.start_round(player, state["round"], version=state["version"])
+        bonus += int(turn.get("juejue_start_passive", {}).get("count_bonus", 0))
+        bonus += daniya_resonance.action_bonus(player)
+        debt += daniya_resonance.enemy_action_debt(state["sides"][1 - side])
+    if state["version"] >= 24:
+        turn["march_count_bonus"] = march_battle.count_bonus(player, state["round"], version=state["version"])
+        bonus += turn["march_count_bonus"]
+        march_battle_bridge.freeze_debts(player, version=state["version"])
     player["next_debt"] = 0  # 只扣下一回合，负数不会继续倒欠。
     player["next_action_bonus"] = 0
-    effective = max(0, raw + bonus - debt)
+    joy_count = daniya_resonance.action_bonus(player) if state["version"] >= 23 else 0
+    effective = max(0, raw + bonus - joy_count - debt) + joy_count
+    if state["version"] >= 29 and player["snapshot"]["fighter_id"] == "daniya":
+        extra = daniya_v29.count_bonus(player, raw, debt)
+        if extra is not None:
+            bonus += extra
+            effective = max(1, raw + bonus - debt)
+            if raw + bonus <= debt:
+                turn["daniya_count_note"] += "，保底1招"
     forced_milk = int(player.get("asamu_milk_dragon_next_count", 0))
     player["asamu_milk_dragon_next_count"] = 0
     turn.update(
@@ -404,6 +482,11 @@ def roll_count(state: dict, side: int, seed: str) -> dict:
         forced_milk_dragon_count=forced_milk,
         forced_milk_dragon_used=0,
     )
+    if state["version"] >= 23:
+        turn["v23_draw_contexts"] = [None for _ in range(effective - joy_count)] + (
+            [{"kind": "resonance-joy", "round": state["round"]}] if joy_count else []
+        )
+        turn["daniya_joy_protected_count"] = joy_count
     return {"changed": True, "roll": roll, "wheel": wheel, **deepcopy(turn)}
 
 
@@ -414,7 +497,8 @@ def _juejue_subwheel(
     key: str,
     version: int,
 ) -> tuple[Any, dict]:
-    tiers = JUEJUE_ACCELERATION_TIERS if kind == "acceleration" else JUEJUE_DELAY_TIERS
+    acceleration = JUEJUE_ACCELERATION_TIERS_V28 if version >= 28 else JUEJUE_ACCELERATION_TIERS
+    tiers = acceleration if kind == "acceleration" else JUEJUE_DELAY_TIERS
     tier_wheel = tuple((tier.tier, 1) for tier in tiers)
     tier_value, tier_roll = choose(seed, f"{key}:tier", tier_wheel, version=version)
     tier = next(item for item in tiers if item.tier == tier_value)
@@ -548,14 +632,18 @@ def _queue_firefly_choice(
     seed: str,
     key: str,
     version: int,
+    round_number: int,
     option_count: int,
     echo_choice: bool,
     source_ordinal: int,
 ) -> dict:
     """Freeze candidate rolls and queue exactly one selected skill for the next draw."""
 
-    moves = fighter_moves("firefly", version)
-    wheel = tuple((index, move_weight_units(player, move)) for index, move in enumerate(moves))
+    moves = fighter_moves("firefly", version, level=player["snapshot"].get("level", 0))
+    # 旧包省略参数时固定使用发布版22/round1；历史规则保留这份源盘事实。
+    wheel = tuple((index, move_weight_units(player, move, version=version if version >= 23 else 22,
+                                          round_number=round_number if version >= 23 else 1))
+                  for index, move in enumerate(moves))
     options: list[dict] = []
     form_id = str(player.get("firefly_form") or FIREFLY_FORM_FIREFLY)
     for option in range(1, option_count + 1):
@@ -586,7 +674,10 @@ def _queue_firefly_choice(
         "selected_move_id": str(selected["move_id"]),
         "selected_name": str(selected["name"]),
         "selected_family": str(selected["family"]),
-        "forced_gain_bonus": (12 if echo_choice and version >= 18 else 10) if selected["family"] == "sam" else 0,
+        "forced_gain_bonus": (
+            ((24 if echo_choice else 20) if version >= 26 else (12 if echo_choice and version >= 18 else 10))
+            if selected["family"] == "sam" else 0
+        ),
         "collapse_bonus": 1 if version >= 18 and not echo_choice and selected["family"] == "sam" else 0,
         "echo_scale": Fraction(1, 2) if echo_choice and selected["family"] == "firefly" else Fraction(1),
         "draw_wheel_move_ids": [move.move_id for move in moves],
@@ -624,14 +715,30 @@ def apply_move(
     """
 
     turn = player["turn"]
+    if version >= 22:
+        battle_balance.freeze(player, version)
     if consume_pending and turn["pending"] <= 0:
         raise BattleError("本回合没有待执行招式。")
+    draw_context = None
+    if version >= 23 and consume_pending:
+        contexts = turn.setdefault("v23_draw_contexts", [None for _ in range(turn["pending"])])
+        if len(contexts) != turn["pending"]:
+            raise BattleError("追加招式来源票据与待抽数不一致，不能重新推断来源。")
+        draw_context = contexts.pop(0)
     if consume_pending:
         turn["pending"] -= 1
     turn["draws"] += 1
     ordinal = int(turn["draws"])
     key = f"{round_number}:{side}:move:{ordinal}:nested"
     snapshot = player["snapshot"]
+    level = int(snapshot.get("level", 0))
+    native = snapshot["fighter_id"]
+    direct = battle_balance.uses_direct_points(native, version)
+    # 撅撅改用逐招点数，但模仿仍采用原盘的复制效果，不获得阿萨姆的本职连招。
+    native_combos = direct and native != "juejue"
+    if direct and not copy_context and not functional_fighter_id and not forced:
+        # 定向出招、自动追击与轮盘共用同一档直值。复制读取来源，不二次强化。
+        move = next((m for m in fighter_moves(native, version, level=level) if m.move_id == move.move_id), move)
     drawn_move = move
     if version < 17:
         move = miumiu.prepare_move(player, move)
@@ -746,12 +853,12 @@ def apply_move(
     if is_firefly and "firefly-skill" in effect_tags:
         if firefly_echo:
             if "firefly-crimson-cocoon" in effect_tags:
-                special_base = Fraction(8 if version >= 18 else 6) * firefly_echo_scale
-                opponent_reduction = Fraction(8 if version >= 18 else 6) * firefly_echo_scale
+                special_base = Fraction(16 if version >= 26 else 8 if version >= 18 else 6) * firefly_echo_scale
+                opponent_reduction = special_base
                 firefly_collapse_to_add = firefly_echo_scale if version >= 18 else 1
             elif "firefly-dream-destination" in effect_tags:
                 special_base = Fraction(0)
-                opponent_reduction = Fraction(10) * firefly_echo_scale
+                opponent_reduction = Fraction(20 if version >= 26 else 10) * firefly_echo_scale
                 firefly_self_exhaust_delta_units = (
                     Fraction(-3, 2) if version >= 18 else Fraction(-1)
                 ) * firefly_echo_scale
@@ -759,7 +866,7 @@ def apply_move(
                     firefly_collapse_to_add = firefly_echo_scale
             elif version >= 18 and "firefly-silent-galaxy" in effect_tags:
                 special_base = Fraction(0)
-                opponent_reduction = 8 * firefly_echo_scale
+                opponent_reduction = (16 if version >= 26 else 8) * firefly_echo_scale
                 firefly_self_exhaust_delta_units = Fraction(-3, 2) * firefly_echo_scale
                 firefly_collapse_to_add = firefly_echo_scale
             elif "firefly-choice" in effect_tags:
@@ -769,6 +876,7 @@ def apply_move(
                     seed=seed,
                     key=key,
                     version=version,
+                    round_number=round_number,
                     option_count=1,
                     echo_choice=True,
                     source_ordinal=ordinal,
@@ -778,14 +886,14 @@ def apply_move(
             player["firefly_fuel"] = min(3, firefly_fuel_before + 1)
             if "firefly-crimson-cocoon" in effect_tags:
                 player["firefly_next_sam_gain_bonus"] = int(player.get("firefly_next_sam_gain_bonus", 0)) + (
-                    10 if version >= 18 else 6
+                    20 if version >= 26 else 10 if version >= 18 else 6
                 )
                 turn["firefly_no_transform_bonus_units"] = int(turn.get("firefly_no_transform_bonus_units", 0)) + (
                     2500 if version >= 18 else 2000
                 )
             elif "firefly-dream-destination" in effect_tags:
                 firefly_self_exhaust_delta_units = Fraction(-2) if version >= 18 else Fraction(-3, 2)
-                firefly_conditional_reduction = 8 if version >= 18 else 5
+                firefly_conditional_reduction = 16 if version >= 26 else 8 if version >= 18 else 5
             elif version >= 18 and "firefly-silent-galaxy" in effect_tags:
                 firefly_starfield = True
                 firefly_self_exhaust_delta_units = Fraction(-5, 2)
@@ -796,6 +904,7 @@ def apply_move(
                     seed=seed,
                     key=key,
                     version=version,
+                    round_number=round_number,
                     option_count=2,
                     echo_choice=False,
                     source_ordinal=ordinal,
@@ -815,10 +924,12 @@ def apply_move(
             )
             turn["firefly_entered_sam"] = True
             firefly_entered_sam = True
+            if version >= 26 and not copy_context and snapshot["fighter_id"] == "firefly":
+                player["firefly_entry_pending"] = True
         turn["firefly_sam_skills_used"] = firefly_sam_skill_index_before + 1
         if version >= 18 and "sam-skyfire-bombardment" in effect_tags:
             player["firefly_fuel"] = min(3, firefly_fuel_before + 1)
-        fuel_gain = int(player["firefly_fuel"]) * 5
+        fuel_gain = int(player["firefly_fuel"]) * (10 if version >= 26 else 5)
         special_base += fuel_gain
         queued_bonus = int(player.get("firefly_next_sam_gain_bonus", 0))
         if queued_bonus:
@@ -833,8 +944,8 @@ def apply_move(
             firefly_collapse_to_add = 1
         elif "sam-ignite-star-sea" in effect_tags:
             if form_before == FIREFLY_FORM_SAM:
-                special_base = Fraction(20 + fuel_gain + queued_bonus)
-                opponent_reduction = Fraction(10)
+                special_base = Fraction((40 if version >= 26 else 20) + fuel_gain + queued_bonus)
+                opponent_reduction = Fraction(20 if version >= 26 else 10)
                 player["firefly_sam_rounds_remaining"] = (
                     max(
                         1,
@@ -954,7 +1065,7 @@ def apply_move(
             effect_draws = int(move.draws)
             effect_loan = bool(move.loan)
     elif is_juejue and "juejue-make-real" in move.tags:
-        special_base = Fraction(12 + 5 * realization_before)
+        special_base = Fraction(juejue_realization_gain(realization_before, version))
         player["juejue_realization_stacks"] += 1
 
     is_copy = mimic is not None or copy_context
@@ -967,16 +1078,20 @@ def apply_move(
 
     # 熠～噜猪的干员效果按确定的子轮盘直接记入事件；巴别塔再部署的
     # 干员只占一个放置名额，但其完整效果顺序执行两遍。
+    direct_yilu = native_combos and not is_copy and native == "yilu"
+    caster_fallback = False
     if "yilu-operator" in effect_tags:
         if miumiu.effective_fighter(player) == "yilu":
             turn["yilu_operator_placements"] = int(turn.get("yilu_operator_placements", 0)) + 1
         if "yilu-vanguard" in effect_tags:
-            special_base = Fraction(5 * effect_repeats)
+            special_base = Fraction((move.gain if direct_yilu else 5) * effect_repeats)
             for _repeat in range(effect_repeats):
                 marker = _yilu_add_markers(player, 2)
                 yilu_marker_events.append(marker)
                 special_extra_draws += 1 + int(marker["threshold_draws"])
-            player["yilu_future_base_bonus"] = int(player.get("yilu_future_base_bonus", 0)) + 2 * effect_repeats
+            player["yilu_future_base_bonus"] = (
+                int(player.get("yilu_future_base_bonus", 0)) + (5 if direct_yilu else 2) * effect_repeats
+            )
         elif "yilu-guard" in effect_tags:
             special_base = Fraction(0)
             for _repeat in range(effect_repeats):
@@ -986,12 +1101,12 @@ def apply_move(
                 consumed = int(player.get("yilu_markers", 0))
                 player["yilu_markers"] = 0
                 yilu_consumed_markers += consumed
-                special_base += consumed * 5
+                special_base += consumed * (battle_v26.GUARD[level] if direct_yilu else 5)
                 if consumed >= 8:
                     yilu_true_damage_added += 1
             turn["yilu_true_damage_layers"] = int(turn.get("yilu_true_damage_layers", 0)) + yilu_true_damage_added
         elif "yilu-defender" in effect_tags:
-            special_base = Fraction(2 * effect_repeats)
+            special_base = Fraction((move.gain if direct_yilu else 2) * effect_repeats)
             for repeat_index in range(1, effect_repeats + 1):
                 marker = _yilu_add_markers(player, 1)
                 yilu_marker_events.append(marker)
@@ -1022,8 +1137,9 @@ def apply_move(
                     consumed = groups * 6
                     player["yilu_markers"] = available - consumed
                     yilu_consumed_markers += consumed
-                    special_base += groups * 40
+                    special_base += groups * (battle_v26.CASTER[level] if direct_yilu else 40)
                 else:
+                    caster_fallback = direct_yilu
                     fallback = _yilu_add_markers(player, 1)
                     yilu_marker_events.append(fallback)
                     special_extra_draws += int(fallback["threshold_draws"])
@@ -1040,7 +1156,7 @@ def apply_move(
                 shots = shot_roll + 1
                 for shot_index in range(1, shots + 1):
                     followup_before = followup_bonus
-                    shot_gain = 1 + followup_before
+                    shot_gain = (battle_v26.SNIPER[level] if direct_yilu else 1) + followup_before
                     add_marker, add_roll = choose(
                         seed,
                         f"{key}:yilu:sniper:{repeat_index}:{shot_index}:add",
@@ -1063,7 +1179,7 @@ def apply_move(
                         player["yilu_markers"] -= 1
                         yilu_consumed_markers += 1
                         # 本枪消耗的指示物从下一枪开始生效；连续命中可累积。
-                        followup_bonus += 2
+                        followup_bonus += battle_v26.FOLLOWUP[level] if direct_yilu else 2
                     special_base += shot_gain
                     yilu_sniper_shots.append(
                         {
@@ -1257,8 +1373,7 @@ def apply_move(
     if "daniya-world-damage-immunity" in effect_tags:
         turn["daniya_world_damage_immunity"] = True
 
-    # 阿萨姆：喝奶茶永久养全盛，憋个大的只给临时权重；睡觉的+5
-    # 从下一招开始叠加到本场所有后续招式。
+    # 阿萨姆的睡觉从下一招开始，旧版与撅撅猪原有模仿规则保留。
     if "asamu-bathe" in effect_tags and not is_copy:
         player["asamu_tea_bonus_units"] = int(player.get("asamu_tea_bonus_units", 0)) + 5000
     elif "asamu-bathe" in effect_tags:
@@ -1269,7 +1384,12 @@ def apply_move(
     elif "asamu-milk-tea" in effect_tags:
         suppressed_source_local_effects.append("asamu-prime-draw-weight")
     if "asamu-sleep" in effect_tags:
-        player["asamu_future_gain_bonus"] = asamu_future_gain_before + 5
+        if native_combos:
+            player["asamu_future_gain_bonus"] = 5
+            player["asamu_awake_until"] = round_number + 1
+            player["asamu_prime_ready"] = True
+        else:
+            player["asamu_future_gain_bonus"] = asamu_future_gain_before + 5
     if "asamu-charge-up" in effect_tags and not is_copy:
         player["asamu_prime_temp_bonus_units"] = int(player.get("asamu_prime_temp_bonus_units", 0)) + 10000
     elif "asamu-charge-up" in effect_tags:
@@ -1353,7 +1473,8 @@ def apply_move(
                 version=version,
             )
         turn["juejue_zero_active"] = bool(zero_success)
-        zero_bonus = Fraction(40 if zero_success else 0)
+        zero_gain = JUEJUE_ZERO_GAIN_V28 if version >= 28 else 40
+        zero_bonus = Fraction(zero_gain if zero_success else 0)
         relative_zero = {
             "checked": True,
             "eligible": eligible,
@@ -1380,6 +1501,8 @@ def apply_move(
             special_base,
             disabled=effects_disabled,
             copied=is_copy,
+            version=version,
+            **({"draw_context": (draw_context or {}).get("mirror")} if version >= 23 else {}),
         )
     xixi_fact = {}
     if version >= 19:
@@ -1391,14 +1514,16 @@ def apply_move(
             automatic=automatic,
             disabled=effects_disabled,
             copied=is_copy,
+            version=version,
         )
     positive_numeric = special_base > 0
-    if positive_numeric and turn.get("miumiu_split_remaining", 0) > 0:
-        special_base += 4
-    if turn.get("miumiu_split_remaining", 0) > 0:
-        turn["miumiu_split_remaining"] -= 1
-    if effect_move_id == "miumiu-split" and not effects_disabled and not is_copy:
-        turn["miumiu_split_remaining"] = int(turn.get("miumiu_split_remaining", 0)) + 2
+    if version < 23:
+        if positive_numeric and turn.get("miumiu_split_remaining", 0) > 0:
+            special_base += 4
+        if turn.get("miumiu_split_remaining", 0) > 0:
+            turn["miumiu_split_remaining"] -= 1
+        if effect_move_id == "miumiu-split" and not effects_disabled and not is_copy:
+            turn["miumiu_split_remaining"] = int(turn.get("miumiu_split_remaining", 0)) + 2
     signed_numeric = special_base != 0
     tool = snapshot.get("tool_id", "") if not player["tool_used"] else ""
     penalty = int(player["heavy"] and positive_numeric and tool != "bandage")
@@ -1426,8 +1551,17 @@ def apply_move(
     if numeric_direction == "opponent":
         opponent_reduction += directed_numeric
     asamu_future_gain = Fraction(0 if effects_disabled else asamu_future_gain_before)
+    prime_bonus = 0
+    if (native_combos and "asamu-prime" in effect_tags
+            and player.get("asamu_prime_ready") and not turn.get("prime_used")):
+        prime_bonus = 10
+        turn["prime_used"] = True
+        player["asamu_prime_ready"] = False
+        asamu_future_gain += prime_bonus
     yilu_independent_units = len(yilu_sniper_shots) if yilu_sniper_shots else effect_repeats
     yilu_future_gain = Fraction(0 if effects_disabled else yilu_future_base_before * yilu_independent_units)
+    caster_bonus = level if caster_fallback and not positive_numeric else 0
+    yilu_future_gain += caster_bonus
     gain = own_numeric + music_gain + black_flash_bonus + zero_bonus + asamu_future_gain + yilu_future_gain
     if multiplier_contract:
         player["double"] = False
@@ -1436,6 +1570,14 @@ def apply_move(
     if used_tool:
         player["tool_used"] = True
     player["weight"] += gain
+    march_local = {}
+    if version >= 24 and effect_move_id in march_battle.CATEGORIES:
+        march_local = march_battle.local_move(
+            player, effect_move_id, round_number=round_number, side=side, ordinal=ordinal,
+            copied=is_copy or snapshot["fighter_id"] != "march-seven", disabled=effects_disabled,
+            allow_extra_draws=allow_extra_draws,
+        )
+        effect_draws = march_local.get("extra_draws", 0)
     requested_extra_draws = effect_draws + special_extra_draws
     # 主动虚拟模仿复制来源追加抽数；领域结算型自动模仿与固定复制通过
     # allow_extra_draws=False 抑制追加抽数，避免结算后重新打开pending。
@@ -1500,7 +1642,7 @@ def apply_move(
         "numeric_base": signed_numeric,
         "has_numeric_contribution": has_numeric_contribution,
         "numeric_direction": numeric_direction,
-        "training": snapshot["level"] if positive_numeric else 0,
+        "training": snapshot.get("level", 0) if positive_numeric else 0,
         "core": player["core"],
         "heavy": player["heavy"],
         "risk": player["risk"],
@@ -1641,6 +1783,8 @@ def apply_move(
         "firefly_choice": deepcopy(firefly_choice or firefly_choice_context),
         "firefly_domain_choice": firefly_domain_choice,
     }
+    if march_local:
+        event["march"] = march_local
     if version >= 19:
         if "domain" in effect_tags and event["domain_eligible"]:
             receiver_bonus = int(player.pop("daniya_domain_clash_only_steps", 0))
@@ -1651,7 +1795,222 @@ def apply_move(
         if xixi_fact:
             event["form_before"] = xixi_fact["form_before"]
             event["form_after"] = xixi_fact["form_after"]
+    if direct:
+        event["direct_points"] = True
+        event["balance"] = {
+            "schema": battle_balance.PROFILE_SCHEMA, "fighter_id": native,
+            "direct_points": True, "raw_gain": event["gain"], "native_raw_gain": special_base,
+            "effective_gain": event["gain"], "raw_reduction": event["opponent_reduction"],
+            "effective_reduction": event["opponent_reduction"],
+        }
+        if prime_bonus:
+            event["combo_note"] = "睡醒后全盛 +10"
+        if caster_bonus:
+            event["combo_note"] = f"术师补充指示物 +{caster_bonus}"
+    elif version >= 22:
+        common = Fraction(trait + tool_gain)
+        if positive_numeric and computed_numeric > 0:
+            common += (int(snapshot.get("level", 0)) + int(player.get("core", 0)) - penalty) * multiplier
+            common = min(common, directed_numeric)
+        observed = Fraction(mirror_fact.get("mimic_reference", 0)) * multiplier
+        native_floor = Fraction(mirror_fact.get("mimic_native_floor", 0)) * multiplier
+        calibrated_floor = native_floor * Fraction(battle_balance.bps(player, version, event), 10000)
+        passthrough = observed if observed > calibrated_floor else Fraction(0)
+        common_gain = common if numeric_direction == "self" else Fraction(0)
+        common_reduction = common if numeric_direction == "opponent" else Fraction(0)
+        raw_gain = Fraction(event["gain"])
+        native_recipe_gain = raw_gain
+        if observed:
+            selected = observed if passthrough else native_floor
+            native_recipe_gain = raw_gain - max(native_floor, observed) + selected
+        retained = min(max(Fraction(0), native_recipe_gain), common_gain + passthrough)
+        calibrated = retained + battle_balance.number(
+            player, native_recipe_gain - retained, version, event=event, stage="move-gain",
+        )
+        gain_floor = max(Fraction(0), -calibrated) if raw_gain >= 0 else Fraction(0)
+        calibrated += gain_floor
+        level0_bonus = (
+            int(player["balance_profile"].get("level0_gain_bonus", 0))
+            if positive_numeric and raw_gain > 0 and numeric_direction == "self" and not copy_context else 0
+        )
+        # 低等级补偿独立于本源倍率；不复活零贡献招式，照常接受后续取消与倍率。
+        calibrated += level0_bonus
+        common_gain += level0_bonus
+        player["weight"] += calibrated - raw_gain
+        event["gain"] = calibrated
+        raw_reduction = Fraction(event["opponent_reduction"])
+        retained_reduction = min(max(Fraction(0), raw_reduction), common_reduction)
+        calibrated_reduction = retained_reduction + battle_balance.number(
+            player, raw_reduction - retained_reduction, version, event=event, stage="move-reduction",
+        )
+        reduction_floor = max(Fraction(0), -calibrated_reduction) if raw_reduction >= 0 else Fraction(0)
+        event["opponent_reduction"] = calibrated_reduction + reduction_floor
+        event["balance_common_gain"] = common_gain
+        event["balance_common_reduction"] = retained_reduction
+        event["balance"] = {
+            "schema": battle_balance.PROFILE_SCHEMA, "fighter_id": snapshot["fighter_id"],
+            "gain_bps": battle_balance.bps(player, version, event), "raw_gain": native_recipe_gain + level0_bonus,
+            "unbalanced_event_gain": raw_gain + level0_bonus, "native_raw_gain": native_recipe_gain - retained,
+            "common_gain": common_gain,
+            **({"level0_gain_bonus": level0_bonus} if level0_bonus else {}),
+            "observation_gain": passthrough, "effective_gain": calibrated,
+            "observation_reference": observed, "observation_native_floor": native_floor,
+            "observation_calibrated_floor": calibrated_floor,
+            "gain_floor_adjustment": gain_floor, "reduction_floor_adjustment": reduction_floor,
+            "raw_reduction": raw_reduction, "common_reduction": retained_reduction,
+            "effective_reduction": event["opponent_reduction"], "elite_exempt": battle_balance.elite(player, event),
+        }
+        event["total"] = player["weight"]
+    if version >= 23:
+        from . import juejue_battle_v23
+
+        event["v23_draw_context"] = deepcopy(draw_context)
+        event["v23_joy_protected"] = (draw_context or {}).get("kind") == "resonance-joy"
+        if turn.get("v23_common_domain_frozen") and "domain" in event.get("functional_tags", ()):
+            event.update(domain_eligible=False, v23_late_domain_suppressed=True)
+            event["v23_domain_phase"] = "回响补招的领域招式不倒流已冻结的共同领域盘"
+        if event.get("xixi", {}).get("stop"):
+            event["v23_self_discarded_draw_contexts"] = deepcopy(turn.get("v23_draw_contexts", []))
+            turn["v23_draw_contexts"] = []
+        context = (draw_context or {}).get("mirror")
+        extra_contexts = mirror_battle.append_draw_contexts_v23(player, event, version=version)
+        if len(extra_contexts) != event["extra_draws"]:
+            raise BattleError("追加招式来源票据数量不符。")
+        turn.setdefault("v23_draw_contexts", []).extend(
+            {"kind": "extra-draw", "source_ordinal": ordinal, "mirror": deepcopy(item)}
+            for item in extra_contexts
+        )
+        event["miumiu_v23_draw_context"] = context
+        passive = juejue_battle_v23.event_bonus(player, event, side, seed, version, randbelow=randbelow)
+        if passive:
+            event["juejue_v23_passive"] = passive
+        if not is_firefly:
+            daniya_resonance.gain_context(player, event)
+    if version >= 20:
+        if version >= 21 and is_firefly:
+            # 对手溃败被动尚未入账；上下文恢复原值后只对整份贡献取整。
+            event["firefly_victory_before_context"] = {
+                "gain": Fraction(event["gain"]), "weight": Fraction(player["weight"]),
+                "opponent_reduction": Fraction(event.get("opponent_reduction", 0)),
+                **({"balance": deepcopy(event["balance"])} if version >= 22 else {}),
+            }
+        _round_event_victory(player, event)
+    if version >= 24 and march_local:
+        event["march_draw_weight"] = Fraction(player["weight"])
     return event
+
+
+def _round_event_victory(player: dict, event: dict) -> None:
+    """数值事件入账时取整，保留倍率/概率与粒子账本的精确值。"""
+
+    old_gain = Fraction(event.get("gain", 0))
+    old_reduction = Fraction(event.get("opponent_reduction", 0))
+    event["gain"] = round_victory(old_gain)
+    event["opponent_reduction"] = round_victory(event.get("opponent_reduction", 0))
+    player["weight"] = round_victory(Fraction(player["weight"]) + event["gain"] - old_gain)
+    event["total"] = player["weight"]
+    battle_balance.record_round(event, old_gain, old_reduction, stage="event")
+
+
+def _round_turn_victory(player: dict) -> None:
+    """全轮倍率结束后再次落整数账，逐招累计沿原时间线修正。"""
+
+    delta = Fraction(0)
+    for event in player["turn"]["events"]:
+        previous = Fraction(event.get("gain", 0))
+        previous_reduction = Fraction(event.get("opponent_reduction", 0))
+        event["gain"] = round_victory(previous)
+        event["opponent_reduction"] = round_victory(event.get("opponent_reduction", 0))
+        delta += event["gain"] - previous
+        event["total"] = round_victory(Fraction(event.get("total", 0)) + delta)
+        battle_balance.record_round(event, previous, previous_reduction, stage="turn")
+    player["weight"] = round_victory(Fraction(player["weight"]) + delta)
+
+
+def _register_dual_elite(state: dict) -> None:
+    """第二个原生彩蛋形态出现时锁定期限，不能随重启或后续施放重置。"""
+
+    if state["version"] < 20 or state.get("dual_elite"):
+        return
+    forms = []
+    for player in state["sides"]:
+        if player["snapshot"]["fighter_id"] == "daniya" and player.get("daniya_form") == "black-hole":
+            forms.append("black-hole")
+        elif xixi_battle.emperor(player):
+            forms.append("xixi-emperor")
+        else:
+            return
+    state["dual_elite"] = {
+        "started_round": state["round"], "deadline_round": state["round"] + 3,
+        "forms": tuple(forms), "limit": 3,
+        **({"phase": "mid-round"} if state["version"] >= 23 else {}),
+    }
+
+
+def _finalize_victory_ledger(state: dict, interactions: dict) -> tuple:
+    """后置倍率与无视完成后落整数账；取消金额按整数有效贡献重算。"""
+
+    records = []
+    for side, player in enumerate(state["sides"]):
+        adjustments = {int(a["ordinal"]): a for a in interactions["adjustments"][side]}
+        correction = Fraction(0)
+        timeline_delta = Fraction(0)
+        for event in player["turn"]["events"]:
+            gain = Fraction(event.get("gain", 0))
+            deduction = Fraction(adjustments.get(int(event["ordinal"]), {}).get("gain", 0))
+            effective = gain - deduction
+            rounded_effective = round_victory(effective)
+            rounded_gain = round_victory(gain)
+            correction += rounded_effective - effective
+            timeline_delta += rounded_gain - gain
+            if gain.denominator != 1 or Fraction(event.get("total", 0)).denominator != 1:
+                event["victory_rounding"] = {"exact_gain": gain, "exact_total": event.get("total", 0)}
+            event["gain"] = rounded_gain
+            previous_reduction = Fraction(event.get("opponent_reduction", 0))
+            event["opponent_reduction"] = round_victory(event.get("opponent_reduction", 0))
+            event["total"] = round_victory(Fraction(event.get("total", 0)) + timeline_delta)
+            if "balance" in event:
+                battle_balance.record_round(event, gain, previous_reduction, stage="interactions")
+                event["balance"].update(
+                    gain_after_rounding=event["gain"], reduction_after_rounding=event["opponent_reduction"],
+                    effective_gain_after_interactions=rounded_effective,
+                )
+            if int(event["ordinal"]) in adjustments:
+                adjustments[int(event["ordinal"])]["gain"] = rounded_gain - rounded_effective
+        before = Fraction(player["weight"])
+        player["weight"] = round_victory(before + correction, minimum=1)
+        records.append({"side": side, "before": before, "after": player["weight"],
+                        "effective_gain_delta": correction})
+    return tuple(records)
+
+
+def _finalize_post_positive_facts(sources, totals):
+    """只规范化事实，不重算已落账权重；原始分数另留字段以便审计。"""
+    for side in (0, 1):
+        entries = [(fact, field, sign) for fact, field, owner, sign in sources if owner == side]
+        if not entries:
+            continue
+        for fact, field, _sign in entries:
+            raw_field = f"raw_settlement_{field}" if fact.get("derived") and f"raw_{field}" in fact else f"raw_{field}"
+            fact[raw_field] = Fraction(fact[field])
+            fact[field] = round_victory(fact[field])
+        remainder = round_victory(totals[side]) - sum(sign * fact[field] for fact, field, sign in entries)
+        # 多份半整数逐项取整可能需要扣回多点，不能全部压给一条正收益
+        # 而制造负贡献。先在同向余额中确定性分摊，再调整反向项目。
+        direction = 1 if remainder > 0 else -1
+        ordered = sorted(entries, key=lambda item: abs(item[0][item[1]]), reverse=True)
+        for fact, field, sign in ordered:
+            if not remainder or sign != -direction:
+                continue
+            amount = min(abs(remainder), fact[field])
+            fact[field] -= amount
+            change = direction * amount
+            fact["ledger_rounding_delta"] = fact.get("ledger_rounding_delta", 0) + change
+            remainder -= change
+        if remainder:
+            fact, field, sign = next(item for item in ordered if item[2] == direction)
+            fact[field] += abs(remainder)
+            fact["ledger_rounding_delta"] = fact.get("ledger_rounding_delta", 0) + remainder
 
 
 def move_weight_units(
@@ -1696,8 +2055,12 @@ def move_weight_units(
         if player.get("firefly_form") == FIREFLY_FORM_FIREFLY:
             units -= MOVE_WEIGHT_SCALE // 10
     if version >= 19:
-        units = daniya_battle.move_weight_units(player, move, units)
+        units = daniya_battle.move_weight_units(player, move, units, version=version)
         units = xixi_battle.move_weight_units(player, move, round_number, units)
+        if version >= 20 and move.move_id == "luoli-sleep" and player["turn"].get("luoli_sleep_blocked"):
+            return Fraction(0)
+        if version >= 23:
+            units += mirror_battle.draw_weight_bonus_v23(player, move, version=version)
         return max(Fraction(0), Fraction(units))
     return max(1, units)
 
@@ -1709,14 +2072,25 @@ def _apply_firefly_event_context(state: dict, side: int, event: dict) -> None:
     if miumiu.effective_fighter(player) != "firefly":
         return
     if event.get("effects_disabled"):
+        collapse_number = Fraction if state["version"] >= 21 else int
+        event.pop("firefly_victory_before_context", None)
         event.update(
             firefly_collapse_passive_gain=Fraction(0),
-            firefly_target_collapse_before=int(state["sides"][1 - side].get("firefly_collapse", 0)),
-            firefly_target_collapse_after_pending=int(state["sides"][1 - side].get("firefly_collapse", 0)),
+            firefly_target_collapse_before=collapse_number(state["sides"][1 - side].get("firefly_collapse", 0)),
+            firefly_target_collapse_after_pending=collapse_number(state["sides"][1 - side].get("firefly_collapse", 0)),
         )
         return
     if state["version"] >= 18:
+        exact = event.pop("firefly_victory_before_context", None) if state["version"] >= 21 else None
+        if exact is not None:
+            player["weight"] = exact["weight"]
+            event["gain"] = exact["gain"]
+            event["opponent_reduction"] = exact["opponent_reduction"]
+            if "balance" in exact:
+                event["balance"] = exact["balance"]
         firefly_battle.event_context(state, side, event)
+        if state["version"] >= 21:
+            _round_event_victory(player, event)
         return
     target = state["sides"][1 - side]
     turn = player["turn"]
@@ -1797,13 +2171,13 @@ def play_chunk(state: dict, side: int, seed: str, *, chunk_size: int = MOVE_CHUN
             if not moves:
                 raise BattleError("达妮娅·世界的冻结招式盘已经失效，不能重新抽取。")
         elif firefly_choice is not None:
-            moves = fighter_moves("firefly", state["version"])
+            moves = fighter_moves("firefly", state["version"], level=player["snapshot"].get("level", 0))
         elif forced_yilu_operator:
-            moves = tuple(move for move in YILU_MOVES if "yilu-operator" in move.tags)
+            moves = tuple(move for move in fighter_moves("yilu", state["version"]) if "yilu-operator" in move.tags)
         elif forced_yilu_specialist:
             moves = tuple(
                 move
-                for move in YILU_MOVES
+                for move in fighter_moves("yilu", state["version"])
                 if "yilu-operator" in move.tags and "yilu-medic" not in move.tags and "yilu-specialist" not in move.tags
             )
         elif player.get("miumiu_wheel"):
@@ -1811,14 +2185,21 @@ def play_chunk(state: dict, side: int, seed: str, *, chunk_size: int = MOVE_CHUN
         elif fighter_id == "juejue":
             moves = fighter_form_moves(fighter_id, player["juejue_form"], state["version"])
         elif fighter_id == "daniya":
-            moves = fighter_form_moves(fighter_id, player["daniya_form"], state["version"])
+            form = player["daniya_form"]
+            if state["version"] >= 26 and not forced_milk and daniya_v26.finisher_due(player):
+                form = "black-hole"
+            moves = fighter_form_moves(
+                fighter_id, form, state["version"], level=player["snapshot"].get("level", 0)
+            )
         elif fighter_id == "firefly":
-            moves = fighter_form_moves(fighter_id, player["firefly_form"], state["version"])
+            moves = fighter_form_moves(
+                fighter_id, player["firefly_form"], state["version"], level=player["snapshot"].get("level", 0)
+            )
         else:
             moves = (
                 fighter_form_moves(fighter_id, player.get("xixi_form", "xixi-celestial"), state["version"])
                 if fighter_id == "xixi"
-                else fighter_moves(fighter_id, state["version"])
+                else fighter_moves(fighter_id, state["version"], level=player["snapshot"].get("level", 0))
             )
         if not player.get("miumiu_wheel") and not forced_daniya_world and not forced_milk:
             moves = (*moves, *miumiu.blank_moves(player))
@@ -1861,6 +2242,8 @@ def play_chunk(state: dict, side: int, seed: str, *, chunk_size: int = MOVE_CHUN
         if observations:
             player["turn"]["miumiu_observed"] = deepcopy(observations[1 - side])
         selected_move = ASAMU_MOVES[7] if forced_milk else original_move
+        if forced_milk and state["version"] >= 26 and fighter_id != "juejue":
+            selected_move = fighter_moves("asamu", state["version"])[7]
         if forced_milk:
             player["turn"]["forced_milk_dragon_used"] += 1
         if forced_yilu_operator:
@@ -1902,6 +2285,17 @@ def play_chunk(state: dict, side: int, seed: str, *, chunk_size: int = MOVE_CHUN
             ),
         )
         _apply_firefly_event_context(state, side, event)
+        if state["version"] >= 23:
+            if miumiu.effective_fighter(player) == "firefly":
+                daniya_resonance.gain_context(player, event)
+                _round_event_victory(player, event)
+            mirror_battle.adjust_numeric_v23(
+                player, event, version=state["version"],
+                draw_context=event.get("miumiu_v23_draw_context"), round_value=round_victory,
+            )
+            if state.get("battle_v23_frozen") and "domain" in event.get("functional_tags", ()):
+                event.update(domain_eligible=False, v23_late_domain_suppressed=True)
+                event["v23_domain_phase"] = "回响补招的领域招式不倒流已冻结的共同领域盘"
         if player.get("miumiu_wheel") and event.get("form_before") != event.get("form_after"):
             # A copied switching skill immediately unlocks the corresponding local form.
             player["miumiu_wheel"] = []
@@ -1930,6 +2324,7 @@ def play_chunk(state: dict, side: int, seed: str, *, chunk_size: int = MOVE_CHUN
             )
             player["turn"]["events"].append(deepcopy(auto))
             events.append(auto)
+    _register_dual_elite(state)
     return events
 
 
@@ -1955,10 +2350,13 @@ def _remaining_event_gain(cancelled: list[dict[int, dict]], side: int, event: di
 
 
 def _reduce_event(
-    cancelled: list[dict[int, dict]], side: int, event: dict, amount: int | Fraction, reason: str
+    cancelled: list[dict[int, dict]], side: int, event: dict, amount: int | Fraction, reason: str,
+    *, kind: str = "fixed", factor: Fraction | None = None, rounding: str | None = None, family: str | None = None,
 ) -> Fraction:
     """Deduct at most the still-effective part of an event and retain every reason."""
 
+    if event.get("v23_joy_protected"):
+        return Fraction(0)
     entry = cancelled[side].setdefault(
         int(event["ordinal"]), {"ordinal": int(event["ordinal"]), "gain": Fraction(0), "reasons": []}
     )
@@ -1966,6 +2364,17 @@ def _reduce_event(
     requested = max(Fraction(0), Fraction(amount))
     applied = min(requested, max(Fraction(0), remaining))
     entry["gain"] += applied
+    if "v23_draw_context" in event:
+        operation = {"kind": kind, "requested": requested, "applied": applied, "reason": reason}
+        if family:
+            operation["family"] = family
+        if kind == "factor":
+            operation.update(remaining_before=remaining,
+                             factor=(Fraction(factor) if factor is not None else
+                                     max(Fraction(0), 1 - requested / remaining) if remaining > 0 else Fraction(1)))
+            if rounding:
+                operation["rounding"] = rounding
+        entry.setdefault("v23_operations", []).append(operation)
     if reason not in entry["reasons"]:
         entry["reasons"].append(reason)
     return applied
@@ -1974,11 +2383,18 @@ def _reduce_event(
 def _cancel_event(cancelled: list[dict[int, dict]], side: int, event: dict, reason: str) -> Fraction:
     """令该招式当前全部自方胜率贡献归零；功能与对方减益不回滚。"""
 
+    if event.get("v23_joy_protected") and not reason.startswith("回响·怒"):
+        return Fraction(0)
     entry = cancelled[side].setdefault(
         int(event["ordinal"]), {"ordinal": int(event["ordinal"]), "gain": Fraction(0), "reasons": []}
     )
     applied = _remaining_event_gain(cancelled, side, event)
     entry["gain"] += applied
+    if "v23_draw_context" in event:
+        entry["v23_whole_cancel"] = True
+        entry.setdefault("v23_operations", []).append({
+            "kind": "whole", "requested": max(Fraction(0), applied), "applied": applied, "reason": reason,
+        })
     if reason not in entry["reasons"]:
         entry["reasons"].append(reason)
     return applied
@@ -2123,12 +2539,12 @@ def _available_moves(player: dict, version: int = BATTLE_VERSION) -> tuple[Move,
     if fighter_id == "juejue":
         return fighter_form_moves(fighter_id, player["juejue_form"], version)
     if fighter_id == "daniya":
-        return fighter_form_moves(fighter_id, player["daniya_form"], version)
+        return fighter_form_moves(fighter_id, player["daniya_form"], version, level=player["snapshot"].get("level", 0))
     if fighter_id == "firefly":
-        return fighter_form_moves(fighter_id, player["firefly_form"], version)
+        return fighter_form_moves(fighter_id, player["firefly_form"], version, level=player["snapshot"].get("level", 0))
     if fighter_id == "xixi":
         return fighter_form_moves(fighter_id, player.get("xixi_form", "xixi-celestial"), version)
-    return fighter_moves(fighter_id, version)
+    return fighter_moves(fighter_id, version, level=player["snapshot"].get("level", 0))
 
 
 def _asamu_domain_copies(state: dict, seed: str, domain: dict | None) -> tuple[dict, ...]:
@@ -2143,7 +2559,10 @@ def _asamu_domain_copies(state: dict, seed: str, domain: dict | None) -> tuple[d
     opponent_side = 1 - side
     opponent = state["sides"][opponent_side]
     source_moves = _available_moves(opponent, state["version"])
-    wheel = tuple((index, move_weight_units(opponent, move)) for index, move in enumerate(source_moves))
+    wheel = tuple((index, move_weight_units(opponent, move,
+                                          version=state["version"] if state["version"] >= 23 else 22,
+                                          round_number=state["round"] if state["version"] >= 23 else 1))
+                  for index, move in enumerate(source_moves))
     copies: list[dict] = []
     for slot in range(1, 3):
         index, roll = choose(
@@ -2237,18 +2656,63 @@ def _juejue_domain_auto_mimic(state: dict, seed: str, domain: dict | None) -> di
     return event
 
 
+def _clear_joy_ordinary_ignores(state: dict) -> None:
+    for player in state["sides"]:
+        for event in player["turn"]["events"]:
+            if event.get("v23_joy_protected"):
+                for key in ("xixi_ignored", "daniya_ignored", "daniya_current_cancelled"):
+                    if event.pop(key, None):
+                        event.setdefault("v23_joy_blocked_effects", []).append(key)
+
+
 def _settle_interactions(state: dict, seed: str) -> dict:
     cancelled: list[dict[int, dict]] = [{}, {}]
     initial_daniya_records = []
     if state["version"] >= 19:
         for player in state["sides"]:
-            xixi_battle.finalize_turn(player)
+            before_flat = {event["ordinal"]: Fraction(event["gain"]) for event in player["turn"]["events"]}
+            xixi_battle.finalize_turn(player, version=state["version"])
+            if state["version"] >= 23:
+                correction = Fraction(0)
+                factor = Fraction(player.get("daniya_resonance_gain_factor", 1))
+                for event in player["turn"]["events"]:
+                    delta = Fraction(event["gain"]) - before_flat[event["ordinal"]]
+                    extra = delta * (factor - 1)
+                    event["gain"] += extra
+                    player["weight"] += extra
+                    correction += extra
+                    event["total"] += correction
+                    if extra:
+                        event.setdefault("daniya_resonance_facts", []).append({
+                            "kind": "xixi-flat-gain-factor", "before": delta, "after": delta * factor,
+                            "factor": factor,
+                        })
+            if state["version"] >= 20:
+                _round_turn_victory(player)
         daniya_battle.prepare_debuffs(state)
         initial_daniya_records = daniya_battle.prepare_current_moves(state, cancelled, cancel=_cancel_event)
-    domain = _domain_resolution(state, seed, cancelled)
+    resonance_records = []
+    if state["version"] >= 23:
+        resonance_records = daniya_resonance.anger_cancellations(
+            state, seed=seed, choose=choose, cancelled=cancelled, cancel=_cancel_event,
+        )
+    domain = (
+        _frozen_domain_v23(state, cancelled)
+        if state["version"] >= 23 and state.get("battle_v23_frozen")
+        else _domain_resolution(state, seed, cancelled)
+    )
+    if state["version"] >= 23 and state.get("battle_v23_reference_preview"):
+        state["battle_v23_preview_domain"] = deepcopy(domain)
+        state["battle_v23_preview_domain_ordinals"] = [
+            [event["ordinal"] for event in player["turn"]["events"]
+             if "domain" in event.get("tags", ()) and event.get("domain_eligible", True)
+             and not event.get("domain_reentry_suppressed")]
+            for player in state["sides"]
+        ]
     version = state["version"]
     round_number = state["round"]
     post_positive_gains = [Fraction(0), Fraction(0)]
+    post_positive_sources = []
     hourglass_sides = {i for i, p in enumerate(state["sides"]) if version >= 19 and p["turn"].get("xixi_hourglass")}
     hourglass_suppressions = []
 
@@ -2260,13 +2724,20 @@ def _settle_interactions(state: dict, seed: str) -> dict:
             return Fraction(0)
         return _cancel_event(entries, target, event, reason)
 
-    def reduce_enemy(entries, target, event, amount, reason):
+    def reduce_enemy(entries, target, event, amount, reason, *, kind="fixed", factor=None, rounding=None, family=None):
         if target in hourglass_sides:
             hourglass_suppressions.append(
                 {"target_side": target, "source_side": 1 - target, "ordinal": event["ordinal"], "reason": reason}
             )
             return Fraction(0)
-        return _reduce_event(entries, target, event, amount, reason)
+        return _reduce_event(entries, target, event, amount, reason,
+                             kind=kind, factor=factor, rounding=rounding, family=family)
+
+    def reduce_enemy_factor(entries, target, event, amount, reason):
+        return reduce_enemy(entries, target, event, amount, reason, kind="factor", family="xixi")
+
+    def reduce_enemy_starfield(entries, target, event, amount, reason):
+        return reduce_enemy(entries, target, event, amount, reason, kind="factor", family="firefly")
 
     daniya_damage_immunity_sides = {
         side for side, player in enumerate(state["sides"]) if player["turn"].get("daniya_world_damage_immunity")
@@ -2424,7 +2895,10 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 if not event.get("has_numeric_contribution") or remaining <= 0:
                     continue
                 deduction = remaining - remaining // 2
-                applied = reduce_enemy(cancelled, attacker, event, deduction, "时之沙·沙之形体")
+                applied = reduce_enemy(cancelled, attacker, event, deduction, "时之沙·沙之形体", **(
+                    {"kind": "factor", "factor": Fraction(1, 2), "rounding": "floor", "family": "sand-body"}
+                    if version >= 23 else {}
+                ))
                 sand.update(
                     selected_ordinal=int(event["ordinal"]),
                     original_gain=remaining,
@@ -2510,8 +2984,15 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 record["selected_ordinal"] = selected
                 record["target_roll"] = target_roll
                 record["cancelled_gain"] = cancel_enemy(cancelled, attacker, event, "干员放置·重装")
-                record["opponent_reduction"] = Fraction(5)
-                yilu_defender_reductions[attacker] += 5
+                balances = []
+                reduction = battle_balance.number(
+                    state["sides"][defender], Fraction(5), version,
+                    stage="defender-reduction", records=balances,
+                )
+                record["opponent_reduction"] = reduction
+                if version >= 22:
+                    record["balance_adjustments"] = balances
+                yilu_defender_reductions[attacker] += reduction
             elif chance.get("hit") and attacker in hourglass_sides:
                 record["suppressed_by_hourglass"] = True
             elif chance.get("hit") and attacker in daniya_damage_immunity_sides:
@@ -2571,10 +3052,25 @@ def _settle_interactions(state: dict, seed: str) -> dict:
             remaining=_remaining_event_gain,
             reduce=reduce_enemy,
             cancel=cancel_enemy,
+            version=version,
         )
+        if 20 <= version < 21:
+            mirror_records.extend(mirror_battle.prepare_debts(
+                state, cancelled, protected_juejue_sides | daniya_damage_immunity_sides | hourglass_sides,
+                seed, choose=choose, cancel=cancel_enemy, version=version,
+            ))
 
     firefly_starfield_adjustments = []
-    if version >= 18:
+    firefly_condition_weights = [
+        Fraction(player["weight"]) - sum(entry["gain"] for entry in cancelled[side].values())
+        for side, player in enumerate(state["sides"])
+    ]
+    firefly_condition_event_gains = [
+        {int(event["ordinal"]): _remaining_event_gain(cancelled, side, event)
+         for event in player["turn"]["events"]}
+        for side, player in enumerate(state["sides"])
+    ]
+    if 18 <= version < 21:
         firefly_starfield_adjustments = firefly_battle.prepare_starfield(
             state,
             cancelled,
@@ -2583,6 +3079,7 @@ def _settle_interactions(state: dict, seed: str) -> dict:
             reduce=reduce_enemy,
         )
     daniya_v19_records, xixi_records = list(initial_daniya_records), []
+    goliath_gains = [Fraction(0), Fraction(0)]
     if version >= 19:
         protected = protected_juejue_sides | daniya_damage_immunity_sides | hourglass_sides
         daniya_v19_records.extend(
@@ -2597,6 +3094,12 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 cancel=cancel_enemy,
             )
         )
+        joy_before_xixi = [
+            [(event, Fraction(event["gain"]), Fraction(event.get("opponent_reduction", 0)))
+             for event in player["turn"]["events"] if event.get("v23_joy_protected")
+             and not event.get("daniya_anger_numeric_invalidated")]
+            for player in state["sides"]
+        ] if version >= 23 else []
         xixi_records.extend(
             xixi_battle.prepare_interactions(
                 state,
@@ -2606,10 +3109,66 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 seed,
                 choose=choose,
                 remaining=_remaining_event_gain,
-                reduce=reduce_enemy,
+                reduce=reduce_enemy_factor,
                 cancel=cancel_enemy,
             )
         )
+        if version >= 23:
+            for side, entries in enumerate(joy_before_xixi):
+                player = state["sides"][side]
+                own_factor = Fraction(13, 10) if player["turn"].get("xixi_reality") else Fraction(1)
+                for event, gain, reduction in entries:
+                    desired_gain = gain * own_factor
+                    player["weight"] += desired_gain - Fraction(event["gain"])
+                    event["gain"] = desired_gain
+                    event["opponent_reduction"] = reduction * own_factor
+                    event["v23_joy_equipment_factor"] = own_factor
+            _clear_joy_ordinary_ignores(state)
+    domain_ignore_choices = {}
+    if version >= 21:
+        # 晚阶段领域无视的目标盘独立于数值欠债；提前冻结专门无视标记，
+        # 让新账单/过敏/扰动读最终来源资格。真实领域数值仍在原阶段落账。
+        if version < 26 and domain and domain.get("hit_side") in (0, 1):
+            preview = deepcopy(state)
+            hit = int(domain["hit_side"])
+            preview["sides"][hit]["turn"]["events"] = [
+                event for event in preview["sides"][hit]["turn"]["events"]
+                if event.get("daniya_v19") and event.get("form_before") != "staging"
+                and event["move_id"].endswith("-domain")
+            ]
+
+            def freeze_domain_choice(seed_value, key, wheel, **kwargs):
+                selected = choose(seed_value, key, wheel, **kwargs)
+                domain_ignore_choices[key] = selected
+                return selected
+
+            preview_records = daniya_battle.domain_effects(
+                preview, deepcopy(domain), deepcopy(cancelled),
+                protected_juejue_sides | daniya_damage_immunity_sides,
+                seed=seed, choose=freeze_domain_choice, remaining=_remaining_event_gain, cancel=cancel_enemy,
+            )
+            for fact in preview_records:
+                if fact.get("kind") == "domain-ignore":
+                    target = 1 - int(fact["side"])
+                    event = next(e for e in state["sides"][target]["turn"]["events"]
+                                 if e["ordinal"] == fact["ordinal"])
+                    event["daniya_ignored"] = True
+        if version >= 23:
+            _clear_joy_ordinary_ignores(state)
+        mirror_records.extend(mirror_battle.apply_directed_transfers(
+            state, protected_juejue_sides | daniya_damage_immunity_sides | hourglass_sides,
+        ))
+        debt_records = mirror_battle.prepare_debts(
+            state, cancelled, protected_juejue_sides | daniya_damage_immunity_sides | hourglass_sides,
+            seed, choose=choose, cancel=cancel_enemy, version=version,
+        )
+        mirror_records.extend(debt_records)
+        for fact in debt_records:
+            side = fact["side"]
+            firefly_condition_weights[side] -= sum(
+                firefly_condition_event_gains[side].get(int(selected["ordinal"]), Fraction(0))
+                for selected in fact["selected"]
+            )
     adjustments = []
     for side, entries in enumerate(cancelled):
         deduction = sum(entry["gain"] for entry in entries.values())
@@ -2617,6 +3176,7 @@ def _settle_interactions(state: dict, seed: str) -> dict:
         adjustments.append(tuple(entries[key] for key in sorted(entries)))
 
     firefly_post_adjustment_weights = [Fraction(p["weight"]) for p in state["sides"]]
+    cancellation_before_domains = [sum(e["gain"] for e in entries.values()) for entries in cancelled]
 
     # 领域战胜方通常只翻倍第一份仍有效领域。Battle v10先为五条猪补齐
     # 单方命中翻倍；Battle v11起统一为所有战斗猪在8:2单方领域命中时
@@ -2640,6 +3200,7 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 event
                 for event in state["sides"][boost_side]["turn"].get("events", ())
                 if "domain" in event.get("tags", ())
+                and not event.get("daniya_v26")
                 and not event.get("domain_reentry_suppressed")
                 and event.get("domain_eligible", True)
                 and _remaining_event_gain(cancelled, boost_side, event) > 0
@@ -2665,38 +3226,82 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                     bonus_gain=bonus,
                     boost_reason=boost_reason,
                 )
+                if version >= 21:
+                    post_positive_sources.append((domain, "bonus_gain", boost_side, 1))
 
     if version >= 19:
+        def domain_choose(seed_value, key, wheel, **kwargs):
+            if key in domain_ignore_choices:
+                return domain_ignore_choices[key]
+            return choose(seed_value, key, wheel, **kwargs)
+
         daniya_domains = daniya_battle.domain_effects(
             state,
             domain,
             cancelled,
             protected_juejue_sides | daniya_damage_immunity_sides,
             seed=seed,
-            choose=choose,
+            choose=domain_choose,
             remaining=_remaining_event_gain,
             cancel=cancel_enemy,
+            queue_debt=march_battle_bridge.queue_debt,
         )
         daniya_v19_records.extend(daniya_domains)
         for fact in daniya_domains:
             post_positive_gains[fact["side"]] += max(Fraction(0), Fraction(fact.get("gain", 0)))
+            if version >= 21 and "gain" in fact:
+                post_positive_sources.append((fact, "gain", fact["side"], 1))
     domain_effects: list[str] = list((domain or {}).get("mirror_effects", ()))
+    firefly_pursuit_text_index = None
+    firefly_pursuit_hostile = False
     auto_mimic = None
     extra_round_reduction = list(yilu_defender_reductions)
+    if version >= 21:
+        for fact in yilu_defender_results:
+            source = next((e for e in state["sides"][fact["side"]]["turn"]["events"]
+                           if e["ordinal"] == fact["source_ordinal"]), {})
+            if not mirror_battle.directed_source_active(source):
+                extra_round_reduction[fact["target_side"]] -= fact["opponent_reduction"]
+                fact["opponent_reduction"] = 0
+                fact["directed_reduction_suppressed"] = True
     if domain is not None and domain.get("hit_side") in (0, 1):
         hit_side = int(domain["hit_side"])
         target = 1 - hit_side
         hit_fighter_ids = set(domain["domain_fighter_ids"][hit_side])
+
+        def active_domain_source(fighter_id, move_id=None):
+            if version < 21:
+                return True
+            return any(
+                e.get("domain_eligible", True) and "domain" in e.get("tags", ())
+                and _event_fighter_id(state, hit_side, e) == fighter_id
+                and (move_id is None or (e.get("functional_move_id") or e.get("move_id")) == move_id)
+                and mirror_battle.directed_source_active(e)
+                for e in state["sides"][hit_side]["turn"]["events"]
+            )
+
+        def queue_domain_debt(fighter_id, move_id=None):
+            source = next((e for e in state["sides"][hit_side]["turn"]["events"]
+                           if e.get("domain_eligible", True) and "domain" in e.get("tags", ())
+                           and _event_fighter_id(state, hit_side, e) == fighter_id
+                           and (move_id is None or (e.get("functional_move_id") or e.get("move_id")) == move_id)
+                           and mirror_battle.directed_source_active(e)), {})
+            march_battle_bridge.queue_debt(
+                state, target, hit_side, source.get("ordinal", 0), 1, move_id or fighter_id + "-domain",
+            )
+
         if "gojo" in hit_fighter_ids:
-            if target not in protected_juejue_sides and target not in hourglass_sides:
-                state["sides"][target]["next_debt"] += 1
+            if (target not in protected_juejue_sides and target not in hourglass_sides
+                    and active_domain_source("gojo")):
+                queue_domain_debt("gojo")
                 domain_effects.append("无量空处命中：对方下回合出招数-1")
             else:
                 domain["cross_debuff_suppressed"] = True
         if _domain_has(domain, hit_side, "juejue", "sand-domain"):
             state["sides"][hit_side]["next_action_bonus"] += 1
-            if target not in protected_juejue_sides and target not in hourglass_sides:
-                state["sides"][target]["next_debt"] += 1
+            if (target not in protected_juejue_sides and target not in hourglass_sides
+                    and active_domain_source("juejue", "sand-domain")):
+                queue_domain_debt("juejue", "sand-domain")
                 domain_effects.append("荒时之沙命中：自己下回合+1招，对方下回合-1招")
             else:
                 domain["cross_debuff_suppressed"] = True
@@ -2800,49 +3405,161 @@ def _settle_interactions(state: dict, seed: str) -> dict:
         if _domain_has(domain, hit_side, "yilu", "yilu-domain"):
             player = state["sides"][hit_side]
             player["next_action_bonus"] += 1
-            player["yilu_next_round_base_bonus"] = int(player.get("yilu_next_round_base_bonus", 0)) + 1
+            player["yilu_next_round_base_bonus"] = (
+                int(player.get("yilu_next_round_base_bonus", 0)) + (3 if version >= 26 else 1)
+            )
             trigger = "领域战获胜" if domain.get("mode") == "clash" else "领域命中"
-            domain_effects.append(f"末日方舟{trigger}：获得明日，下回合+1招且该回合所有招式基础胜率+1")
+            power = 3 if version >= 26 else 1
+            domain_effects.append(f"末日方舟{trigger}：获得明日，下回合+1招且该回合所有招式基础胜率+{power}")
         if _domain_has(domain, hit_side, "firefly", "firefly-falling-sky"):
             player = state["sides"][hit_side]
-            firefly_domain_gain = mirror_battle.gain(player, 12) if version >= 17 else Fraction(12)
+            balances = []
+            native_gain = battle_balance.number(
+                player, 24 if version >= 26 else 12, version, stage="firefly-pursuit", records=balances,
+            )
+            if version >= 23:
+                native_gain *= Fraction(player.get("daniya_resonance_gain_factor", 1))
+            firefly_domain_gain = (
+                mirror_battle.gain(player, native_gain, version=version) if version >= 17 else native_gain
+            )
             if version >= 19:
                 firefly_domain_gain = xixi_battle.gain(player, firefly_domain_gain)
             player["weight"] += firefly_domain_gain
             post_positive_gains[hit_side] += max(Fraction(0), firefly_domain_gain)
+            if version >= 21:
+                domain["firefly_pursuit_gain"] = firefly_domain_gain
+                if version >= 23:
+                    domain["firefly_pursuit_resonance_factor"] = Fraction(player.get("daniya_resonance_gain_factor", 1))
+                if version >= 22:
+                    domain["balance_adjustments"] = balances
+                post_positive_sources.append((domain, "firefly_pursuit_gain", hit_side, 1))
             player["turn"]["firefly_self_exhaust_delta_units"] = Fraction(
                 player["turn"].get("firefly_self_exhaust_delta_units", 0)
             )
             target_turn = state["sides"][target]["turn"]
             full_collapse = version >= 18 and any(
                 e.get("firefly_domain_followup") and Fraction(e.get("firefly_target_collapse_after_pending", 0)) >= 3
+                and (version < 21 or mirror_battle.directed_source_active(e))
                 for e in player["turn"]["events"]
             )
             if full_collapse and target not in hourglass_sides and target not in protected_juejue_sides:
-                extra_round_reduction[target] += 15
+                extra_round_reduction[target] += battle_balance.number(
+                    player, 30 if version >= 26 else 15, version, stage="firefly-pursuit-reduction", records=balances,
+                )
                 target_turn["firefly_self_exhaust_delta_units"] = (
                     Fraction(target_turn.get("firefly_self_exhaust_delta_units", 0)) + 2
                 )
-                domain_effects.append("焦土陨击满溃败追加：对手胜率-15、本回合力竭权重+0.2")
-            if target not in hourglass_sides and target not in protected_juejue_sides:
+                domain_effects.append(
+                    "焦土陨击满溃败追加：独立敌减权（最终金额见本轮减权账）、本回合力竭权重+0.2"
+                    if version >= 22 else "焦土陨击满溃败追加：对手胜率-15、本回合力竭权重+0.2"
+                )
+            if (target not in hourglass_sides and target not in protected_juejue_sides
+                    and active_domain_source("firefly", "firefly-falling-sky")):
+                firefly_pursuit_hostile = True
                 target_turn["firefly_self_exhaust_delta_units"] = Fraction(
                     target_turn.get("firefly_self_exhaust_delta_units", 0)
                 ) + Fraction(3, 2)
             else:
                 domain["cross_debuff_suppressed"] = True
             trigger = "领域战获胜" if domain.get("mode") == "clash" else "领域命中"
+            firefly_pursuit_text_index = len(domain_effects)
             domain_effects.append(
                 f"自破碎的天空坠落{trigger}：追加Δ指令-焦土陨击，自己胜率+{weight_label(firefly_domain_gain)}、对手本回合力竭权重+0.15"
             )
 
-    if version >= 18:
-        firefly_starfield_adjustments.extend(
-            firefly_battle.starfield_followups(
-                state,
-                firefly_post_adjustment_weights,
-                domain,
-            )
+    if version >= 21:
+        # 最后一次领域无视也可能取消星河来源。先完成所有定向取消，
+        # 再应用星河减益；已经落账的领域取消不能重复扣除。
+        cancellation_before_starfield = [sum(e["gain"] for e in entries.values()) for entries in cancelled]
+        firefly_starfield_adjustments = firefly_battle.prepare_starfield(
+            state, cancelled, protected_juejue_sides | daniya_damage_immunity_sides | hourglass_sides,
+            remaining=_remaining_event_gain, reduce=reduce_enemy_starfield if version >= 23 else reduce_enemy,
+            condition_weights=firefly_condition_weights,
         )
+        for side, entries in enumerate(cancelled):
+            total = sum(e["gain"] for e in entries.values())
+            state["sides"][side]["weight"] -= total - cancellation_before_starfield[side]
+            firefly_post_adjustment_weights[side] -= total - cancellation_before_domains[side]
+        adjustments = [tuple(entries[key] for key in sorted(entries)) for entries in cancelled]
+    if version >= 18:
+        followups = firefly_battle.starfield_followups(state, firefly_post_adjustment_weights, domain)
+        firefly_starfield_adjustments.extend(followups)
+        if version >= 21:
+            for fact in followups:
+                target = fact["target_side"]
+                post_positive_gains[target] = max(Fraction(0), post_positive_gains[target] - fact["deduction"])
+                post_positive_sources.append((fact, "deduction", target, -1))
+
+    integer_ledger = ()
+    if version >= 23:
+        _clear_joy_ordinary_ignores(state)
+        mirror_records.extend(mirror_battle.finalize_numeric_v23(
+            state, cancelled, remaining=_remaining_event_gain, round_value=round_victory,
+        ))
+        adjustments = [tuple(entries[key] for key in sorted(entries)) for entries in cancelled]
+    march_facts = []
+    if version >= 24:
+        def march_reduce(entries, target, event, amount, reason):
+            if target in protected_juejue_sides or target in daniya_damage_immunity_sides:
+                return Fraction(0)
+            applied = reduce_enemy(entries, target, event, amount, reason)
+            state["sides"][target]["weight"] -= applied
+            return applied
+
+        def march_cost(side, event, amount):
+            # chronological 付款额度来自该源的出手快照；后来的数值取消不退费。
+            paid = max(Fraction(0), Fraction(amount))
+            state["sides"][side]["weight"] -= paid
+            return paid
+
+        march_facts = march_battle_bridge.settle(
+            state, domain, cancelled, seed=seed, choose=choose, remaining=_remaining_event_gain,
+            reduce=march_reduce, cost=march_cost,
+            protected=protected_juejue_sides | daniya_damage_immunity_sides,
+            hourglass=hourglass_sides, future=future_simulations, dragons=daniya_dragon_images,
+            sand=sand_bodies, zeroes=zeroes, defenders=yilu_defender_results,
+            extra_reductions=extra_round_reduction,
+            mirror_records=mirror_records,
+        )
+        for fact in march_facts:
+            if "gain" in fact:
+                post_positive_gains[fact["side"]] += max(Fraction(0), Fraction(fact["gain"]))
+                post_positive_sources.append((fact, "gain", fact["side"], 1))
+            if fact["kind"] == "freeze" and fact.get("hit"):
+                target = fact["target_side"]
+                suppressed = target in protected_juejue_sides or target in hourglass_sides
+                fact["suppressed"] = suppressed
+                if not suppressed:
+                    march_battle_bridge.queue_debt(
+                        state, target, fact["side"], fact["source_ordinal"], fact["debt"], "march-freeze",
+                    )
+        adjustments = [tuple(entries[key] for key in sorted(entries)) for entries in cancelled]
+    if version >= 26:
+        firefly_battle.settle_entry_bonus(state, cancelled, remaining=_remaining_event_gain)
+    if version >= 21:
+        # 有效事件的取整差额属于整份胜权，必须在比较、交换和真伤之前落账。
+        # 之后绝不能把它再加回原拥有者，也不能绕过真伤倍率。
+        integer_ledger = _finalize_victory_ledger(state, {"adjustments": adjustments})
+        for side, fact in enumerate(integer_ledger):
+            post_positive_gains[side] += (
+                round_victory(fact["before"] + fact["effective_gain_delta"])
+                - fact["before"] - fact["effective_gain_delta"]
+            )
+        _finalize_post_positive_facts(post_positive_sources, post_positive_gains)
+        if version >= 24:
+            for side, player in enumerate(state["sides"]):
+                if player["turn"].get("march_settled_round") == round_number:
+                    player["turn"]["march_settled_facts"] = deepcopy([
+                        fact for fact in march_facts if fact["side"] == side and fact["kind"] not in
+                        {"extra-draw", "count-bonus", "next-shield"}
+                    ])
+        if firefly_pursuit_text_index is not None:
+            trigger = "领域战获胜" if domain.get("mode") == "clash" else "领域命中"
+            suffix = "、对手本回合力竭权重+0.15" if firefly_pursuit_hostile else ""
+            domain_effects[firefly_pursuit_text_index] = (
+                f"自破碎的天空坠落{trigger}：追加Δ指令-焦土陨击，"
+                f"自己胜率+{weight_label(domain['firefly_pursuit_gain'])}{suffix}"
+            )
 
     if domain is not None:
         domain["effects"] = domain_effects
@@ -2859,11 +3576,15 @@ def _settle_interactions(state: dict, seed: str) -> dict:
         * (Fraction(state["sides"][1 - i]["turn"].get("xixi_reduction_factor", 1)) if version >= 19 else 1)
         for i, value in enumerate(extra_round_reduction)
     ]
+    if version >= 20:
+        requested_reductions = [round_victory(value) for value in requested_reductions]
     reduction_sources: list[list[int]] = [[], []]
     cross_effects = []
     for attacker in (0, 1):
         target = 1 - attacker
         for event in state["sides"][attacker]["turn"].get("events", ()):
+            if version >= 20:
+                event["opponent_reduction"] = round_victory(event.get("opponent_reduction", 0))
             original_requested = Fraction(event.get("opponent_reduction", 0))
             conditional_reduction = int(event.get("firefly_conditional_reduction", 0))
             target_has_round_gain = Fraction(state["sides"][target]["weight"]) > Fraction(
@@ -2875,10 +3596,18 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 "firefly_condition_target_higher"
             ):
                 post_reduction = (
-                    Fraction(8) * Fraction(state["sides"][attacker]["turn"].get("xixi_reduction_factor", 1))
+                    Fraction(16 if version >= 26 else 8)
+                    * Fraction(state["sides"][attacker]["turn"].get("xixi_reduction_factor", 1))
                     if version >= 19
                     else Fraction(8)
                 )
+                if version >= 22:
+                    post_reduction = battle_balance.number(
+                        state["sides"][attacker], post_reduction, version,
+                        event=event, stage="starfield-conditional-reduction",
+                    )
+                if version >= 20:
+                    post_reduction = round_victory(post_reduction)
                 original_requested += post_reduction
                 event["firefly_starfield_higher_reduction"] = post_reduction
             if conditional_reduction and target_has_round_gain:
@@ -2888,8 +3617,29 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                     if version >= 19
                     else Fraction(conditional_reduction)
                 )
+                if version >= 22:
+                    post_reduction = battle_balance.number(
+                        state["sides"][attacker], post_reduction, version,
+                        event=event, stage="dream-conditional-reduction",
+                    )
+                if version >= 20:
+                    post_reduction = round_victory(post_reduction)
                 original_requested += post_reduction
                 event["firefly_conditional_reduction_applied"] = post_reduction
+            if version >= 29 and event.get("daniya_finisher", {}).get("kind") == "wolf-rayet":
+                peak = max(
+                    (
+                        _remaining_event_gain(cancelled, target, other)
+                        for other in state["sides"][target]["turn"]["events"]
+                    ),
+                    default=0,
+                )
+                wolf = max(0, min(40, round_victory(peak)))
+                event["daniya_finisher"]["wolf"] = wolf
+                original_requested += wolf
+            if version >= 23 and event.get("daniya_anger_numeric_invalidated"):
+                event["daniya_anger_post_reduction_cancelled"] = original_requested
+                original_requested = Fraction(0)
             debt = int(event.get("opponent_next_debt", 0))
             bonus = int(event.get("opponent_next_bonus", 0))
             milk_dragons = int(event.get("opponent_next_milk_dragons", 0))
@@ -2935,7 +3685,7 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 )
             )
             if debt and not debt_suppressed:
-                state["sides"][target]["next_debt"] += debt
+                march_battle_bridge.queue_debt(state, target, attacker, event["ordinal"], debt, "main-debt")
             if bonus:
                 state["sides"][target]["next_action_bonus"] += bonus
             directed_suppressed = target in protected_juejue_sides or bool(
@@ -2948,6 +3698,10 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 )
             )
             firefly_exhaust = Fraction(event.get("firefly_opponent_exhaust_delta_units", 0))
+            if version >= 29 and not directed_suppressed:
+                daniya_v29.apply_stars(state["sides"][attacker], event)
+            if version >= 26 and event.get("daniya_exhaust_units") and not directed_suppressed:
+                state["sides"][target]["turn"]["daniya_exhaust_units"] = event["daniya_exhaust_units"]
             if version >= 18 and firefly_exhaust and not directed_suppressed:
                 target_turn = state["sides"][target]["turn"]
                 target_turn["firefly_self_exhaust_delta_units"] = (
@@ -2987,6 +3741,8 @@ def _settle_interactions(state: dict, seed: str) -> dict:
     round_reductions = []
     for target in (0, 1):
         floor = Fraction(state["sides"][target].get("round_start_weight", 5))
+        if version >= 23:
+            floor += daniya_resonance.protected_gain(state["sides"][target])
         available = max(Fraction(0), Fraction(state["sides"][target]["weight"]) - floor)
         applied = min(Fraction(requested_reductions[target]), available)
         state["sides"][target]["weight"] -= applied
@@ -3011,8 +3767,19 @@ def _settle_interactions(state: dict, seed: str) -> dict:
     elif retaliation_before[1] < retaliation_before[0] and retaliation_counts[1]:
         lower_side = 1
     swap_allowed = lower_side is not None and 1 - lower_side not in hourglass_sides
+    if swap_allowed and version >= 21:
+        swap_allowed = any(
+            e["ordinal"] in state["sides"][lower_side]["turn"].get("asamu_retaliation_ordinals", ())
+            and mirror_battle.directed_source_active(e)
+            for e in state["sides"][lower_side]["turn"]["events"]
+        )
     if swap_allowed:
         retaliation_after = [retaliation_before[1], retaliation_before[0]]
+        if version >= 23:
+            shield = [min(retaliation_before[side], daniya_resonance.protected_gain(player))
+                      for side, player in enumerate(state["sides"])]
+            retaliation_after = [retaliation_before[1] - shield[1] + shield[0],
+                                 retaliation_before[0] - shield[0] + shield[1]]
     retaliation_records = []
     for current_side, count in enumerate(retaliation_counts):
         if not count:
@@ -3025,10 +3792,22 @@ def _settle_interactions(state: dict, seed: str) -> dict:
         else:
             bonus = Fraction(40 * count)
             swapped = False
+        owner = state["sides"][current_side]["snapshot"]
+        if version >= 26 and owner["fighter_id"] == "asamu":
+            tier = owner.get("level", 0)
+            bonus = ((11, 11, 12, 12, 12, 12) if was_lower else (112, 114, 117, 119, 122, 124))[tier] * count
+        balances = []
+        bonus = battle_balance.number(
+            state["sides"][current_side], bonus, version, stage="retaliation-bonus", records=balances,
+        )
+        if version >= 23:
+            bonus *= Fraction(state["sides"][current_side].get("daniya_resonance_gain_factor", 1))
         if version >= 17:
-            bonus = mirror_battle.gain(state["sides"][current_side], bonus)
+            bonus = mirror_battle.gain(state["sides"][current_side], bonus, version=version)
         if version >= 19:
             bonus = xixi_battle.gain(state["sides"][current_side], bonus)
+        if version >= 21:
+            bonus = round_victory(bonus)
         retaliation_after[current_side] += bonus
         post_positive_gains[current_side] += max(Fraction(0), bonus)
         retaliation_records.append(
@@ -3037,10 +3816,15 @@ def _settle_interactions(state: dict, seed: str) -> dict:
                 "count": count,
                 "was_lower": was_lower,
                 "swapped": swapped,
-                "hourglass_swap_suppressed": lower_side == current_side and not swap_allowed,
+                "hourglass_swap_suppressed": lower_side == current_side and opponent_side in hourglass_sides,
+                **({"source_swap_suppressed": was_lower and not swap_allowed
+                    and opponent_side not in hourglass_sides} if version >= 21 else {}),
                 "bonus": bonus,
                 "before": retaliation_before[current_side],
                 "after": retaliation_after[current_side],
+                **({"balance_adjustments": balances} if version >= 22 else {}),
+                **({"resonance_gain_factor": Fraction(state["sides"][current_side].get(
+                    "daniya_resonance_gain_factor", 1))} if version >= 23 else {}),
             }
         )
     for current_side, player in enumerate(state["sides"]):
@@ -3052,18 +3836,29 @@ def _settle_interactions(state: dict, seed: str) -> dict:
         if not layers:
             continue
         before_true_damage = Fraction(player["weight"])
-        extra = Fraction(player["weight"]) * (2**layers - 1)
-        extra = mirror_battle.gain(player, extra) if version >= 17 else extra
+        true_damage_base = Fraction(player["weight"])
+        if version >= 23:
+            true_damage_base = max(Fraction(0), true_damage_base - daniya_resonance.protected_gain(player))
+        extra = true_damage_base * (2**layers - 1)
+        if version >= 26 and player["snapshot"]["fighter_id"] == "yilu":
+            extra = Fraction(100)
+        extra = mirror_battle.gain(player, extra, version=version) if version >= 17 else extra
         if version >= 19:
             extra = xixi_battle.gain(player, extra)
+        if version >= 23:
+            extra *= Fraction(player.get("daniya_resonance_gain_factor", 1))
+        if version >= 21:
+            extra = round_victory(extra)
         player["weight"] += extra
         post_positive_gains[current_side] += max(Fraction(0), extra)
         yilu_true_damage.append(
             {
                 "side": current_side,
                 "layers": layers,
+                **({"direct_points": True} if version >= 26 else {}),
                 "before": before_true_damage,
                 "after": Fraction(player["weight"]),
+                **({"v23_unprotected_base": true_damage_base} if version >= 23 else {}),
             }
         )
 
@@ -3102,6 +3897,9 @@ def _settle_interactions(state: dict, seed: str) -> dict:
             )
         )
 
+    if version >= 24:
+        march_facts.extend(march_battle.cleanse_action_debts(state, source_active=mirror_battle.directed_source_active))
+
     if version >= 19:
         daniya_v19_records.extend(
             daniya_battle.finish_interactions(
@@ -3120,18 +3918,27 @@ def _settle_interactions(state: dict, seed: str) -> dict:
             if player["turn"].get("xixi_goliath_acquired_this_turn"):
                 gained = Fraction(0)
             gained += post_positive_gains[1 - side]
-            xixi_records.append(
-                {
-                    "side": side,
-                    "goliath": xixi_battle.observe_effective_enemy_gain(player, gained, round_number=state["round"]),
-                }
-            )
+            goliath_gains[side] = gained
+            if version < 20:
+                xixi_records.append(
+                    {
+                        "side": side,
+                        "goliath": xixi_battle.observe_effective_enemy_gain(
+                            player, gained, round_number=state["round"],
+                        ),
+                    }
+                )
     return {
         "domain": domain,
+        **({"march_seven": tuple(march_facts)}
+           if version >= 24 and not state.get("battle_v23_reference_preview") else {}),
+        **({"daniya_resonance": tuple(resonance_records)} if version >= 23 else {}),
+        **({"victory_rounding": integer_ledger} if version >= 21 else {}),
         "hourglass_suppressions": tuple(hourglass_suppressions),
         "daniya_v19": tuple(daniya_v19_records),
         "xixi": tuple(xixi_records),
         "post_positive_gains": tuple(post_positive_gains),
+        "goliath_gain_base": tuple(goliath_gains),
         "mirror": mirror_records,
         "daniya_transition": daniya_transition,
         "asamu_domain_copies": asamu_domain_copies,
@@ -3147,7 +3954,9 @@ def _settle_interactions(state: dict, seed: str) -> dict:
         "yilu_true_damage": tuple(yilu_true_damage),
         "firefly_collapse_updates": tuple(firefly_collapse_updates),
         "firefly_starfield_adjustments": tuple(firefly_starfield_adjustments),
-        "firefly_domain_continuations": tuple(_firefly_domain_continuation(state)) if version >= 18 else (),
+        "firefly_domain_continuations": tuple(_firefly_domain_continuation(
+            state, protected_juejue_sides | hourglass_sides,
+        )) if version >= 18 else (),
         "zeroes": tuple(zeroes),
         "round_reductions": tuple(round_reductions),
         "cross_effects": tuple(cross_effects),
@@ -3158,7 +3967,7 @@ def _settle_interactions(state: dict, seed: str) -> dict:
 
 
 def _mirror_final_effects(state, domain, protected):
-    records = mirror_battle.final_effects(state, domain, protected)
+    records = mirror_battle.final_effects(state, domain, protected, queue_debt=march_battle_bridge.queue_debt)
     if state["version"] >= 19:
         running_weights = {}
         for fact in records:
@@ -3167,7 +3976,10 @@ def _mirror_final_effects(state, domain, protected):
             factor = Fraction(source["turn"].get("xixi_reduction_factor", 1))
             target_side = 1 - fact["side"]
             before = running_weights.get(target_side, Fraction(fact["before"]))
-            after = max(Fraction(1, 10), before - fact["consumed"] * 10 * factor)
+            requested = fact.get("balance_requested_reduction", fact["consumed"] * 10)
+            floor = (Fraction(fact.get("reduction_floor", Fraction(1, 10)))
+                     if state["version"] >= 23 else Fraction(1, 10))
+            after = max(min(before, floor), before - requested * factor)
             running_weights[target_side] = after
             target["weight"] = after
             fact.update(before=before, after=after, equipment_factor=factor)
@@ -3176,7 +3988,7 @@ def _mirror_final_effects(state, domain, protected):
     return records
 
 
-def _firefly_domain_continuation(state):
+def _firefly_domain_continuation(state, protected=()):
     if state["version"] < 19:
         return firefly_battle.domain_continuation(state)
     records = []
@@ -3191,9 +4003,10 @@ def _firefly_domain_continuation(state):
         player["next_action_bonus"] += count
         target = state["sides"][1 - side]
         directed = sum(
+            mirror_battle.directed_source_active(e) if state["version"] >= 21 else
             not (e.get("xixi_ignored") or e.get("daniya_ignored") or e.get("daniya_current_cancelled")) for e in events
         )
-        if target["turn"].get("xixi_hourglass"):
+        if target["turn"].get("xixi_hourglass") or (state["version"] >= 21 and 1 - side in protected):
             directed = 0
         target["firefly_collapse_next"] = int(target.get("firefly_collapse_next", 0)) + directed
         records.append(
@@ -3208,7 +4021,7 @@ def _firefly_domain_continuation(state):
     return records
 
 
-def _dynamic_injury_wheel(state: dict, loser: int) -> tuple[tuple, dict]:
+def _dynamic_injury_wheel(state: dict, loser: int, *, for_recovery: bool = False) -> tuple[tuple, dict]:
     player = state["sides"][loser]
     if state["version"] >= 19:
         fixed = daniya_battle.fixed_injury_wheel(player) or xixi_battle.fixed_injury_wheel(player)
@@ -3255,12 +4068,25 @@ def _dynamic_injury_wheel(state: dict, loser: int) -> tuple[tuple, dict]:
     injury_factor = Fraction(1, 2) ** recovery_layers * Fraction(3, 2) ** worsen_layers
     exact_weights = {name: Fraction(value) for name, value in weights.items()}
     current_firefly_delta = Fraction(player.get("turn", {}).get("firefly_self_exhaust_delta_units", 0))
+    daniya_delta = int(player["turn"].get("daniya_exhaust_units", 0)) if state["version"] >= 26 else 0
     exact_weights["exhausted"] = max(
         Fraction(1, 10),
-        exact_weights["exhausted"] + current_firefly_delta,
+        exact_weights["exhausted"] + current_firefly_delta + daniya_delta,
     )
+    # 只处理胜方的合流。净水恢复在判胜前查询轮盘，不得把本轮加重写入后续轮次。
+    fusion = (
+        state["version"] >= 26 and not for_recovery
+        and state["sides"][1 - loser]["turn"].get("gojo_fusion_hit")
+    )
+    if fusion:
+        for name, delta in battle_v26.FUSION_INJURY.items():
+            exact_weights[name] += delta
     for name in ("heavy", "exhausted"):
         exact_weights[name] *= injury_factor
+    daniya_mod = (
+        daniya_v29.injury_modifiers(state, loser, exact_weights)
+        if state["version"] >= 29 and not for_recovery else None
+    )
     mirror_before_sleep = exact_weights["exhausted"]
     if state["version"] >= 17:
         exact_weights["exhausted"] = max(
@@ -3279,12 +4105,15 @@ def _dynamic_injury_wheel(state: dict, loser: int) -> tuple[tuple, dict]:
     wheel = tuple((name, int(exact_weights[name] * weight_scale)) for name, _weight in base)
     return wheel, {
         "base_wheel": base,
+        **({"daniya_v29": daniya_mod} if daniya_mod else {}),
         "mirror_exhaust_before_sleep_units": mirror_before_sleep,
         "mirror_exhaust_offset_units": player.get("mirror_exhaust_offset_units", 0),
         "luoli_sleep_hit": bool(player["turn"].get("luoli_sleep_hit")),
         "permanent_exhaust_bonus_units": permanent_bonus,
         "firefly_collapse_bonus_units": collapse_bonus,
         "firefly_current_delta_units": current_firefly_delta,
+        **({"daniya_current_delta_units": daniya_delta} if daniya_delta else {}),
+        **({"gojo_fusion_delta_units": dict(battle_v26.FUSION_INJURY)} if fusion else {}),
         "misfortune_count": misfortune_count,
         "daniya_passive_layers": daniya_passive_layers,
         "daniya_active_layers": daniya_active_layers,
@@ -3301,13 +4130,161 @@ def _dynamic_injury_wheel(state: dict, loser: int) -> tuple[tuple, dict]:
     }
 
 
+def _frozen_domain_v23(state: dict, cancelled: list[dict]) -> dict | None:
+    frozen = state["battle_v23_frozen"]
+    domain = deepcopy(frozen["domain"])
+    if domain is None:
+        return None
+    if domain["mode"] == "clash":
+        losing = (0, 1) if domain["winner"] is None else (1 - domain["winner"],)
+        reason = "领域战平手" if domain["winner"] is None else "领域战落败"
+    else:
+        losing = () if domain["hit_side"] is not None else tuple(
+            side for side, ordinals in enumerate(frozen["domain_ordinals"]) if ordinals
+        )
+        reason = "简易领域免疫"
+    for side in losing:
+        if state["sides"][side]["turn"].get("xixi_hourglass"):
+            continue
+        for event in state["sides"][side]["turn"]["events"]:
+            if event["ordinal"] in frozen["domain_ordinals"][side]:
+                _cancel_event(cancelled, side, event, reason)
+    domain["v23_frozen_before_resonance"] = True
+    return domain
+
+
+def _prepare_resonance_v23(state: dict, seed: str) -> bool:
+    """只提交回响与真实补招；常规结算仅预演，直到双方补招完成才正式落账。"""
+    if "battle_v23_frozen" in state:
+        return all(player["turn"]["done"] for player in state["sides"])
+    if "battle_v23_base_reference" not in state:
+        _miumiu_preview(state, seed)
+    basis = deepcopy(state["battle_v23_base_reference"])
+    # 共同观察排除派生反馈；领域资格必须用双方实际抽出的领域和已发生功能。
+    shadow = deepcopy(state)
+    shadow["battle_v23_reference_preview"] = True
+    for player in shadow["sides"]:
+        player["turn"]["battle_v23_reference_preview"] = True
+    _settle_interactions(shadow, seed)
+    basis["domain"] = shadow["battle_v23_preview_domain"]
+    basis["domain_ordinals"] = shadow["battle_v23_preview_domain_ordinals"]
+    hit = basis["domain"].get("hit_side") if basis["domain"] else None
+    basis["daniya_domain_hits"] = [sum(
+        event.get("daniya_native", False) and event["move_id"].endswith("-domain")
+        and event.get("domain_eligible", True)
+        for event in player["turn"]["events"]
+    ) if side == hit else 0 for side, player in enumerate(shadow["sides"])]
+    state["battle_v23_frozen"] = deepcopy(basis)
+    for player in state["sides"]:
+        player["turn"]["v23_common_domain_frozen"] = True
+    state["miumiu_observations"] = deepcopy(basis["observations"])
+    facts = daniya_resonance.draw(state, basis["daniya_domain_hits"], seed=seed, choose=choose)
+    if state["version"] >= 26:
+        return True
+    for fact in facts:
+        side = fact["side"]
+        player = state["sides"][side]
+        if fact["kind"] == "joy":
+            turn = player["turn"]
+            if state["version"] >= 24:
+                # 喜增加本场后续每回合的出招数；已经出完的当前回合不补抽。
+                fact["current_extra_draws"] = 0
+                fact["action_bonus_start_round"] = state["round"] + 1
+            else:
+                turn["pending"] += 1
+                turn["effective"] += 1
+                turn["done"] = False
+                turn.setdefault("v23_draw_contexts", []).append({"kind": "resonance-joy", "round": state["round"]})
+                fact["current_extra_draws"] = 1
+            turn["daniya_resonance_draw_fact"] = [deepcopy(fact)]
+        elif fact["kind"] == "delight":
+            for event in player["turn"]["events"]:
+                grant = event.get("daniya_particle_grant")
+                if event.get("daniya_native") and grant and grant["added"] == Fraction(1, 2):
+                    event["daniya_delight_particle_topup"] = daniya_battle.add_particles(
+                        player, Fraction(1, 2), form=event["daniya_source_form"],
+                    )
+        daniya_resonance.schedule_starfall(state, side)
+    for player in state["sides"]:
+        timeline_delta = Fraction(0)
+        for event in player["turn"]["events"]:
+            before, old_total = Fraction(event["gain"]), Fraction(event["total"])
+            daniya_resonance.gain_context(player, event)
+            timeline_delta += Fraction(event["gain"]) - before
+            event["total"] = old_total + timeline_delta
+        _round_turn_victory(player)
+    return all(player["turn"]["done"] for player in state["sides"])
+
+
+def _observe_entropy_gain_v23(state: dict, source_side: int, fact: dict | None) -> dict | None:
+    """救伤后的独立正收益只观察一次；交换搬移旧胜权不制造新的收益来源。"""
+    if not fact or fact.get("comparison") != "higher" or not fact.get("gain"):
+        return None
+    source_round = fact.get("round", state["round"])
+    token = fact.get("source_token", f"23:{source_round}:{source_side}:entropy-higher")
+    receipts = state.setdefault("v23_late_gain_receipts", {})
+    if token in receipts:
+        return deepcopy(receipts[token])
+    observer = state["sides"][1 - source_side]
+    amount = Fraction(fact["gain"])
+    observed = xixi_battle.observe_effective_enemy_gain(observer, amount)
+    receipt = {"schema": 1, "token": token, "round": source_round, "source_side": source_side,
+               "target_side": 1 - source_side, "kind": "entropy-higher-positive-gain",
+               "effective_gain": amount, "goliath": observed,
+               "qualified": bool(observed), "phase": "after-injury-choice-before-carryover"}
+    receipts[token] = deepcopy(receipt)
+    return receipt
+
+
 def resolve_round(state: dict, seed: str) -> dict | None:
     _side(state, 0)
     if not all(side["turn"]["done"] for side in state["sides"]):
         return None
+    if state["version"] >= 23 and not _prepare_resonance_v23(state, seed):
+        return None
+    _register_dual_elite(state)
     flow_records = miumiu.flow_settlement(state) if state["version"] < 17 else []
     provisional = deepcopy(state["sides"])
     interactions = _settle_interactions(state, seed)
+    if state["version"] >= 23:
+        echo_facts = tuple(fact for p in state["sides"] for fact in p["turn"].get("daniya_resonance_draw_fact", ()))
+        interactions["daniya_resonance"] = (
+            *state.get("daniya_resonance_start_facts", ()), *echo_facts, *interactions["daniya_resonance"],
+        )
+        interactions["v23_shared_phase"] = deepcopy(state["battle_v23_frozen"])
+    if state["version"] >= 20:
+        integer_ledger = (
+            interactions["victory_rounding"] if state["version"] >= 21
+            else _finalize_victory_ledger(state, interactions)
+        )
+        interactions["victory_rounding"] = integer_ledger
+        if state["version"] >= 26:
+            battle_v26.settle_combos(state)
+        resource_before = [p["weight"] for p in state["sides"]]
+        interactions["mirror"].extend(mirror_battle.settle_round_resources(
+            state, round_value=round_victory, version=state["version"],
+        ))
+        for player in state["sides"]:
+            player["weight"] = round_victory(player["weight"], minimum=1)
+        goliath_records = list(interactions["xixi"])
+        for side, player in enumerate(state["sides"]):
+            enemy_side = 1 - side
+            enemy = state["sides"][enemy_side]
+            resource_delta = enemy["weight"] - resource_before[enemy_side]
+            event_correction = (
+                Fraction(0) if state["version"] >= 21 else integer_ledger[enemy_side]["effective_gain_delta"]
+            )
+            if player["turn"].get("xixi_goliath_acquired_this_turn"):
+                # 获符文前形成的攻击事件，即使后置取整/资源重算也不算新收益。
+                event_correction = resource_delta = 0
+            gained = round_victory(max(Fraction(0),
+                interactions["goliath_gain_base"][side]
+                + event_correction + resource_delta))
+            goliath_records.append({"side": side, "goliath": xixi_battle.observe_effective_enemy_gain(
+                player, gained, round_number=state["round"],
+            )})
+        interactions["xixi"] = tuple(goliath_records)
+    _register_dual_elite(state)
     for previous, player in zip(provisional, state["sides"], strict=True):
         if player.get("miumiu_wheel") and any(
             player.get(key) != previous.get(key) for key in ("juejue_form", "daniya_form", "firefly_form")
@@ -3320,9 +4297,12 @@ def resolve_round(state: dict, seed: str) -> dict | None:
     if state["version"] >= 17:
         for side, player in enumerate(state["sides"]):
             for layers in player["turn"].get("miumiu_recoveries", ()):
-                _, injury = _dynamic_injury_wheel(state, side)
+                _, injury = _dynamic_injury_wheel(state, side, for_recovery=True)
                 current = Fraction(injury["mirror_exhaust_before_sleep_units"])
-                restored = max(1, (current / 10 / (layers + 1)).__floor__()) * 10
+                restored = (
+                    mirror_battle.recovery_v23(current, layers) if state["version"] >= 23
+                    else max(1, (current / 10 / (layers + 1)).__floor__()) * 10
+                )
                 player["mirror_exhaust_offset_units"] = (
                     Fraction(player.get("mirror_exhaust_offset_units", 0)) + restored - current
                 )
@@ -3357,7 +4337,15 @@ def resolve_round(state: dict, seed: str) -> dict | None:
     player = state["sides"][loser]
     wheel, injury_modifiers = _dynamic_injury_wheel(state, loser)
     fixed = bool(injury_modifiers.get("fixed"))
-    injury_skip_reason = xixi_battle.injury_guard(player, consume=True) if state["version"] >= 19 else None
+    delight_guard = (
+        daniya_resonance.injury_guard(player, seed=seed, round_number=state["round"], side=loser,
+                                     choose=choose, version=state["version"])
+        if state["version"] >= 23 and not fixed else None
+    )
+    injury_skip_reason = (
+        "daniya-resonance-delight" if delight_guard and delight_guard["hit"]
+        else xixi_battle.injury_guard(player, consume=True) if state["version"] >= 19 else None
+    )
     force_exhausted = loser in forced_targets
     if injury_skip_reason:
         injury, injury_roll = "none", None
@@ -3386,7 +4374,16 @@ def resolve_round(state: dict, seed: str) -> dict | None:
         injury_effective = "none"
     particle_guard = None
     if state["version"] >= 19 and not fixed and not injury_skip_reason:
-        injury_effective, particle_guard = daniya_battle.reduce_injury(player, injury_effective)
+        injury_effective, particle_guard = daniya_battle.reduce_injury(
+            player, injury_effective, version=state["version"],
+        )
+    entropy_guard = None
+    if state["version"] >= 23 and not fixed:
+        injury_effective, entropy_guard = daniya_resonance.entropy_guard(state, loser, injury_effective)
+        receipt = _observe_entropy_gain_v23(state, loser, entropy_guard)
+        if receipt:
+            interactions["xixi"] = (*interactions["xixi"], {"side": 1 - loser, "late_gain_receipt": receipt})
+            entropy_guard["late_gain_receipt"] = receipt
     if injury_effective != "none":
         apply_injury(player, injury_effective)
     if state["version"] >= 19 and injury_effective == "core":
@@ -3400,6 +4397,10 @@ def resolve_round(state: dict, seed: str) -> dict | None:
             },
         )
     natural_end = injury_effective == "exhausted"
+    _register_dual_elite(state)
+    dual_elite = state.get("dual_elite")
+    draw = bool(not natural_end and dual_elite and state["round"] >= dual_elite["deadline_round"])
+    final_end = natural_end or draw
 
     # Battle v13 的计时溃灭是当回合被动层，不再登记旧版跨回合反噬。
     collapse_rebounds: list[dict] = []
@@ -3407,18 +4408,24 @@ def resolve_round(state: dict, seed: str) -> dict | None:
     for player in state["sides"]:
         start_weight = Fraction(player.get("round_start_weight", 5))
         round_gain = Fraction(player["weight"]) - start_weight
+        if state["version"] >= 26:
+            round_gain -= Fraction(player["turn"].get("luoli_temporary_delta", 0))
         if state["version"] >= 19:
             round_gain += Fraction(player["turn"].get("daniya_permanent_applied", 0))
         retained_gain = Fraction(_ceil_fraction(round_gain / 2))
-        next_round_weight = max(Fraction(1, VICTORY_WEIGHT_SCALE), start_weight + retained_gain)
+        next_round_weight = (
+            round_victory(start_weight + retained_gain, minimum=1)
+            if state["version"] >= 20
+            else max(Fraction(1, VICTORY_WEIGHT_SCALE), start_weight + retained_gain)
+        )
         carryover.append(
             {
                 "round_start_weight": start_weight,
                 "round_gain": round_gain,
                 "retained_gain": retained_gain,
                 "settlement_weight": player["weight"],
-                "next_round_weight": None if natural_end else next_round_weight,
-                "applied": not natural_end,
+                "next_round_weight": None if final_end else next_round_weight,
+                "applied": not final_end,
             }
         )
     result = {
@@ -3438,6 +4445,8 @@ def resolve_round(state: dict, seed: str) -> dict | None:
         "forced_round_defeat": tuple(sorted(forced_targets)),
         "forced_injury_suppressed": bool(force_exhausted and fixed),
         "daniya_particle_guard": particle_guard,
+        **({"daniya_delight_guard": delight_guard, "daniya_entropy_guard": entropy_guard}
+           if state["version"] >= 23 else {}),
         "injury_roll": injury_roll,
         "injury_wheel": wheel,
         "injury_modifiers": injury_modifiers,
@@ -3446,13 +4455,24 @@ def resolve_round(state: dict, seed: str) -> dict | None:
         "interactions": interactions,
         "carryover": tuple(carryover),
         "before": before,
-        "after": deepcopy(state["sides"]),
         "natural_end": natural_end,
         "firefly_transitions": (),
         "daniya_world_transitions": (),
     }
-    if natural_end:
-        state.update(status="completed", winner=winner)
+    if state["version"] >= 26:
+        daniya_rules = daniya_v29 if state["version"] >= 29 else daniya_v26
+        result["daniya_transitions"] = daniya_rules.finish_round(state)
+    result["after"] = deepcopy(state["sides"])
+    if state["version"] >= 20:
+        result.update(draw=draw, dual_elite=deepcopy(dual_elite))
+    if final_end:
+        state.update(status="completed", winner=None if draw else winner)
+        if draw:
+            state.update(draw=True, draw_reason="dual-elite-three-rounds")
+        if state["version"] >= 20:
+            for player in state["sides"]:
+                mirror_battle.finish_round(player, version=state["version"])
+            result["after"] = deepcopy(state["sides"])
     else:
         state["round"] += 1
         firefly_transitions = []
@@ -3472,6 +4492,8 @@ def resolve_round(state: dict, seed: str) -> dict | None:
                     player["firefly_sam_rounds_remaining"] = after_remaining
                     if after_remaining == 0:
                         player["firefly_form"] = FIREFLY_FORM_FIREFLY
+                        if state["version"] >= 26:
+                            player.pop("firefly_entry_pending", None)
                 firefly_transitions.append(
                     {
                         "side": index,
@@ -3488,7 +4510,7 @@ def resolve_round(state: dict, seed: str) -> dict | None:
             player["daniya_world_disable_next"] = False
             player["daniya_world_forced_move_ids_next"] = []
             player["daniya_world_forced_form_next"] = ""
-            mirror_next = mirror_battle.finish_round(player) if state["version"] >= 17 else {}
+            mirror_next = mirror_battle.finish_round(player, version=state["version"]) if state["version"] >= 17 else {}
             player["turn"] = fresh_turn()
             player["turn"].update(mirror_next)
             player["turn"]["firefly_sam_draw_bonus_units"] = next_sam_draw_bonus_units
@@ -3508,6 +4530,10 @@ def resolve_round(state: dict, seed: str) -> dict | None:
                 )
         if state["version"] >= 18:
             result["firefly_next_collapse"] = tuple(firefly_battle.begin_next_round(state))
+        if state["version"] >= 23:
+            state.pop("battle_v23_frozen", None)
+            state.pop("battle_v23_base_reference", None)
+            _start_round_v23(state)
         result["firefly_transitions"] = tuple(firefly_transitions)
         result["daniya_world_transitions"] = tuple(daniya_world_transitions)
         miumiu.add_blank_slots(state)
@@ -3576,8 +4602,12 @@ def _miumiu_preview(state: dict, seed: str) -> None:
         "sides": deepcopy(state.get("round_origin", state["sides"])),
         "miumiu_preview": True,
     }
+    if state["version"] >= 23:
+        shadow["battle_v23_reference_preview"] = True
     for actor, player in enumerate(shadow["sides"]):
         player["turn"]["miumiu_preview"] = True
+        if state["version"] >= 23:
+            player["turn"]["battle_v23_reference_preview"] = True
         actual = state["sides"][actor]["turn"]
         if player["turn"]["raw"] is None:
             roll_count(shadow, actor, seed)
@@ -3588,6 +4618,11 @@ def _miumiu_preview(state: dict, seed: str) -> None:
                 pending=actual["effective"],
                 done=actual["effective"] == 0,
             )
+            if state["version"] >= 23:
+                joy = daniya_resonance.action_bonus(player)
+                player["turn"]["v23_draw_contexts"] = [None for _ in range(actual["effective"] - joy)] + (
+                    [{"kind": "resonance-joy", "round": state["round"]}] if joy else []
+                )
             player["next_debt"] = 0
             player["next_action_bonus"] = 0
         draws = 0
@@ -3595,8 +4630,28 @@ def _miumiu_preview(state: dict, seed: str) -> None:
             draws += len(play_chunk(shadow, actor, seed))
             if draws > 4096:
                 raise BattleError("基础轮盘预演超出安全工作量，事务未提交，请联系猪管。")
-    observe = mirror_battle.observation if state["version"] >= 17 else miumiu.observe
-    state["miumiu_observations"] = [observe(player) for player in shadow["sides"]]
+    if state["version"] >= 23:
+        interactions = _settle_interactions(shadow, seed)
+        observations = [mirror_battle.observation(
+            player, version=state["version"],
+            adjustments={entry["ordinal"]: entry for entry in interactions["adjustments"][side]},
+        ) for side, player in enumerate(shadow["sides"])]
+        domain = shadow["battle_v23_preview_domain"]
+        hit_side = domain.get("hit_side") if domain else None
+        hits = [sum(
+            event.get("daniya_native", False) and event["move_id"].endswith("-domain")
+            and event.get("domain_eligible", True)
+            for event in player["turn"]["events"]
+        ) if side == hit_side else 0 for side, player in enumerate(shadow["sides"])]
+        state["battle_v23_base_reference"] = {
+            "domain": domain, "domain_ordinals": shadow["battle_v23_preview_domain_ordinals"],
+            "observations": observations, "daniya_domain_hits": hits,
+            "phase": "shared-base-after-fixed-cancellations-before-resonance",
+        }
+        state["miumiu_observations"] = deepcopy(observations)
+    else:
+        observe = mirror_battle.observation if state["version"] >= 17 else miumiu.observe
+        state["miumiu_observations"] = [observe(player) for player in shadow["sides"]]
 
 
 def loot_weights(

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
 
 from ..domain.battle import weight_label
+from ..domain.battle_balance import configured_profile
 from ..domain.battle_catalog import (
+    BATTLE_VERSION,
     COUNT_WHEEL,
     DANIYA_FORM_DISILLUSION,
     DANIYA_FORM_STAGING,
@@ -16,28 +19,29 @@ from ..domain.battle_catalog import (
     INJURY_NAMES,
     INJURY_WEIGHT_SCALE,
     INJURY_WHEELS,
-    JUEJUE_ACCELERATION_TIERS,
+    JUEJUE_ACCELERATION_TIERS_V28,
     JUEJUE_DELAY_TIERS,
     JUEJUE_FORM_TIME,
     JUEJUE_FORM_VIRTUAL,
+    JUEJUE_ZERO_GAIN_V28,
     LEGACY_LOOT_ATTEMPTS,
     LOOT_ATTEMPTS,
-    MATERIAL_IDS,
     MOVE_WEIGHT_SCALE,
     TOOLS_BY_ID,
     VICTORY_WEIGHT_SCALE,
     fighter_form_moves,
     fighter_moves,
+    juejue_realization_gain,
 )
 from ..domain.battle_views import BattleView, BattleWheelCard, BattleWheelSegment, FighterCard
 from ..domain.daniya_battle import FIXED_BLACK_HOLE_WHEEL
 from ..domain.daniya_catalog import BLACK_HOLE
-from ..domain.dispatch import MATERIALS, safe_display_name
+from ..domain.daniya_resonance import RESONANCE_NAMES, RESONANCE_WHEEL
+from ..domain.dispatch import safe_display_name
 from ..domain.dispatch_views import DispatchLine as Line
 from ..domain.dispatch_views import DispatchPanel as Panel
 from ..domain.dispatch_views import DispatchPigCard
 from ..domain.display import format_length, format_weight
-from ..domain.mirror_battle_catalog import LUOLI_STATUS_HELP
 from ..domain.models import CommandIdentity
 from ..domain.xixi_battle_catalog import (
     EMPEROR_GAIN,
@@ -198,10 +202,7 @@ def _relative_zero_first_fact(record: object, label: str) -> str:
 
 
 def cost_text(costs: dict) -> str:
-    return "、".join(
-        f"{MATERIALS.get(MATERIAL_IDS.get(key, key), '猪币' if key == 'coins' else key)}×{amount}"
-        for key, amount in costs.items()
-    )
+    return f"猪币×{costs['coins']}" if costs else "无"
 
 
 def pig_card(member: dict, note: str = "") -> DispatchPigCard:
@@ -277,6 +278,7 @@ def _juejue_event_line(
     *,
     shown_total: int,
     domain_bonus: dict | None,
+    version: int = 4,
 ) -> Line:
     _required(
         event,
@@ -319,10 +321,17 @@ def _juejue_event_line(
     note_parts = [f"来源盘：{form_before}"]
     special_base = Fraction(event["special_base"])
     if special_base:
-        note_parts.append(
-            f"本次数值基底{special_base}，强化+{event['training']}，核心+{weight_label(event['core'])}，"
-            f"伤势-{event['penalty']}，倍率×{event['multiplier']}"
-        )
+        base_text = _signed_weight(special_base) if version >= 23 else str(special_base)
+        details = [f"基础{base_text}"]
+        if event["training"]:
+            details.append(f"强化+{event['training']}")
+        if event["core"]:
+            details.append(f"核心+{weight_label(event['core'])}")
+        if event["penalty"]:
+            details.append(f"伤势-{event['penalty']}")
+        if event["multiplier"] != 1:
+            details.append(f"本招×{event['multiplier']}")
+        note_parts.append("，".join(details))
     if Fraction(event["music_gain"]):
         note_parts.append(f"虚拟声音乐状态额外+{weight_label(event['music_gain'])}")
     subwheel = event["subwheel"]
@@ -463,12 +472,13 @@ def _juejue_event_line(
     return Line(f"{event['ordinal']}. {event['name']}", value, "；".join(note_parts))
 
 
-def move_line(
+def _base_move_line(
     event: dict,
     adjustment: dict | None = None,
     *,
     effective_total=None,
     domain_bonus: dict | None = None,
+    version: int = 4,
 ) -> Line:
     shown_total = Fraction(event["total"]) if effective_total is None else Fraction(effective_total)
     if "miumiu-noop" in event.get("tags", ()):
@@ -491,6 +501,7 @@ def move_line(
             adjustment,
             shown_total=shown_total,
             domain_bonus=domain_bonus,
+            version=version,
         )
     numeric_base = bool(
         event.get("numeric_base", event.get("base", 0))
@@ -504,6 +515,14 @@ def move_line(
             f"({_signed_weight(special_base)} + 强化{event['training']} + 核心{weight_label(event['core'])} "
             f"- 伤势{event['penalty']}) ×{event['multiplier']}"
         )
+        if event.get("direct_points") and event["multiplier"] == 1:
+            note = f"基础{_signed_weight(special_base)}"
+            if event["training"]:
+                note += f"，强化+{event['training']}"
+            if event["core"]:
+                note += f"，核心+{weight_label(event['core'])}"
+            if event["penalty"]:
+                note += f"，伤势-{event['penalty']}"
         if event.get("black_flash_bonus", 0):
             note += f"，黑闪领悟+{event['black_flash_bonus']}（不翻倍）"
         if event["trait_gain"] or event["tool_gain"]:
@@ -597,7 +616,8 @@ def move_line(
         if event.get("opponent_next_milk_dragons"):
             note += f"；对方下回合前{event['opponent_next_milk_dragons']}招将被依次覆盖为发奶龙"
         if "asamu-tit-for-tat" in event.get("tags", ()):
-            note += "；回合末若落后则交换双方权重并再+4，否则自身+40"
+            note += ("；回合末按领先或落后结算反击" if event.get("direct_points")
+                     else "；回合末若落后则交换双方权重并再+4，否则自身+40")
         if "asamu-domain" in event.get("tags", ()):
             note += "；领域战胜利或单方命中后复制对方2个随机招式"
         if event.get("asamu_future_gain"):
@@ -617,7 +637,8 @@ def move_line(
         if event.get("yilu_threshold_draws"):
             note += f"；跨越9倍数里程碑，再抽{event['yilu_threshold_draws']}次"
         if event.get("yilu_true_damage_added"):
-            note += f"；真伤翻倍层数+{event['yilu_true_damage_added']}"
+            note += ("；近卫真伤 +100，每轮限一次" if event.get("direct_points")
+                     else f"；真伤翻倍层数+{event['yilu_true_damage_added']}")
         if event.get("yilu_sniper_shots"):
             shots = event["yilu_sniper_shots"]
             note += (
@@ -663,7 +684,7 @@ def move_line(
             )
         if event.get("firefly_collapse_to_add"):
             note += (
-                f"；对手溃败+{weight_label(event['firefly_collapse_to_add'])}"
+                f"；请求对手溃败+{weight_label(event['firefly_collapse_to_add'])}"
                 f"（待结算至{weight_label(event.get('firefly_target_collapse_after_pending', 0))}/3）"
             )
         if event.get("firefly_starfield"):
@@ -672,9 +693,11 @@ def move_line(
             delta = _scaled_weight(event["firefly_opponent_exhaust_delta_units"], INJURY_WEIGHT_SCALE)
             note += f"；对手本回合力竭权重+{delta}"
         if event.get("firefly_domain_followup"):
-            note += "；结算后延长已有萨姆形态，下回合自己+1招、对手溃败+1"
+            note += "；结算后延长已有萨姆形态，下回合自己+1招、请求对手下回合溃败+1"
         if event.get("firefly_next_sam_bonus_used"):
             note += f"；赤染之茧储备+{event['firefly_next_sam_bonus_used']}已消耗"
+        if event.get("firefly_entry_bonus"):
+            note += f"；变身首击+{weight_label(event['firefly_entry_bonus'])}"
         if event.get("firefly_first_sam_reduction"):
             note += f"；萨姆本回合第一招令对手额外-{event['firefly_first_sam_reduction']}"
         if event.get("firefly_collapse_debt_triggered"):
@@ -731,12 +754,29 @@ def move_line(
             note += f"；共同预演参考数值{weight_label(mirror['mimic_reference'])}（只取数值）"
         if mirror.get("next_rebuild_bonus"):
             note += f"；下回合每次数值招式+{mirror['next_rebuild_bonus']}"
-        if mirror.get("disturb_next"):
-            note += "；对方下回合正向数值变化-20%"
+        if mirror.get("disturb_reduction"):
+            note += f"；对手下轮首个有效正收益 −{mirror['disturb_reduction']}，只取最强一次"
+        elif mirror.get("disturb_next"):
+            factor = mirror.get("disturb_factor")
+            note += (
+                f"；对方下回合正向数值变化-{weight_label((1 - Fraction(factor)) * 100)}%，重复乘算"
+                if factor is not None else "；对方下回合正向数值变化-20%"
+            )
+        if mirror.get("softening_bonus_effective"):
+            note += f"；润化后置追加+{weight_label(mirror['softening_bonus_effective'])}"
+        if mirror.get("softening_armed_raw"):
+            note += f"；下一次数值招待追加基础+{mirror['softening_armed_raw']}"
+        if mirror.get("split_context"):
+            note += f"；分裂追加招，拟态参考{weight_label(mirror.get('split_reference_gain', 0))}"
+        if mirror.get("humidity_multiplier") == 2:
+            note += "；本招获得的润化翻倍"
+        if "blank_reserved" in mirror:
+            note += f"；领域预扣{mirror['blank_reserved']}层润化，成功才爆发，失败也消费这份资源"
         if mirror.get("blank_consumed"):
             note += f"；已消耗{mirror['blank_consumed']}层润化，领域命中后结算"
     if mirror.get("kind") == "luoli":
-        note += f"；黄瓜+{mirror['cucumbers_generated']}，给对方账单+{mirror['bills_generated']}"
+        bills = mirror.get("bills_applied", mirror.get("bills_generated", 0))
+        note += f"；黄瓜+{mirror['cucumbers_generated']}，给对方账单+{bills}"
         if mirror.get("allergy"):
             note += "；心音与猫毛过敏本回合已触发"
         if mirror.get("injury_before") != mirror.get("injury_after"):
@@ -745,18 +785,27 @@ def move_line(
     if mirror.get("rebuild_bonus"):
         note += f"；上回合重构额外+{mirror['rebuild_bonus']}"
     if event.get("daniya_native"):
-        note += (
-            f"；虚质粒子{weight_label(event['daniya_particle_before'])}"
-            f"→{weight_label(event['daniya_particle_after'])}"
-        )
+        if version < 29 or event["daniya_particle_before"] != event["daniya_particle_after"]:
+            note += (
+                f"；虚质粒子{weight_label(event['daniya_particle_before'])}"
+                f"→{weight_label(event['daniya_particle_after'])}"
+            )
         if event.get("daniya_black_hole_factor") is not None:
             note += f"；黑洞自身加权与敌减权×{weight_label(event['daniya_black_hole_factor'])}"
         if event.get("daniya_transition"):
             transition = event["daniya_transition"]
             note += f"；{DANIYA_FORM_NAMES[transition['before']]}→黑洞，伤势清除"
+        if event.get("daniya_resonance_qualification"):
+            note += "；获得1次共鸣招式资格，需配对蚀域命中后抽回响"
+    if event.get("v23_joy_protected"):
+        note += "；喜的额外招：当轮免常规数值削弱，共鸣回响仍生效"
+    if event.get("daniya_anger_numeric_invalidated"):
+        note += "；回响·怒判定：本招数值无效，已发生再抽和成长保留"
     xixi = event.get("xixi", {})
     if xixi.get("native"):
         note += f"；法术涌动标记{xixi['mark_before']}→{xixi['mark_after']}"
+        if xixi.get("mark_bonus"):
+            note += f"；消耗标记额外+{weight_label(xixi['mark_bonus'])}"
         if xixi.get("automatic"):
             note += "；符文禁锢自动施放，不占手抽次数"
         if xixi.get("overload_weight_cleared"):
@@ -776,6 +825,170 @@ def move_line(
     if event["tool_used"]:
         note += f"；{TOOLS_BY_ID[event['tool_used']].name}已消耗"
     return Line(f"{event['ordinal']}. {event['name']}", value, note)
+
+
+def move_line(
+    event: dict,
+    adjustment: dict | None = None,
+    *,
+    effective_total=None,
+    domain_bonus: dict | None = None,
+    version: int = 4,
+) -> Line:
+    if effective_total is None and event.get("combo_bonus"):
+        effective_total = Fraction(event["total"]) + event["combo_bonus"]
+    result = _base_move_line(
+        event, adjustment, effective_total=effective_total, domain_bonus=domain_bonus, version=version,
+    )
+    start_bonus = event.get("juejue_start_passive_bonus")
+    if start_bonus:
+        result = replace(result, note=result.note + f"；回合起始虚拟声被动固定+{start_bonus['gain']}")
+    balance = event.get("balance")
+    if not balance or event.get("effects_disabled"):
+        return result
+    if balance.get("direct_points"):
+        notes = [event.get("combo_note"), event.get("daniya_v26_note")]
+        finisher = event.get("daniya_finisher") or {}
+        if "wolf" in finisher:
+            notes.append(
+                f"按对方最强一招请求减权 {weight_label(finisher['wolf'])}"
+                if finisher["wolf"] else "对方没有可削减的单招增益"
+            )
+        if stars := event.get("daniya_stars_added"):
+            notes.append(f"星蚀 +{stars} 层")
+        return replace(result, note="；".join(filter(None, (result.note, *notes))))
+    if balance.get("level0_gain_bonus"):
+        result = replace(result, note=result.note + f"；0级补强+{balance['level0_gain_bonus']}")
+    if balance.get("elite_exempt"):
+        return replace(result, note=result.note + "；彩蛋形态数值保持原强度")
+    factor = weight_label(Fraction(balance["gain_bps"], 10000))
+    return replace(
+        result,
+        note="基础过程：" + result.note
+        + f"；旧局基础点数×{factor}，强化、核心及器具另计；取整后的实际贡献见上方",
+    )
+
+
+def _balance_summary(profile: dict, *, elite: bool = False) -> str:
+    if profile.get("direct_points"):
+        return ""
+    if elite:
+        return "彩蛋形态保持原强度与固定伤势盘"
+    text = f"旧局基础点数×{weight_label(Fraction(profile['gain_bps'], 10000))}"
+    if profile["fighter_id"] == "daniya":
+        coefficient = Fraction(521, 1000) * Fraction(profile["gain_bps"], 10000)
+        coefficient *= Fraction(profile["particle_bps"], 10000)
+        text += f" · 每点新粒子永久减权{weight_label(coefficient)}"
+    if profile["fighter_id"] == "luoli":
+        if profile.get("level0_gain_bonus"):
+            text += f" · 0级正向数值招式额外+{profile['level0_gain_bonus']}"
+        text += " · 黄瓜收益随数量增加，新增每根的提升递减"
+        penalty = weight_label(Fraction(profile.get("bill_penalty_bps", 500), 100))
+        text += f" · 账单每张-{penalty}%，每{profile.get('debt_bills', 5)}张产生1层欠债"
+    return text
+
+
+def _daniya_rule_panels() -> list[Panel]:
+    from ..domain import daniya_v29 as rules
+
+    heavy = _scaled_weight(rules.STAGING_HEAVY_UNITS, INJURY_WEIGHT_SCALE)
+    exhaust = _scaled_weight(rules.STAGING_EXHAUST_UNITS, INJURY_WEIGHT_SCALE)
+    star_heavy = _scaled_weight(rules.STAR_HEAVY_UNITS, INJURY_WEIGHT_SCALE)
+    star_exhaust = _scaled_weight(rules.STAR_EXHAUST_UNITS, INJURY_WEIGHT_SCALE)
+    return [
+        Panel("布景与幻灭", (
+            Line("布景蓄力", f"确定出招数时 +{rules.PASSIVE} 粒，每个原生招 +1 粒，世界·上班再 +1 粒。",
+                 f"每轮合计最多 {rules.ROUND_CAP} 粒，上限 {rules.PARTICLE_CAP} 粒。"
+                 f"轮末满 {rules.THRESHOLD} 粒或布景蚀域命中，下轮进入幻灭。"),
+            Line("布景出招", "有欠招时抵扣 1 招。没有欠招且抽中 1 招时，额外 +1 招。", "布景每轮至少 1 招。"),
+            Line("幻灭两轮", "首轮额外 +1 招，至少出 1 招。次轮首个可用原生招位发动黑洞，轮末回到布景。",
+                 "幻灭期间只消耗粒子，不再积攒。"),
+            Line("星蚀", f"幻灭每个生效的原生招 +1 层，每轮首次生效的「计时的溃灭」再 +1 层。"
+                 f"两轮合计最多 {rules.HIT_CAP} 层。",
+                 f"获胜时每层使对手普通伤势盘重伤权重 +{star_heavy}、力竭权重 +{star_exhaust}。回到布景时清空。"),
+            Line("回响", "坍塌或崩坏与蚀域命中配对。布景触发喜、乐，幻灭触发怒、哀。熵变增强一次终结。"),
+        )),
+        Panel("粒子防护", (
+            Line("布景", f"自己的普通伤势盘重伤权重 −{heavy}、力竭权重 −{exhaust}。"
+                 "有 2 粒可将轻伤或重伤降一级，不扣粒。",
+                 "天衣无缝或回响·乐只需 1 粒。未竟的谎言或回响·喜可直接挡下轻伤或重伤。"),
+            Line("幻灭", f"消耗 {rules.ATTACK_GUARD_COST} 粒，挡下轻伤或重伤。"),
+            Line("力竭救命", "整场限一次。有 4 粒可将力竭降为重伤，布景不扣粒，幻灭扣 4 粒。",
+                 "救命和普通防护共用冷却。"),
+        ), "抵伤或救命成功后冷却一整轮。切换形态不会重置冷却。"),
+    ]
+
+
+def _direct_wheels(identity, fighter_id, level):
+    """展示本级实际点数。轮盘、强化预览和出招共用同一份逐招目录。"""
+    definition = FIGHTERS_BY_ID[fighter_id]
+    advices = {
+        "gojo": (
+            "苍赫合流", "苍或苍拳与赫各命中一次，顺序不限。单色保留到下轮末，合流存一份。",
+            "下一发茈 +32，被挡也消耗。命中且本轮获胜，普通伤势盘轻伤 −0.8、重伤 +0.5、力竭 +0.3，每轮一次。"
+        ),
+        "sukuna": ("斩击与灶", "先用解或捌命中，本轮首个灶·开再 +8。", "贷款仍会透支下一轮一招。"),
+        "asamu": ("睡醒与全盛", "睡觉后每招 +5，持续到下轮末。",
+                  "重复睡觉只刷新期限，首次全盛额外 +10，每轮最多一次。"),
+        "yilu": ("罗德岛干员", "术师储备不足时补指示物，额外收益每次部署只算一份。", "特种再部署不能再选医疗、特种。"),
+        "luoli": ("美食连携", "黄瓜和账单最多保留两轮，新的一批不会延长旧的一批。", "临时加减只影响本轮胜负。"),
+        "miumiu": ("流形与润化招式盘", "拟态只取有效点数。非熵扰动影响下轮首个有效正向贡献。", "扰动只取最强的一次。"),
+    }
+    title = definition.name + (" · 罗德岛干员战斗盘" if fighter_id == "yilu" else " · 战斗轮盘")
+    wheels = []
+    if fighter_id == "daniya":
+        panels = _daniya_rule_panels()
+    else:
+        name, summary, hint = advices[fighter_id]
+        panels = [Panel(name, (Line("触发条件", summary, hint),))]
+    if fighter_id == "luoli":
+        panels.append(Panel("黄瓜与账单", (
+            Line("黄瓜", "最多 5 根，每根当轮 +3。"),
+            Line("账单", "最多 7 张，每张 −2，散单最多 −10。满 7 张结清一次 −12。"),
+            Line("心音与过敏", "本轮自己 +6，对方 −6，各一次。"),
+        )))
+    forms = definition.forms if fighter_id == "daniya" else (None,)
+    for form in forms:
+        moves = (fighter_form_moves(fighter_id, form.form_id, level=level) if form
+                 else fighter_moves(fighter_id, level=level))
+        label = "招式" if not form else "黑洞终结技" if form.form_id == BLACK_HOLE else form.name
+        wheels.append(wheel_card("move", definition.name + " · " + label,
+                                 tuple((m.name, _move_weight(m)) for m in moves)))
+        lines = []
+        for move in moves:
+            parts = []
+            if move.gain:
+                parts.append(("对方 −" if move.direction == "opponent" else "自己 +") + str(move.gain + level))
+            if move.opponent_reduction:
+                parts.append(f"对方 −{move.opponent_reduction}")
+            if move.draws and not move.description:
+                parts.append(f"再抽 {move.draws} 次")
+            if move.loan:
+                parts.append("下个数值招翻倍，下轮少一招")
+            note = move.description.removeprefix(f"自身胜率+{move.gain}。")
+            note = note.removeprefix(f"对方胜率-{move.opponent_reduction}。")
+            if move.move_id == "yilu-medic":
+                note = "清空指示物，重伤/力竭盘×0.5；重伤恢复轻伤，再+2指示物"
+            if move.move_id == "yilu-specialist":
+                note = "清空指示物，再抽2次非医疗、非特种干员，并+1指示物"
+            lines.append(Line(move.name, "，".join(parts) or "功能招式",
+                              f"权重{_move_weight(move):g}" + ("；" + note if note else "")))
+        panels.append(Panel(label, tuple(lines)))
+    return view(identity, title, banner=f"强化 +{level} · 已计入等级。抽取权重决定出招机会。",
+                wheels=(*wheels, *_common_battle_wheels()), panels=tuple(panels),
+                hints=("双方按累计胜率权重抽取胜负。实际贡献受抵挡、器具、伤势与核心影响。",))
+
+
+def wheels(identity: CommandIdentity, fighter_id: str, level: int = 0) -> BattleView:
+    if fighter_id == "march-seven":
+        return _march_wheels(identity, level)
+    if fighter_id == "xixi":
+        return _xixi_wheels(identity, level)
+    if fighter_id == "firefly":
+        return _firefly_wheels(identity, level)
+    if fighter_id != "juejue":
+        return _direct_wheels(identity, fighter_id, level)
+    return _juejue_wheels(identity, level)
 
 
 def wheel_card(kind: str, title: str, options: tuple, selected=None, note: str = "") -> BattleWheelCard:
@@ -891,6 +1104,148 @@ def _event_move_wheel(event: dict, definition_version: int) -> BattleWheelCard:
     )
 
 
+def _march_state_projection(side: dict, *, round_number: int) -> tuple[str, str, str]:
+    march = side["march"]
+    _required(
+        march,
+        (
+            "shield",
+            "shield_until",
+            "charge",
+            "memory",
+            "teacher_until",
+            "spirit_until",
+            "dark_until",
+            "sword_buff",
+            "aid_buff",
+            "next_shield",
+            "next_shield_due",
+        ),
+        "三月七状态",
+    )
+    native = side["snapshot"]["fighter_id"] == "march-seven"
+    form = "存护 · 巡猎 · 记忆共盘" if native else "借用三月七普通功能"
+    track = (
+        f"六相冰盾{weight_label(march['shield'])}/24 · 充能{weight_label(march['charge'])}/10 · "
+        f"忆质{weight_label(march['memory'])}/24"
+    )
+
+    def duration(until):
+        return f"至第{until}回合" if until >= round_number and until > 0 else "未建立或已到期"
+
+    facts = [
+        f"盾有效{duration(march['shield_until'])}",
+        f"师承{duration(march['teacher_until'])}",
+        f"长夜{duration(march['spirit_until'])}",
+        f"至暗{duration(march['dark_until'])}",
+        "女侠强化剑已存一份" if march["sword_buff"] else "女侠强化剑未存",
+        "烛火援招加成已存一份" if march["aid_buff"] else "烛火援招加成未存",
+    ]
+    if march["next_shield"]:
+        facts.append(f"第{march['next_shield_due']}回合预约盾+{weight_label(march['next_shield'])}")
+    if not native:
+        facts.append("借用只保留本招建立的盾、师承或长夜组件；没有原生开场、留影、反击、协同与充能剑整套被动")
+        if march["spirit_until"] >= round_number and march["spirit_until"] > 0:
+            facts.append("借用长夜可援招/爆发；爆发不预约原生未来盾")
+    return form, track, " · ".join(facts)
+
+
+def _march_round_panel(round_result: dict, names: list[str]) -> Panel | None:
+    receipts = round_result.get("interactions", {}).get("march_seven", ())
+    lines = []
+    for index, side in enumerate(round_result["after"]):
+        if "march" not in side:
+            continue
+        before = round_result["before"][index]["march"]
+        after = side["march"]
+        lines.append(
+            Line(
+                names[index] + " · 资源结算",
+                f"盾{weight_label(before['shield'])}→{weight_label(after['shield'])}；"
+                f"充能{weight_label(before['charge'])}→{weight_label(after['charge'])}；"
+                f"忆质{weight_label(before['memory'])}→{weight_label(after['memory'])}",
+                "判胜前 → 本轮结算后。",
+            )
+        )
+    labels = {
+        "counter": "少女的特权·反击",
+        "shield": "六相冰盾",
+        "shield-absorb": "六相冰盾·抵消",
+        "teacher": "师承协同",
+        "follow": "师承协同",
+        "sword": "一扑眉攒，二扑心",
+        "sword-segment": "强化剑段",
+        "aid": "追忆，蹁跹，如雨",
+        "spirit-aid": "追忆，蹁跹，如雨",
+        "burst": "迷梦，流失，如露",
+        "spirit-burst": "迷梦，流失，如露",
+        "cost": "白昼召唤成本",
+        "summon-cost": "白昼召唤成本",
+        "camera": "记住这一刻",
+        "cleanse": "纯洁·六相冰",
+        "freeze": "冰刻箭雨之时",
+        "domain": "至暗之谜",
+        "charge": "首次出招进度",
+        "next-shield": "下一回合补盾",
+        "main-resource": "主盘功能",
+        "first-progress": "首次出招进度",
+        "photo": "记住这一刻",
+        "counter-charge": "首次反击充能",
+        "teacher-followup": "师承协同",
+        "teacher-charge": "师承协同充能",
+        "sword-resource": "强化剑资源结算",
+        "spirit-aid-resource": "长夜援招忆质",
+        "spirit-disappear": "长夜消失",
+        "cleanse-debt": "纯洁·解除普通扣招",
+    }
+    move_names = {move.move_id: move.name for move in FIGHTERS_BY_ID["march-seven"].moves}
+    for fact in receipts:
+        label = (
+            move_names[fact["move_id"]] if fact["kind"] == "main-resource" else labels.get(fact["kind"], "三月七连携")
+        )
+        value = _signed_weight(fact["gain"]) if "gain" in fact else "已兑现"
+        details = []
+        for field, text in (("shield", "盾"), ("charge", "充能"), ("memory", "忆质")):
+            if fact.get(field):
+                details.append(text + _signed_weight(fact[field]))
+        for field, text in (
+            ("shield_paid", "支付盾"),
+            ("weight_paid", "自耗胜权"),
+            ("charge_paid", "消耗充能"),
+            ("memory_paid", "消耗忆质"),
+            ("absorbed", "实际抵消"),
+            ("cleared_amount", "解除待扣招"),
+        ):
+            if field in fact:
+                details.append(text + weight_label(fact[field]))
+        if "segments" in fact:
+            details.append(f"真实剑段{fact['segments']}")
+        if fact.get("first_counter_bonus"):
+            details.append(f"首次耗盾反击额外+{weight_label(fact['first_counter_bonus'])}")
+        if fact.get("next_shield"):
+            details.append(f"第{fact['next_shield_due']}回合预约盾+{weight_label(fact['next_shield'])}")
+        if "hit" in fact:
+            value = "冻结命中" if fact["hit"] else "冻结未命中"
+        if "domain_success" in fact:
+            details.append("领域功能成功" if fact["domain_success"] else "领域功能未生效")
+        if fact.get("teacher_until"):
+            details.append(f"师承至第{fact['teacher_until']}回合")
+        if fact.get("spirit_until"):
+            details.append(f"长夜至第{fact['spirit_until']}回合")
+        if fact.get("dark_until"):
+            details.append(f"至暗至第{fact['dark_until']}回合")
+        if fact.get("sword_buff"):
+            details.append("女侠强化剑存一份")
+        if fact.get("aid_buff"):
+            details.append("烛火加成存一份")
+        source = "敌方" if fact["kind"] in {"shield-absorb", "counter"} else "本方"
+        note = f"{source}第{fact['source_ordinal']}招的后续效果" if fact.get("source_ordinal") else "本轮独立效果"
+        if details:
+            note += "；" + " · ".join(details)
+        lines.append(Line(names[fact["side"]] + " · " + label, value, note))
+    return Panel("三月七 · 本轮资源与连携", tuple(lines)) if lines else None
+
+
 def _juejue_state_projection(side: dict) -> tuple[str, str, str]:
     _required(
         side,
@@ -942,6 +1297,12 @@ def _juejue_state_projection(side: dict) -> tuple[str, str, str]:
     if not track:
         track.append(current)
     facts: list[str] = []
+    start_passive = turn.get("juejue_start_passive")
+    if start_passive:
+        if start_passive["form"] == "time-sand":
+            facts.append("回合起始时之沙：本轮出招数+1")
+        else:
+            facts.append("回合起始虚拟声：本轮各正收益数值招固定随机+2至5")
     if side["juejue_sculpt_bonus"]:
         facts.append(f"塑型判定+{side['juejue_sculpt_bonus']}个百分点")
     if side["juejue_acceleration_bonus"]:
@@ -1000,7 +1361,50 @@ def _juejue_state_projection(side: dict) -> tuple[str, str, str]:
     return f"当前形态 · {current}", " → ".join(track), " · ".join(facts) or "暂无待结算机制"
 
 
-def _daniya_state_projection(side: dict) -> tuple[str, str, str]:
+def _daniya_state_projection(side: dict, *, settled: bool = False) -> tuple[str, str, str]:
+    if "daniya_guard_cd" in side:
+        from ..domain import daniya_v29 as rules
+
+        turn = side["turn"]
+        remaining = side["daniya_disillusion_rounds"]
+        form = "幻灭" if remaining else "布景"
+        track = f"虚质粒子 {side['daniya_particles']}/{rules.PARTICLE_CAP}"
+        if remaining:
+            track += f" · 幻灭第 {3 - remaining}/2 轮 · 星蚀 {side['daniya_stars']}/{rules.HIT_CAP}"
+        else:
+            track += f" · {rules.THRESHOLD} 粒或蚀域命中转幻灭"
+        facts = []
+        if side["daniya_guard_cd"]:
+            protection = "防护" if side["daniya_exhaust_guard_used"] else "防护和救命"
+            facts.append(f"{protection}冷却 {side['daniya_guard_cd']} 轮")
+        elif remaining:
+            facts.append(f"普通防护消耗 {rules.ATTACK_GUARD_COST} 粒")
+        elif not settled and turn.get("daniya_shield"):
+            facts.append(f"{turn['daniya_shield']}可挡普通伤势")
+        else:
+            threshold = 1 if not settled and turn.get("daniya_discount") else 2
+            facts.append(f"普通防护需 {threshold} 粒，不扣粒")
+        if side["daniya_exhaust_guard_used"]:
+            facts.append("力竭救命已用")
+        elif not side["daniya_guard_cd"]:
+            facts.append("救命剩 1 次，耗 4 粒" if remaining else "满 4 粒可救命 1 次")
+        if not settled and remaining == 1:
+            facts.append("黑洞已发动" if turn.get("daniya_finisher_used") else "首个原生招位发动黑洞")
+        if side.get("daniya_finisher_entropy"):
+            facts.append("熵变已就绪")
+        if side.get("daniya_attack_ready"):
+            facts.append("谎言追击已就绪")
+        return form, track, " · ".join(facts)
+    if side.get("daniya_resonance_policy") == "single-use":
+        count = side["daniya_disillusion_rounds"]
+        track = f"虚质粒子 {side['daniya_particles']}/6"
+        if count:
+            status = "本轮首招为黑洞终结技" if count == 1 else "幻灭持续两轮，期间不能抵伤"
+            if side.get("daniya_finisher_entropy"):
+                status += " · 终结蓄有熵变"
+            return "幻灭", track, status
+        status = "力竭救命已用" if side["daniya_exhaust_guard_used"] else "4 粒子可抵一次力竭"
+        return "布景", track, "普通抵伤消耗 2 粒子 · " + status
     current = _fighter_form_name(
         "daniya",
         str(side.get("daniya_form") or DANIYA_FORM_STAGING),
@@ -1020,20 +1424,48 @@ def _daniya_state_projection(side: dict) -> tuple[str, str, str]:
     elif current != track[-1]:
         track.append(current)
     if "daniya_particles" in side:
+        latest = "daniya_exhaust_guard_used" in side
         facts = [
             f"虚质粒子{weight_label(side['daniya_particles'])}",
             f"蚀域命中{side.get('daniya_domain_hits', 0)}/7",
             f"永久敌胜权减少{weight_label(side.get('daniya_permanent_reduction', 0))}",
             f"永久领域战胜权+{_scaled_weight(side.get('daniya_permanent_domain_units', 0), 10)}",
         ]
+        if latest:
+            facts[1] = f"蚀域命中{side.get('daniya_domain_hits', 0)}次"
+            if side.get("daniya_form") != BLACK_HOLE:
+                facts.append("力竭救命已用1/1" if side["daniya_exhaust_guard_used"] else "力竭救命剩1/1 · 消耗5粒子")
         if side.get("daniya_form") == BLACK_HOLE:
             facts += ["固定伤势82.3%无伤 / 12.49%逐层受伤 / 5.21%力竭", "计时溃灭被动：敌力竭权重+回合数×5"]
+            if latest:
+                facts.append("黑洞固定力竭不可由粒子或贷款抵消")
         else:
             key = (
                 "daniya_transform_staging_units" if side.get("daniya_form") == DANIYA_FORM_STAGING
                 else "daniya_transform_disillusion_units"
             )
-            facts.append(f"黑洞转化招出现权重额外+{_scaled_weight(side.get(key, 0), MOVE_WEIGHT_SCALE)}")
+            if "daniya_resonances" in side:
+                facts.append("唯一黑洞入口：前五回响齐且熵变护已用，下一回合群星寂灭")
+            else:
+                facts.append(
+                    "黑洞彩蛋权重固定0.0001 · 无必达入口" if latest
+                    else f"黑洞转化招出现权重额外+{_scaled_weight(side.get(key, 0), MOVE_WEIGHT_SCALE)}"
+                )
+        if "daniya_resonances" in side:
+            held = side["daniya_resonances"]
+            facts.append("共鸣回响：" + ("、".join(RESONANCE_NAMES[kind] for kind in held) or "尚未获得"))
+            facts.append(
+                f"余资格：招式{side.get('daniya_resonance_collapse_tokens', 0)} / "
+                f"蚀域命中{side.get('daniya_resonance_domain_tokens', 0)}"
+            )
+            if "joy" in held:
+                facts.append("喜：额外1招当轮数值受护 · 粒子抵伤阈值4/8/12")
+            if "delight" in held and side.get("daniya_form") != BLACK_HOLE:
+                facts.append("乐：原生每招基础粒子+1 · 落败25%免抽伤势")
+            if "entropy" in held:
+                facts.append("熵变救命已用" if side["daniya_entropy_guard_used"] else "熵变救命剩1次")
+            if side.get("daniya_starfall_due_round"):
+                facts.append(f"第{side['daniya_starfall_due_round']}回合群星寂灭")
         return f"当前形态 · {current}", " → ".join(track), " · ".join(facts)
     domain_draw_units = int(side.get("daniya_domain_steps", 0)) + int(
         side.get("daniya_domain_draw_only_steps", 0)
@@ -1102,6 +1534,8 @@ def _asamu_state_projection(side: dict) -> tuple[str, str, str]:
         + int(side.get("asamu_prime_temp_bonus_units", 0))
     )
     facts = [
+        (f"睡醒至第{side['asamu_awake_until']}轮末，每招 +5" if side.get("asamu_future_gain_bonus")
+         else "睡醒加成未生效") if side.get("balance_profile", {}).get("direct_points") else
         f"睡觉成长：后续每招+{side.get('asamu_future_gain_bonus', 0)}",
         f"喝奶茶/全盛姿态权重 {tea / MOVE_WEIGHT_SCALE:g}/{prime / MOVE_WEIGHT_SCALE:g}",
     ]
@@ -1132,7 +1566,8 @@ def _yilu_state_projection(side: dict) -> tuple[str, str, str]:
     if turn.get("yilu_specialist_operator_draws"):
         facts.append(f"待特种限定再部署×{turn['yilu_specialist_operator_draws']}")
     if turn.get("yilu_true_damage_layers"):
-        facts.append(f"本回合真伤翻倍×{turn['yilu_true_damage_layers']}")
+        facts.append("本轮近卫真伤 +100" if side.get("balance_profile", {}).get("direct_points")
+                     else f"本回合真伤翻倍×{turn['yilu_true_damage_layers']}")
     if turn.get("yilu_injury_recovery_layers"):
         facts.append(f"冥土追魂×{turn['yilu_injury_recovery_layers']}")
     if turn.get("yilu_injury_worsen_layers"):
@@ -1173,6 +1608,8 @@ def _firefly_state_projection(side: dict) -> tuple[str, str, str]:
         facts.append(f"萨姆剩余{side.get('firefly_sam_rounds_remaining', 0)}回合")
     if side.get("firefly_next_sam_gain_bonus"):
         facts.append(f"下一次萨姆技能+{side['firefly_next_sam_gain_bonus']}")
+    if side.get("firefly_entry_pending"):
+        facts.append("首个有效萨姆攻击+8")
     sam_draw = int(turn.get("firefly_sam_draw_bonus_units", 0))
     if sam_draw:
         facts.append(f"本回合萨姆招式出现权重+{sam_draw / MOVE_WEIGHT_SCALE:g}")
@@ -1200,6 +1637,21 @@ def _v4_interaction_panels(interactions: dict, names: list[str]) -> tuple[Panel,
         panels.append(Panel("润化与黄瓜账单结算", tuple(
             Line(names[int(fact["side"])], fact["text"]) for fact in interactions["mirror"]
         )))
+    resonance_lines = []
+    for fact in interactions.get("daniya_resonance", ()):
+        actor = names[int(fact["side"])]
+        if fact["kind"] == "anger-cancel":
+            value = "数值无效" if fact["hit"] else "本次数值保留"
+            resonance_lines.append(Line(
+                actor + f" · 第{fact['ordinal']}招 · 回响·怒",
+                value,
+                f"已扣自身胜权{weight_label(fact['deduction'])}、敌向减权"
+                f"{weight_label(fact['opponent_reduction_cancelled'])}；已发生再抽和成长保留。",
+            ))
+        else:
+            resonance_lines.append(Line(actor, fact["text"]))
+    if resonance_lines:
+        panels.append(Panel("共鸣回响结算", tuple(resonance_lines)))
     mechanism_lines: list[Line] = []
     for fact in interactions["future_simulations"]:
         _required(
@@ -1424,6 +1876,10 @@ def _v4_interaction_panels(interactions: dict, names: list[str]) -> tuple[Panel,
     retaliation_after = interactions.get("retaliation_after_snapshot", ())
     for fact in interactions.get("retaliations", ()):
         value = "交换双方权重后再加成" if fact.get("swapped") else "优势状态直接加成"
+        if fact.get("source_swap_suppressed"):
+            value = "招式被特殊无视：交换未生效，自身加成保留"
+        elif fact.get("hourglass_swap_suppressed"):
+            value = "中亚沙漏阻止交换，自身加成保留"
         if len(retaliation_before) == 2 and len(retaliation_after) == 2:
             note = (
                 f"连续结算{fact.get('count', 1)}次；"
@@ -1443,7 +1899,7 @@ def _v4_interaction_panels(interactions: dict, names: list[str]) -> tuple[Panel,
             Line(
                 names[int(fact["side"])] + " · 近卫真伤",
                 f"{weight_label(fact['before'])} → {weight_label(fact['after'])}",
-                f"本回合胜率连续翻倍{fact['layers']}次。",
+                "同一轮只结算一次。" if fact.get("direct_points") else f"本回合胜率连续翻倍{fact['layers']}次。",
             )
         )
     for fact in interactions.get("firefly_collapse_updates", ()):
@@ -1456,14 +1912,15 @@ def _v4_interaction_panels(interactions: dict, names: list[str]) -> tuple[Panel,
         )
     for fact in interactions.get("firefly_domain_continuations", ()):
         v5_lines.append(Line(names[int(fact["side"])] + " · 星海余焰",
-                             f"下回合自己+{fact['count']}招、对手溃败+{fact['count']}",
+                             f"下回合自己+{fact['count']}招、对手溃败+"
+                             f"{fact.get('opponent_collapse_added', fact['count'])}",
                              f"萨姆形态延长{fact['count']}回合" if fact["extended_sam"] else "保持流萤形态"))
     if v5_lines:
         panels.append(
             Panel(
                 "战斗猪 · 回合机制",
                 tuple(v5_lines),
-                "失效统一只将一招的全部胜率数值归零；抽数、状态、领域及其他功能事实全部保留。",
+                "胜率失效与功能效果分别按本卡已提交结果结算；已经发生的追加抽取和成长保留。",
             )
         )
     return tuple(panels)
@@ -1537,8 +1994,75 @@ def _v19_interaction_projection(
                     ))
             elif grant.get("reason") == "empty":
                 lines.append(Line(name + " · 海克斯", "四种已集齐，候选池为空"))
+            elif grant.get("reason") == "round-cap":
+                lines.append(Line(name + " · 海克斯", "本回合已抽取1个，不再追加",
+                                  "领域、核心与延迟奖励共用额度；未兑现的延迟资格保留。"))
     panels = (Panel("粒子与符文 · 本轮结算", tuple(lines)),) if lines else ()
     return panels, tuple(hex_wheels)
+
+
+def _count_facts(turn: dict, *, label: str, show_note: bool = True) -> str:
+    """显示已提交的原始、奖励、扣招与最终值，不重新计算出招数。"""
+    if note := turn.get("daniya_count_note"):
+        parts = [f"{label}{weight_label(turn['raw'])}招"]
+        if turn.get("bonus"):
+            parts.append(f"额外{weight_label(turn['bonus'])}招")
+        if turn["debt"]:
+            parts.append(f"欠招{weight_label(turn['debt'])}招")
+        result = " · ".join(parts) + f" → 实际{weight_label(turn['effective'])}招"
+        return f"{result} · {note}" if show_note else result
+    text = (
+        f"{label}{weight_label(turn['raw'])}招 + 额外{weight_label(turn.get('bonus', 0))}招"
+        f" - 贷款{weight_label(turn['debt'])}招 = 实际{weight_label(turn['effective'])}招"
+    )
+    return text + ("（最低0招）" if turn["effective"] == 0 else "")
+
+
+def _luoli_resources(side: dict, *, version: int) -> str:
+    """资源属于实际持有者，任何战斗猪都可能收到洛璃账单与过敏。"""
+    turn = side["turn"]
+    cucumbers = int(side.get("luoli_cucumbers", 0))
+    bills = int(side.get("luoli_bills", 0))
+    debts = int(side.get("luoli_debts", 0))
+    heart, allergy = bool(turn.get("luoli_heart")), bool(turn.get("luoli_allergy"))
+    expired = turn.get("luoli_resource_expired", {}) if version >= 25 else {}
+    if not (cucumbers or bills or debts or heart or allergy or any(expired.values())):
+        return ""
+    notes = [f"黄瓜{cucumbers}根", f"账单{bills}张"]
+    if 22 <= version < 26 and cucumbers:
+        limit = int(side["balance_profile"]["cucumber_limit"])
+        effective = Fraction(limit * cucumbers, limit + cucumbers)
+        suffix = "按批次两回合到期" if version >= 25 else "数量继续保留"
+        notes.append(f"黄瓜有效收益{weight_label(effective * 10)}%（{suffix}）")
+    if 22 <= version < 26 and bills:
+        profile = side["balance_profile"]
+        penalty = weight_label(Fraction(profile.get("bill_penalty_bps", 500), 100))
+        notes.append(f"每张账单-{penalty}%，每{profile.get('debt_bills', 5)}张产生1层欠债")
+    if debts:
+        notes.append(f"当前欠债{debts}层")
+    if heart:
+        notes.append(
+            "心音本轮 +6" if version >= 26 else
+            "心音：黄瓜改按累计胜权计算，不延长期限" if version >= 25 else
+            "心音：黄瓜改按累计胜权计算，回合末保留黄瓜" if version >= 20
+            else "心音：本回合黄瓜增益翻倍，回合末保留黄瓜"
+        )
+    if allergy:
+        notes.append(
+            "猫毛过敏本轮 −6" if version >= 26 else
+            "猫毛过敏：账单改按累计胜权计算，不延长期限" if version >= 25 else
+            "猫毛过敏：账单改按累计胜权计算，回合末保留账单" if version >= 20
+            else "猫毛过敏：账单减益翻倍，回合末保留账单"
+        )
+    if version >= 25:
+        for key, label, unit in (("cucumbers", "黄瓜", "根"), ("bills", "账单", "张")):
+            entries = side.get("luoli_resource_batches", {}).get(key, ())
+            if entries:
+                dates = "、".join(f"{item['count']}{unit}于第{item['round'] + 2}回合开始失效" for item in entries)
+                notes.append(f"{label}期限：{dates}")
+        if any(expired.values()):
+            notes.append(f"本回合已到期清除黄瓜{expired['cucumbers']}根、账单{expired['bills']}张")
+    return " · ".join(notes)
 
 
 def matchup(
@@ -1556,7 +2080,10 @@ def matchup(
     definition_version = int(match.get("definition_version") or 1)
     loot_attempts = LEGACY_LOOT_ATTEMPTS if definition_version == 1 else LOOT_ATTEMPTS
     display_sides = round_result["after"] if round_result else state["sides"]
-    total = sum(side["weight"] for side in display_sides)
+    entropy = round_result.get("daniya_entropy_guard") if round_result and definition_version >= 23 else None
+    # 熵护发生在胜负确定后；状态展示护后，概率与当轮贡献仍展示实际抽签前的账。
+    draw_sides = round_result["before"] if entropy else display_sides
+    total = sum(side["weight"] for side in draw_sides)
     cards, panels, wheel_cards = [], list(extra_panels), []
     count_cards: list[BattleWheelCard | None] = [None, None]
     move_cards: list[BattleWheelCard | None] = [None, None]
@@ -1589,9 +2116,10 @@ def matchup(
             count_cards[index] = wheel_card(
                 "count",
                 "本回合出招数落点",
-                tuple((f"{number}招", weight) for number, weight in options),
+                tuple((f"{number}招", _scaled_weight(weight, 1) if definition_version >= 23 else weight)
+                      for number, weight in options),
                 f"{turn['raw']}招",
-                f"原始{turn['raw']}招 - 贷款{weight_label(turn['debt'])}招 = 实际{turn['effective']}招。",
+                _count_facts(turn, label="原始", show_note=False) + "。",
             )
     if round_result:
         events = [
@@ -1611,17 +2139,23 @@ def matchup(
                 continue
             last = side_events[-1]
             move_cards[event_side] = _event_move_wheel(last, definition_version)
-            visible_events = side_events
+            # 合流、灶·开按抵挡后的有效事件追加，累计显示与判胜加点保持一致。
+            bonuses = {}
+            accumulated = 0
+            for event in side_events:
+                accumulated += event.get("combo_bonus", 0)
+                bonuses[event["ordinal"]] = accumulated
             action_lines[event_side] = tuple(
                 move_line(
                     event,
                     adjustment_maps[event_side].get(int(event["ordinal"])),
+                    version=definition_version,
                     effective_total=(
                         effective_total_after(
                             event,
                             adjustment_maps[event_side],
                             domain_bonus_maps[event_side],
-                        )
+                        ) + bonuses[event["ordinal"]]
                         if round_result
                         else None
                     ),
@@ -1632,7 +2166,7 @@ def matchup(
                         else None
                     ),
                 )
-                for event in visible_events
+                for event in side_events
             )
             action_notes[event_side] = (
                 f"本回合共{len(side_events)}招，以上为完整出招记录。"
@@ -1678,7 +2212,7 @@ def matchup(
         count = (
             "等待 /出招数"
             if raw is None
-            else f"抽中{raw} - 贷款{weight_label(turn['debt'])} = 实际{turn['effective']}招"
+            else _count_facts(turn, label="抽中")
         )
         tool = snap.get("tool_id", "")
         tool_note = (
@@ -1704,9 +2238,13 @@ def matchup(
                 carry = round_result["carryover"][index]
                 base = 0 if Fraction(carry["round_start_weight"]) == 0 else 5
                 inherited = Fraction(carry["round_start_weight"]) - base
+                shown_gain = (
+                    Fraction(draw_sides[index]["weight"]) - Fraction(carry["round_start_weight"])
+                    if entropy else carry["round_gain"]
+                )
                 weight_breakdown = (
                     f"基础{base} + 历史折半继承{weight_label(inherited)} + "
-                    f"本回合净增{weight_label(carry['round_gain'])}"
+                    f"本回合净增{weight_label(shown_gain)}"
                 )
                 next_weight = (
                     "整场已结束，本回合权重不再迁移"
@@ -1716,6 +2254,11 @@ def matchup(
                         f"下回合起始{weight_label(carry['next_round_weight'])}"
                     )
                 )
+                if definition_version >= 26 and turn.get("luoli_temporary_delta"):
+                    weight_breakdown += f" · 临时{_signed_weight(turn['luoli_temporary_delta'])}，不继承"
+                if entropy:
+                    weight_breakdown += "；本轮按熵护前权重抽胜负"
+                    next_weight = f"熵护后累计{weight_label(side['weight'])}；" + next_weight
             else:
                 start = Fraction(side.get("round_start_weight", side["weight"]))
                 base = 0 if start == 0 else 5
@@ -1729,10 +2272,24 @@ def matchup(
             weight_breakdown = "旧规则：跨回合完整保留累计权重"
             next_weight = ""
         form = form_track = mechanic_summary = ""
-        if snap.get("fighter_id") == "juejue":
+        if snap.get("fighter_id") == "march-seven":
+            form, form_track, mechanic_summary = _march_state_projection(
+                side, round_number=round_result["round"] if round_result else state["round"],
+            )
+        elif definition_version >= 26 and snap.get("fighter_id") == "gojo":
+            form = "苍赫合流"
+            if side.get("gojo_fusion"):
+                form_track = "已就绪 · 茈 +32，获胜加重伤势"
+            elif side.get("gojo_color"):
+                form_track = f"已蓄{side['gojo_color']} · 至第{side['gojo_color_until']}轮末"
+            else:
+                form_track = "苍与赫各命中一次即可合流"
+        elif snap.get("fighter_id") == "juejue":
             form, form_track, mechanic_summary = _juejue_state_projection(side)
         elif snap.get("fighter_id") == "daniya":
-            form, form_track, mechanic_summary = _daniya_state_projection(side)
+            form, form_track, mechanic_summary = _daniya_state_projection(side, settled=bool(round_result))
+            if definition_version >= 29 and round_result and state["status"] == "active":
+                form = "下轮" + form
         elif snap.get("fighter_id") == "xixi":
             form, form_track, mechanic_summary = _xixi_state_projection(
                 side, round_number=round_result["round"] if round_result else state["round"],
@@ -1747,10 +2304,10 @@ def matchup(
             form = "黄瓜与账单"
             form_track = f"黄瓜{side.get('luoli_cucumbers', 0)} · 账单{side.get('luoli_bills', 0)}"
             mechanic_summary = " · ".join(filter(None, (
-                "心音：本回合黄瓜增益翻倍，回合末保留黄瓜" if turn.get("luoli_heart") else "",
-                "猫毛过敏：账单减益翻倍，回合末保留账单" if turn.get("luoli_allergy") else "",
-                "睡觉增益：本回合获取与生成数量×2" if turn.get("luoli_sleep_bonus") else "",
-                "通常每回合结束清除最多5根黄瓜、5张账单",
+                ("睡醒后首个有效数值招临时 +12" if definition_version >= 26
+                 else "睡觉增益：本回合获取与生成数量×2") if turn.get("luoli_sleep_bonus") else "",
+                ("每批资源仅在获得当回合及下一回合有效，新资源不刷新旧期限"
+                 if definition_version >= 25 else "通常每回合结束清除最多5根黄瓜、5张账单"),
             )))
         elif snap.get("fighter_id") == "miumiu" and state["version"] >= 17:
             form = "流形与润化"
@@ -1766,6 +2323,25 @@ def matchup(
                 + ("力竭保护尚未使用" if side.get("miumiu_exhaust_guard") else "力竭保护已用尽")
                 if side.get("miumiu_mode") else "以双方共同基础预演为比较依据，不受出招先后影响。"
             )
+        if "march" in side and snap.get("fighter_id") != "march-seven":
+            _copy_form, copy_track, copy_summary = _march_state_projection(
+                side, round_number=round_result["round"] if round_result else state["round"],
+            )
+            mechanic_summary = " · ".join(filter(None, (mechanic_summary, copy_track, copy_summary)))
+        if round_result and definition_version >= 26:
+            for transition in round_result.get("daniya_transitions", ()):
+                if transition["side"] == index:
+                    mechanic_summary = " · ".join(filter(None, (mechanic_summary, transition["text"])))
+            if turn.get("combo_bonus"):
+                mechanic_summary = " · ".join(filter(None, (mechanic_summary, f"连招结算额外 +{turn['combo_bonus']}")))
+        if definition_version >= 22:
+            power = _balance_summary(side["balance_profile"], elite=(
+                side.get("daniya_form") == BLACK_HOLE or side.get("xixi_form") == XIXI_FORM_EMPEROR
+            ))
+            mechanic_summary = " · ".join(filter(None, (mechanic_summary, power)))
+        resource_summary = _luoli_resources(side, version=definition_version)
+        if resource_summary:
+            mechanic_summary = " · ".join(filter(None, (mechanic_summary, resource_summary)))
         world_notes = []
         if turn.get("daniya_world_effects_disabled"):
             world_notes.append("发龙图：本回合全部招式与领域效果失效")
@@ -1785,8 +2361,8 @@ def matchup(
                 pig_name=snap["name"],
                 short_code=snap["short_code"],
                 level=snap["level"],
-                weight=weight_label(side["weight"]),
-                chance=_percent(side["weight"], total),
+                weight=weight_label(draw_sides[index]["weight"]),
+                chance=_percent(draw_sides[index]["weight"], total),
                 count=count,
                 injury="重伤 · 数值招式-1" if side["heavy"] else "正常出招盘",
                 risk=(
@@ -1832,7 +2408,9 @@ def matchup(
         fixed_injury = bool(round_result.get("injury_modifiers", {}).get("fixed"))
         injury_scale = (
             sum(Fraction(weight) for _key, weight in round_result["injury_wheel"]) / 100
-            if fixed_injury else INJURY_WEIGHT_SCALE
+            if fixed_injury else INJURY_WEIGHT_SCALE * (
+                round_result.get("injury_modifiers", {}).get("weight_scale", 1) if definition_version >= 26 else 1
+            )
         )
         def injury_name(key):
             return XIXI_CORE_NAME if key == "core" and loser_fighter == "xixi" else INJURY_NAMES[key]
@@ -1894,8 +2472,14 @@ def matchup(
                     "同回合多次领域只判定一次；图中显示换算后的领域权重，落点是已提交事实。",
                 ),
             )
+            effect = domain.get("effect")
+            if definition_version >= 29:
+                daniya_effects = (
+                    fact["text"] for fact in interactions.get("daniya_v19", ()) if fact.get("kind") == "daniya-domain"
+                )
+                effect = "，".join(filter(None, (effect, *daniya_effects)))
             domain_lines = [
-                Line("判定结果", labels[domain["outcome"]], domain.get("effect") or "没有追加领域效果"),
+                Line("判定结果", labels[domain["outcome"]], effect or "没有追加领域效果"),
                 Line(
                     "领域次数",
                     f"{names[0]} ×{domain['domain_counts'][0]} / {names[1]} ×{domain['domain_counts'][1]}",
@@ -1983,37 +2567,76 @@ def matchup(
         modifiers = round_result.get("injury_modifiers")
         if modifiers and not fixed_injury:
             firefly_delta = Fraction(modifiers.get("firefly_current_delta_units", 0))
-            lines = [
-                Line(
-                    "力竭权重倍率",
-                    f"×{modifiers.get('total_exhaust_multiplier', 1)}",
-                    f"厄运传递×{modifiers.get('misfortune_count', 0)}；"
-                    f"计时溃灭常驻{modifiers.get('daniya_passive_layers', 0)}层 / "
-                    f"主动{modifiers.get('daniya_active_layers', 0)}层；"
-                    f"每层×{modifiers.get('daniya_layer_multiplier', 1)}",
-                ),
-                Line(
-                    "永久力竭加权",
-                    f"+{_scaled_weight(modifiers.get('permanent_exhaust_bonus_units', 0), INJURY_WEIGHT_SCALE)}",
-                    "达妮娅幻灭招式累积，直接加入本次伤势盘。",
-                ),
-                Line(
-                    "溃败 / 本回合修正",
-                    f"+{_scaled_weight(modifiers.get('firefly_collapse_bonus_units', 0), INJURY_WEIGHT_SCALE)} / "
-                    f"{_signed_weight(firefly_delta / INJURY_WEIGHT_SCALE)}",
-                    "溃败每层令力竭权重+0.1；流萤技能与焦土陨击的即时修正只作用于本回合。",
-                ),
-            ]
-            panels.append(Panel("本回合伤势修正", tuple(lines), "轮盘扇区已经包含以上精确修正。"))
+            if definition_version >= 26:
+                lines = []
+                if (delta := modifiers.get("gojo_fusion_delta_units")) and not round_result.get("injury_skip_reason"):
+                    labels = " / ".join(
+                        f"{injury_name(k)} {_signed_weight(Fraction(delta[k], INJURY_WEIGHT_SCALE))}"
+                        for k in ("light", "heavy", "exhausted")
+                    )
+                    lines.append(Line("苍赫合流", labels, "只影响本轮，仍可减伤或抵挡。"))
+                if (delta := modifiers.get("daniya_v29")) and not round_result.get("injury_skip_reason"):
+                    effects = []
+                    if delta["staging"]:
+                        effects.append("布景防护")
+                    if delta["stars"]:
+                        effects.append(f"星蚀 {delta['stars']} 层")
+                    if delta["iron"]:
+                        effects.append("铁核坍塌超新星")
+                    changes = " / ".join(
+                        f"{label} {_signed_weight(Fraction(delta[key], INJURY_WEIGHT_SCALE))}"
+                        for label, key in (("轻伤", "light_units"), ("重伤", "heavy_units"), ("力竭", "exhaust_units"))
+                        if delta[key]
+                    )
+                    lines.append(Line("达妮娅 · 伤势权重", changes or "加减相抵", " · ".join(effects)))
+                if modifiers.get("misfortune_count"):
+                    lines.append(Line("厄运传递", f"力竭权重 ×{modifiers['total_exhaust_multiplier']}"))
+                if bonus := modifiers.get("daniya_current_delta_units"):
+                    lines.append(Line("幻灭 · 计时的溃灭", f"力竭权重 +{_scaled_weight(bonus, INJURY_WEIGHT_SCALE)}",
+                                      "只在本轮生效。"))
+                if bonus := modifiers.get("permanent_exhaust_bonus_units"):
+                    lines.append(Line("已累计力竭加权", f"+{_scaled_weight(bonus, INJURY_WEIGHT_SCALE)}"))
+                if bonus := modifiers.get("firefly_collapse_bonus_units"):
+                    lines.append(Line("溃败", f"力竭权重 +{_scaled_weight(bonus, INJURY_WEIGHT_SCALE)}"))
+                if firefly_delta:
+                    lines.append(Line("流萤本轮修正", _signed_weight(firefly_delta / INJURY_WEIGHT_SCALE)))
+            else:
+                lines = [
+                    Line(
+                        "力竭权重倍率",
+                        f"×{modifiers.get('total_exhaust_multiplier', 1)}",
+                        f"厄运传递×{modifiers.get('misfortune_count', 0)}；"
+                        f"计时溃灭常驻{modifiers.get('daniya_passive_layers', 0)}层 / "
+                        f"主动{modifiers.get('daniya_active_layers', 0)}层；"
+                        f"每层×{modifiers.get('daniya_layer_multiplier', 1)}",
+                    ),
+                    Line(
+                        "永久力竭加权",
+                        f"+{_scaled_weight(modifiers.get('permanent_exhaust_bonus_units', 0), INJURY_WEIGHT_SCALE)}",
+                        "达妮娅幻灭招式累积，直接加入本次伤势盘。",
+                    ),
+                    Line(
+                        "溃败 / 本回合修正",
+                        f"+{_scaled_weight(modifiers.get('firefly_collapse_bonus_units', 0), INJURY_WEIGHT_SCALE)} / "
+                        f"{_signed_weight(firefly_delta / INJURY_WEIGHT_SCALE)}",
+                        "溃败每层令力竭权重+0.1；流萤技能与焦土陨击的即时修正只作用于本回合。",
+                    ),
+                ]
+            if lines:
+                panels.append(Panel("本回合伤势修正", tuple(lines), "轮盘扇区已计入这些修正。"))
         panel_note = (
             f"整场结束，败者获得{loot_attempts}次额外战利品抓猪，全部归胜者。"
             if round_result["natural_end"]
             else (
-                "本回合使用完整结算权重抽胜负；各自本回合净增的50%向上取整后迁移到下一回合。"
+                "本轮按结算权重抽胜负。黄瓜、账单和睡醒等临时修正不继承，常规净增折半向上取整。"
+                if definition_version >= 26 and any(s["turn"].get("luoli_temporary_delta") for s in display_sides)
+                else "本回合使用完整结算权重抽胜负；各自本回合净增的50%向上取整后迁移到下一回合。"
                 if int(match.get("definition_version") or 1) >= 3
                 else "旧规则累计胜利权重完整保留，双方继续下一回合。"
             )
         )
+        if round_result.get("draw"):
+            panel_note = "双方达成彩蛋后再战三回合均无人力竭，本场平局；没有胜者战利品。"
         injury_label = injury_name(round_result["injury"])
         if round_result["injury"] == "injured":
             injury_label += " → " + injury_name(round_result["injury_effective"])
@@ -2026,7 +2649,9 @@ def matchup(
         injury_lines = [
             Line(
                 loser + (" · 免抽伤势" if round_result.get("injury_skip_reason") else "的伤势盘"),
-                str(round_result["injury_skip_reason"]) if round_result.get("injury_skip_reason") else injury_label,
+                ("回响·乐免抽伤势" if round_result["injury_skip_reason"] == "daniya-resonance-delight"
+                 else str(round_result["injury_skip_reason"]))
+                if round_result.get("injury_skip_reason") else injury_label,
                 "本轮未进行伤势抽取，不会受伤、力竭或领悟核心。"
                 if round_result.get("injury_skip_reason") else ("固定概率：" if fixed_injury else "抽取权重：")
                 + " / ".join(
@@ -2040,11 +2665,48 @@ def matchup(
                 "固定伤势盘保护", "本轮仍按固定概率抽取", "强制落败已生效，强制力竭未覆盖固定伤势盘。",
             ))
         guard = round_result.get("daniya_particle_guard")
-        if guard:
+        if guard and definition_version >= 29:
+            form_id = round_result["before"][round_result["loser"]]["daniya_form"]
+            injury_lines.append(Line(f"{_fighter_form_name('daniya', form_id)}抵伤", guard["text"]))
+        elif guard and definition_version >= 26:
+            result_note = f"剩余 {guard['particles_remaining']} 粒子"
+            if guard["layers"]:
+                result_note = (
+                    f"{injury_name(round_result['injury'])} → {injury_name(round_result['injury_effective'])}"
+                    f" · {result_note}"
+                )
+            injury_lines.append(Line("布景抵伤", guard["text"], result_note))
+        elif guard:
             injury_lines.append(Line(
                 "虚质粒子抵伤", f"降低{guard['layers']}级，剩余{weight_label(guard['particles_remaining'])}粒子",
                 "本轮抵伤事实已保存，消耗后永久敌减权仍保留。",
             ))
+            if guard.get("exhaust_guard"):
+                injury_lines.append(Line("整场唯一救命", "消耗5点粒子抵消力竭",
+                                         "原粒子救命已用尽；熵变护独立结算。" if definition_version >= 23
+                                         else "本场机会已用尽；后续力竭不能由粒子或幻灭贷款抵消。"))
+            elif guard.get("exhaust_blocked"):
+                reason = "本场救命机会已用尽" if guard["exhaust_blocked"] == "already-used" else "不足5点粒子"
+                injury_lines.append(Line("力竭抵消未触发", reason, "幻灭贷款不能绕过限制。"))
+        delight = round_result.get("daniya_delight_guard")
+        if delight:
+            injury_lines.append(Line("共鸣回响·乐", "免伤判定成功" if delight["hit"] else "免伤判定未触发",
+                                     "判定成功不抽伤势盘；未触发时继续原伤势结算。"))
+        entropy = round_result.get("daniya_entropy_guard")
+        if entropy:
+            outcome = entropy["comparison"]
+            value = (
+                f"免力竭，新增胜权+{weight_label(entropy['gain'])}" if outcome == "higher"
+                else "免力竭，双方累计胜权交换" if outcome == "lower" else "免力竭，双方胜权相等保持"
+            )
+            injury_lines.append(Line("共鸣回响·熵变强化", value,
+                                     "独立的一次保护已消耗，本轮胜负不重新抽取。"))
+            for index, member in enumerate(display_sides):
+                injury_lines.append(Line(
+                    member["snapshot"]["player_name"] + " · 熵护前后胜权",
+                    f"{weight_label(draw_sides[index]['weight'])} → {weight_label(member['weight'])}",
+                    "前值用于本轮胜负抽取，后值参与下一回合继承。",
+                ))
         if round_result.get("miumiu_exhaust_guarded"):
             injury_lines.append(Line(loser + " · 水镜庇护", "免疫本次力竭", "保护已消耗，原有伤势风险不变。"))
         if round_result.get("injury_rewound"):
@@ -2079,6 +2741,8 @@ def matchup(
         banner = (
             banner or f"{display_sides[1]['snapshot']['player_name']}，请在{remaining}秒内应战。尚未消耗额度或器具。"
         )
+        if display_sides[0]["snapshot"].get("temporary"):
+            hints += ("临时选空闲非收藏猪，常驻优先，再看强化等级。不改设置，不用器具或券。",)
     elif state["status"] == "active":
         if all(side["turn"].get("done", False) for side in state["sides"]):
             hints = (
@@ -2090,6 +2754,10 @@ def matchup(
                 f"第{state['round']}回合：双方各自 /出招数 → /出招；第二位完成出招时自动结算。长连锁可继续 /出招。",
                 f"{remaining}秒内需有有效推进，查询和重复消息不延长；超时或认输不发战利品。",
             )
+    elif state["status"] == "completed" and state.get("draw"):
+        banner = "彩蛋平局！双方进入黑洞或西西天帝后，再战三回合仍无人力竭。"
+        hints = ("本场不发胜者战利品；/对战记录 查看完整过程。",
+                 "双方猪猪占用已解除，未触发的器具退回；已使用的对战额度保留。")
     elif state["status"] == "completed":
         winner = display_sides[state["winner"]]["snapshot"]["player_name"]
         loser = display_sides[1 - state["winner"]]["snapshot"]["player_name"]
@@ -2106,21 +2774,35 @@ def matchup(
             "本场没有自然力竭胜负，不发放战利品；/对战记录 查看过程。",
             "未触发器具退回，解除本场猪猪占用。",
         )
+    dual = state.get("dual_elite")
+    if dual:
+        elapsed = max(0, (round_result["round"] if round_result else state["round"] - 1) - dual["started_round"])
+        remaining_rounds = max(0, dual["limit"] - elapsed)
+        panels.append(Panel("双彩蛋对决", (
+            Line("额外回合", f"已完成{min(elapsed, 3)}/3，剩余{remaining_rounds}",
+                 f"第{dual['started_round']}回合双方达成彩蛋；第{dual['deadline_round']}回合结束仍无人力竭则平局。"),
+        ), "伤势仍按原固定盘抽取；先力竭者正常落败，倒计时不会因重启重置。"))
+    if round_result and definition_version >= 24:
+        march_panel = _march_round_panel(round_result, names)
+        if march_panel is not None:
+            panels.append(march_panel)
+    status_label = "彩蛋平局" if state.get("draw") else STATUS_NAMES[state["status"]]
     return view(
         identity,
-        title or STATUS_NAMES[state["status"]],
+        title or status_label,
         banner=banner,
         pigs=tuple(pig_card(side["snapshot"]) for side in display_sides),
         fighters=tuple(cards),
         battle_id=match["battle_id"],
         round_label=(
-            f"第{round_result['round'] if round_result else state['round']}回合 · {STATUS_NAMES[state['status']]}"
+            f"第{round_result['round'] if round_result else state['round']}回合 · {status_label}"
         ),
-        win_percent=_percent(display_sides[0]["weight"], total),
+        win_percent=_percent(draw_sides[0]["weight"], total),
         panels=tuple(panels),
         hints=hints,
         wheels=tuple(wheel_cards),
         retention_mode=("half-round" if int(match.get("definition_version") or 1) >= 3 else "legacy-full"),
+        settlement_complete=state["status"] not in {"pending", "active"},
         celebration=state["status"] == "completed"
         or (
             state["status"] == "active"
@@ -2146,12 +2828,12 @@ def _juejue_move_effect(move, level: int) -> str:
         "sand-domain": "主盘抽取权重1、单领域战权重2.5；单方领域命中或领域战获胜后，对方下回合-1招、自己下回合+1招",
         "virtual-realm": "再抽1次；下一次加速或时延判定必定成功",
         "future-simulation": "每次抽中都独立随机令对方本回合一个带胜利权重的招式无效",
-        "realtime-compute": "首次再抽1次并令两种领域抽取权重各+1；重复抽中改为胜利权重+10并再抽2次",
+        "realtime-compute": f"首次再抽1次并令两种领域抽取权重各+1；重复抽中改为胜利权重+{10 + level}并再抽2次",
         "virtual-mimic": (
             "大/小轮盘各50%；复制其他战斗猪可模仿招式的数值、一般功能与定向效果；"
             "复制领域不重开领域战，复制招式的追加抽数不递归"
         ),
-        "make-real": "下次再次使用时额外+5，逐次累加",
+        "make-real": f"第二次+{juejue_realization_gain(1) + level}，之后每次比上次多5点，整场累计",
         "louder": "首次进入本回合音乐状态，之后每招固定+5并再抽1次；重复抽中不叠层，改为再抽2次",
         "switch-sand": (
             "即时切换至时之沙并再抽1次；下一次荒时之沙+0.5抽取权重；"
@@ -2173,11 +2855,11 @@ def _juejue_wheels(identity: CommandIdentity, level: int) -> BattleView:
     forms = {form.form_id: form for form in definition.forms}
     if set(forms) != {JUEJUE_FORM_TIME, JUEJUE_FORM_VIRTUAL}:
         raise ValueError("撅撅猪正式目录必须且只能包含时之沙与虚拟声两张形态盘。")
-    time_moves = forms[JUEJUE_FORM_TIME].moves
-    virtual_moves = forms[JUEJUE_FORM_VIRTUAL].moves
+    time_moves = fighter_form_moves("juejue", JUEJUE_FORM_TIME, BATTLE_VERSION, level=level)
+    virtual_moves = fighter_form_moves("juejue", JUEJUE_FORM_VIRTUAL, BATTLE_VERSION, level=level)
     move_lines = tuple(
         Line(
-            f"{_form_name(form_id)} · {move.name}",
+            move.name if move.name.startswith(f"{_form_name(form_id)}·") else f"{_form_name(form_id)} · {move.name}",
             _juejue_move_effect(move, level),
             f"基础抽取权重{_scaled_weight(move.resolved_draw_weight_units, MOVE_WEIGHT_SCALE)}；"
             "切换后，尚未执行的追加抽取立即改用新形态盘。",
@@ -2193,7 +2875,7 @@ def _juejue_wheels(identity: CommandIdentity, level: int) -> BattleView:
             if not tier.failure_debt
             else f"失败后自己下回合出招数-{tier.failure_debt}",
         )
-        for tier in JUEJUE_ACCELERATION_TIERS
+        for tier in JUEJUE_ACCELERATION_TIERS_V28
     )
     delay_lines = tuple(
         Line(
@@ -2224,7 +2906,7 @@ def _juejue_wheels(identity: CommandIdentity, level: int) -> BattleView:
                     (move.name, _scaled_weight(move.resolved_draw_weight_units, MOVE_WEIGHT_SCALE))
                     for move in time_moves
                 ),
-                note="八格基础等权且领域主盘权重也是1；塑型、实时演算与切回会改变领域的真实抽取权重。",
+                note="加速、时延的抽取权重各为1.5，其余各为1。塑型、实时演算和切回时之沙能提高领域的抽取权重。",
             ),
             wheel_card(
                 "move",
@@ -2233,12 +2915,12 @@ def _juejue_wheels(identity: CommandIdentity, level: int) -> BattleView:
                     (move.name, _scaled_weight(move.resolved_draw_weight_units, MOVE_WEIGHT_SCALE))
                     for move in virtual_moves
                 ),
-                note="八格基础等权且领域主盘权重也是1；虚拟模仿的大盘/小盘各占50%。",
+                note="八格基础抽取权重相同。虚拟模仿的大盘、小盘各占50%。",
             ),
             wheel_card(
                 "subwheel",
                 "时之沙 · 加速盘",
-                tuple((f"{tier.tier}档", 1) for tier in JUEJUE_ACCELERATION_TIERS),
+                tuple((f"{tier.tier}档", 1) for tier in JUEJUE_ACCELERATION_TIERS_V28),
                 note="三档等权；先抽档位，再按已提交的最终成功率判定。",
             ),
             wheel_card(
@@ -2265,7 +2947,12 @@ def _juejue_wheels(identity: CommandIdentity, level: int) -> BattleView:
             ),
         ),
         panels=(
-            Panel("双形态招式", move_lines, "每个实际落点会保存来源形态、切换前后形态与真实动态轮盘。"),
+            Panel("回合起始形态被动", (
+                Line("时之沙起始", "当轮出招数+1"),
+                Line("虚拟声起始", "当轮每个有正收益的数值招随机+2至5",
+                     "每招独立抽取；回合中切换形态不会改变本轮起始被动。"),
+            )),
+            Panel("双形态招式", move_lines, "已含强化等级。核心、个体及器具加成另计。"),
             Panel("加速盘", acceleration_lines, "塑型、切换与必定成功效果只影响下一次兼容判定。"),
             Panel("时延盘", delay_lines, "成功与失败都可能改变下一回合出招数；溢出欠招不跨两回合。"),
             Panel(
@@ -2274,7 +2961,8 @@ def _juejue_wheels(identity: CommandIdentity, level: int) -> BattleView:
                     Line(
                         "相对静止时间·零",
                         "本回合第一次加速+第一次时延均成功且档位和≥5时判定50%",
-                        "后续重复加速/时延不参与凑档；成功后自身固定+40，对方本回合全部数值贡献无效。",
+                        f"后续重复加速/时延不参与凑档；成功后自身固定+{JUEJUE_ZERO_GAIN_V28}，"
+                        "对方本回合全部数值贡献无效。",
                     ),
                     Line(
                         "双领域",
@@ -2292,7 +2980,7 @@ def _juejue_wheels(identity: CommandIdentity, level: int) -> BattleView:
         ),
         hints=(
             "当前形态与完整切换轨迹会显示在参战猪猪下方；长连锁不省略事实。",
-            "实时演算重复抽中改为+10并再抽2次，但领域权重不重复叠层；音乐首次再抽1次，重复再抽2次且不增加音乐层数。",
+            "实时演算的领域权重加成和音乐状态都不重复叠加。",
             "回溯还能消除一笔加速失败产生的整笔欠招；不能取消力竭，也不降低历史风险。",
             "未来模拟每次抽中独立结算；虚拟模仿候选池随对战规则版本冻结。",
             "领域招式主盘基础抽取权重为1；领域战另算：普通3、宿傩4、撅撅猪单领域2.5、双领域5.5、平手3。",
@@ -2322,10 +3010,23 @@ def _move_weight(move) -> int | float:
 
 def _daniya_effect(move, level: int) -> str:
     if "daniya-v19" in move.tags:
-        numeric = Fraction(move.resolved_gain_tenths, VICTORY_WEIGHT_SCALE)
-        return move.description + (
-            f"强化+{level}：基础自身加权变为{weight_label(numeric + level)}。" if level and numeric > 0 else ""
-        )
+        profile = configured_profile("daniya", 25, level)[0]
+        particle = Fraction(521, 1000) * Fraction(profile["gain_bps"], 10000) * Fraction(profile["particle_bps"], 10000)
+        description = move.description.replace("布景/幻灭每点0.521", f"布景/幻灭每点{weight_label(particle)}")
+        if "daniya-v19-black-hole" in move.tags:
+            return description
+        factor = Fraction(profile["gain_bps"], 10000)
+        gain = Fraction(move.resolved_gain_tenths, VICTORY_WEIGHT_SCALE) * factor
+        reduction = Fraction(move.resolved_opponent_reduction_tenths, VICTORY_WEIGHT_SCALE) * factor
+        actual = []
+        if gain:
+            actual.append(f"自身+{weight_label(gain)}")
+            if level:
+                actual.append(f"独立强化+{level}")
+        if reduction:
+            actual.append(f"敌方-{weight_label(reduction)}")
+        return ("技能基础：" + description + ("当前本体校准后：" + "、".join(actual)
+                + "；连携等效果另算，最终按回合取整。" if actual else ""))
     gain = Fraction(move.resolved_gain_tenths, VICTORY_WEIGHT_SCALE)
     enhanced = gain + level if gain > 0 else gain
     numeric = f"自身胜率{_signed_weight(enhanced)}" if gain else ""
@@ -2335,15 +3036,22 @@ def _daniya_effect(move, level: int) -> str:
     return numeric
 
 
-def _daniya_wheels(identity: CommandIdentity, level: int) -> BattleView:
+def _daniya_wheels_v25(identity: CommandIdentity, level: int) -> BattleView:
+    """归档的第三形态和伤势轮盘，供历史战斗核对。"""
     forms = FIGHTERS_BY_ID["daniya"].forms
+    profile = configured_profile("daniya", 25, level)[0]
     return view(
         identity, "达妮娅猪 · 三形态战斗轮盘",
-        banner=f"强化+{level}。初始布景，蚀域命中转幻灭；25粒子、7次蚀域命中或转化招进入黑洞。",
+        banner=(f"历史战斗盘 Battle25 · 强化+{level}。初始布景，蚀域命中转幻灭；"
+                "前五回响集齐且熵变护已用，下一回合群星寂灭进入黑洞。"),
         wheels=(
             *(wheel_card("move", f"达妮娅猪 · {form.name}",
                           tuple((move.name, _move_weight(move)) for move in form.moves),
                           note="基础出现权重；实战战报保存当时的动态盘。") for form in forms),
+            wheel_card("resonance", "共鸣回响 · 初始无放回抽取盘",
+                       tuple((RESONANCE_NAMES[kind], _scaled_weight(weight, MOVE_WEIGHT_SCALE))
+                             for kind, weight in RESONANCE_WHEEL),
+                       note="怒/喜/乐/哀初始各22.5%，熵变10%；已抽者移除，余盘重新归一。群星寂灭不随机抽取。"),
             wheel_card("injury", "黑洞 · 固定伤势盘",
                        tuple((INJURY_NAMES[key], _scaled_weight(weight, 100))
                              for key, weight in FIXED_BLACK_HOLE_WHEEL),
@@ -2355,24 +3063,44 @@ def _daniya_wheels(identity: CommandIdentity, level: int) -> BattleView:
                 Line(move.name, _daniya_effect(move, level), f"基础抽取权重{_move_weight(move)}")
                 for move in form.moves
             )) for form in forms),
+            Panel("共鸣回响", (
+                Line("资格", "招式资格1次＋蚀域命中1次换取一抽",
+                     "余量保留，每回合最多一抽；当轮回响不受敌方招式或领域阻止。"),
+                Line("怒 · 22.5%", "敌以后新正收益×0.9",
+                     "贷款招和实际再抽所得招各30%数值无效；已发生的再抽和成长保留。"),
+                Line("喜 · 22.5%", "本场从下一回合起，每回合出招数永久+1",
+                     "本回合不补抽；这份额外招当轮数值受护。粒子抵伤阈值4/8/12，保护不延续到旧轮累计或再抽子招。"),
+                Line("乐 · 22.5%", "原生每招基础粒子+1，落败25%免抽伤势",
+                     "未触发再抽原伤势盘；黑洞仍使用固定伤势盘。"),
+                Line("哀 · 22.5%", "自身新正收益×1.1，敌永久出招数-1"),
+                Line("熵变强化 · 10%", "额外一次免力竭，独立于粒子护",
+                     "使用后自己胜权高则基础+50，低则交换累计胜权；相等保持，本輪胜负不重抽。"),
+                Line("群星寂灭 · 0%", "前五集齐且熵变已用，下一回合必定进入黑洞",
+                     "本版唯一入口；原招式直达、粒子数和蚀域次数均不直接变黑洞。"),
+            )),
             Panel("虚质粒子与伤势", (
-                Line("新获粒子", "每招+0.5，包括贷款和被无视的原生招式",
-                     "布景/幻灭每点永久敌减权0.521；黑洞每点0.823。消耗粒子不撤销减权。"),
-                Line("布景/幻灭抵伤", "严格大于5/10/15点时，减少1/2/3层伤势并消耗1/2/3点",
-                     "每回合末最多结算一次；幻灭谎言再减一级。黑洞使用固定盘。"),
+                Line("新获粒子", "常态每招+0.5，回响·乐后+1；包括贷款和被无视的原生招式",
+                     "布景/幻灭每点永久敌减权"
+                     + weight_label(Fraction(521, 1000) * Fraction(profile["gain_bps"], 10000)
+                                    * Fraction(profile["particle_bps"], 10000))
+                     + "；黑洞每点0.823。消耗粒子不撤销减权。"),
+                Line("布景/幻灭普通抵伤", "严格大于5/10/15点时，最多减少1/2/3层普通伤势",
+                     "获得喜后阈值改为4/8/12；实际减少一层消耗一点，幻灭谎言只追加普通伤势降级。"),
+                Line("力竭救命", "整场最多一次，必须消耗5点粒子",
+                     "用尽或不足5点时此粒子护不触发；熵变护独立，贷款不能绕过。黑洞固定盘的力竭不可抵消。"),
                 Line("进入黑洞", "已有伤势重置，粒子恢复到至少25点",
                      "粒子继续增长，每点使自身胜权与敌减权额外增加8%；25点为×3。"),
                 Line("计时的溃灭", "黑洞中改为被动，敌力竭权重额外+当前回合数×5",
                      "此前永久累积保留；对方固定盘和免抽保护仍有效。"),
             )),
         ),
-        hints=("旧对局按其保存的规则继续；此处展示新对局的Battle v19。",
+        hints=(f"旧对局按其保存的规则继续；此处展示新对局的Battle v{25}。",
                "原生粒子与形态成长不因数值无视回滚；复制招式不领取来源的粒子和形态资源。"),
     )
 
 
 def _xixi_wheels(identity: CommandIdentity, level: int) -> BattleView:
-    moves = FIGHTERS_BY_ID["xixi"].moves
+    moves = fighter_moves("xixi", BATTLE_VERSION, level=level)
     return view(
         identity, "西西猪 · 西天帝战斗轮盘",
         banner=f"强化+{level}。先用 /战斗猪 形态 西天帝 选择路线；原型尚未开放，对局中不能换路线。",
@@ -2381,20 +3109,22 @@ def _xixi_wheels(identity: CommandIdentity, level: int) -> BattleView:
                        note="标记连招会增加超负荷权重；冷却装备暂时退出盘，成帝后永久退出。"),
             wheel_card("move", "海克斯 · 未获得的符文",
                        tuple((name, weight) for _key, name, _gain, weight in HEXTECH_SPECS),
-                       note="每种只会获得一次；领悟核心或领域命中时抽取。"),
+                       note="每种仅一次；领域、核心、延迟奖励共用每回合最多1个；延迟资格不会丢失。"),
             wheel_card("injury", "西西天帝 · 固定伤势盘", (("无伤", 99), ("力竭倒下", 1)),
                        note="集齐四种海克斯后永久使用；其他招式不能修改概率。"),
             *_common_battle_wheels(),
         ),
         panels=(
             Panel("西天帝路线招式", tuple(Line(
-                move.name, move.description + (f"强化后基础胜权+{move.gain + level}。" if level and move.gain else ""),
+                move.name, (f"胜率权重+{move.gain + level}。" if move.gain else "") + (
+                    move.description if move.move_id != "xixi-attack" else ""
+                ),
                 f"基础抽取权重{_move_weight(move)}",
             ) for move in moves)),
             Panel("奥数专精与装备", (
-                Line("胜权提升高出招数", "原出招权重×[1+min(200,胜权)/200×(出招数−1)]",
+                Line("胜权提升高出招数", "原出招权重×[1+min(200,胜权)/400×(出招数−1)]",
                      "胜权下限取0，上限按200计算；重伤盘仍只有1至4招。"),
-                Line("出招数提升全轮胜权", "每多出1招，本轮每个招式+2",
+                Line("出招数提升全轮胜权", "每多出1招，本轮每个招式+1.5，最终胜权取整",
                      "自动超负荷和追加出招参与统计；沙漏停止的次数不参与。"),
                 Line("现实器", "整轮己方胜权与敌减权×1.3，敌方对应数值×0.7",
                      "覆盖已经出过的招式以及本轮后置收益。"),
@@ -2402,156 +3132,48 @@ def _xixi_wheels(identity: CommandIdentity, level: int) -> BattleView:
                 Line(XIXI_CORE_NAME, "保留解除重伤和核心+1，并抽取一次海克斯", "免抽伤势时不会领悟核心。"),
             )),
             Panel("四种海克斯", (
-                Line("物理转魔法", "全部招式永久+6"),
+                Line("海克斯额度", "每人每回合最多1个", "领域、核心与到期奖励共用；未兑现的延迟资格保留到后续回合。"),
+                Line("物理转魔法", "全部招式永久+4"),
                 Line("由心及物", "下一次败北免抽伤势", "保护消耗一次；不受伤、不力竭、不领悟核心。"),
-                Line("歌莉娅巨人", "全部招式永久+8", "取得后敌方有效正收益累计未达到100时，败北免抽伤势。"),
-                Line("回归基本功", "全部招式永久+10、出招数永久+1、轻伤/重伤/力竭权重减半",
+                Line("歌莉娅巨人", "全部招式永久+6", "取得后敌方有效正收益累计未达到100时，败北免抽伤势。"),
+                Line("回归基本功", "全部招式永久+7、出招数永久+1、轻伤/重伤/力竭权重减半",
                      "曲径折跃只成长超负荷，不进入领域战；简易领域成功率40%，每次使用3回合后抽海克斯。"),
                 Line("西西天帝", f"集齐后全部招式+{EMPEROR_GAIN:,}",
                      "清除全部伤势；99%无伤/1%力竭固定盘；现实器与中亚沙漏永久退出抽取。"),
             )),
         ),
-        hints=("连续法术涌动每次使整轮各招额外+4；标记只保留一层。",
-               "曲径折跃每次永久超负荷+6；手抽超负荷清空出现加权，自动超负荷不清空。"),
-    )
-
-
-def _asamu_effect(move, level: int) -> str:
-    gain = Fraction(move.resolved_gain_tenths, VICTORY_WEIGHT_SCALE)
-    numeric = f"胜率+{weight_label(gain + level)}" if gain > 0 else ""
-    mechanics = {
-        "asamu-bathe": "喝奶茶抽取权重+0.5",
-        "asamu-milk-tea": "全盛姿态抽取权重永久+0.1，并重置喝奶茶当前加权",
-        "asamu-sleep": "本场之后所有招式胜率额外+5，可无限累积",
-        "asamu-prime": "再抽2次，并清空憋个大的临时出现权重",
-        "asamu-charge-up": "再抽1次；全盛姿态临时出现权重+1，打出后清空",
-        "asamu-pressure-king": "本层对方每个数值招式独立33%失效；功能保留",
-        "asamu-misfortune-transfer": "双方本回合力竭倒下权重各×5",
-        "asamu-milk-dragon": "依次覆盖对方下回合第一、第二……招为发奶龙",
-        "asamu-tit-for-tat": "回合末落后则交换双方权重并再+4；未落后则自身+40",
-        "asamu-domain": "领域战胜利或单方命中后随机使用对方2个招式；复制领域不再次判定",
-    }[move.move_id]
-    return "；".join(part for part in (numeric, mechanics) if part)
-
-
-def _asamu_wheels(identity: CommandIdentity, level: int) -> BattleView:
-    definition = FIGHTERS_BY_ID["asamu"]
-    moves = definition.moves
-    total_units = sum(move.resolved_draw_weight_units for move in moves)
-    lines = tuple(
-        Line(
-            move.name,
-            _asamu_effect(move, level),
-            f"基础抽取权重 {_move_weight(move)}；基础出现概率 "
-            f"{100 * move.resolved_draw_weight_units / total_units:.2f}%（动态加权前）。",
-        )
-        for move in moves
-    )
-    return view(
-        identity,
-        "阿萨姆猪 · 动态战斗轮盘",
-        banner=f"展示强化+{level}的数值。喝奶茶与憋个大的动态养成全盛姿态，睡觉永久叠加后续招式胜率。",
-        wheels=(
-            wheel_card("move", "阿萨姆猪 · 基础招式盘", tuple((move.name, _move_weight(move)) for move in moves)),
-            *_common_battle_wheels(),
-        ),
-        panels=(
-            Panel("动态招式盘", lines, "展示基础盘；实战落点卡会显示当时的精确动态轮盘。"),
-            Panel(
-                "特殊结算",
-                (
-                    Line("传奇耐压王", "每层独立33%", "命中后该招全部胜率数值归零，抽数与技能功能照常。"),
-                    Line(
-                        "发奶龙",
-                        "覆盖对方下回合前序招式",
-                        "原抽取落点会保存在事实中；被覆盖的发奶龙不反向施加覆盖。",
-                    ),
-                    Line(
-                        "以牙还牙",
-                        "无伤0.4 / 轻伤0.749 / 重伤0.947",
-                        "回合末共用同一结算快照；每次抽中各给后置奖励，双方权重交换至多一次。",
-                    ),
-                    Line("领域·呃呃阿萨姆奶茶", "领域胜利或命中复制对方2招", "逐份展示来源、数值与领域再入抑制。"),
-                ),
-            ),
-        ),
-        hints=("传奇耐压王抽取权重随无伤/轻伤/重伤变为0.5/1/2。", "厄运传递和计时的溃灭按独立倍率乘入伤势盘。"),
-    )
-
-
-def _yilu_effect(move, level: int) -> str:
-    mechanics = {
-        "yilu-vanguard": "胜率+5；再抽1次、指示物+2；此后所有招式基础胜率+2",
-        "yilu-guard": "指示物+1后全部融合；每点+5，消耗≥8触发本回合胜率翻倍",
-        "yilu-defender": "胜率+2、指示物+1；70%令对方随机一招数值归零并额外-5",
-        "yilu-caster": "指示物+3；每6点换+40，可连续；不足6再+1指示物",
-        "yilu-sniper": "等概率连射1至10枪；每枪独立吃先锋/明日加成；消耗指示物令之后每枪累积+2",
-        "yilu-medic": "权重0.2；清空指示物，重伤/力竭盘×0.5；重伤恢复轻伤，再+2指示物",
-        "yilu-specialist": "权重0.5；清空指示物，再抽2次非医疗、非特种干员，并+1指示物",
-        "yilu-domain": "胜率+32.5；领域战获胜或单方命中后，下回合+1招且该回合所有招式基础胜率+1",
-        "yilu-babel-ghost": "下一抽限定干员且完整效果×2；下回合-1招",
-    }[move.move_id]
-    return mechanics + (f"；基础正数招式受强化+{level}" if move.resolved_gain_tenths > 0 else "")
-
-
-def _yilu_wheels(identity: CommandIdentity, level: int) -> BattleView:
-    moves = FIGHTERS_BY_ID["yilu"].moves
-    return view(
-        identity,
-        "熠～噜猪 · 罗德岛干员战斗盘",
-        banner=f"展示强化+{level}的规则。指示物跨回合保留；累计每跨9点再抽1次。",
-        wheels=(
-            wheel_card("move", "熠～噜猪 · 基础招式盘", tuple((move.name, _move_weight(move)) for move in moves)),
-            *_common_battle_wheels(),
-        ),
-        panels=(
-            Panel(
-                "干员与领域",
-                tuple(
-                    Line(move.name, _yilu_effect(move, level), f"基础抽取权重 {_move_weight(move)}")
-                    for move in moves
-                ),
-                "每回合最多放置10名干员；第10名落地后强制结束己方本回合连锁。",
-            ),
-            Panel(
-                "指示物与再部署",
-                (
-                    Line("指示物", "持有量可消费，累计量不倒退", "累计总量每达到9的倍数，再抽1次。"),
-                    Line("巴别塔的恶灵", "下一名干员效果按顺序完整执行2次", "只占1个干员放置名额。"),
-                    Line("特种再部署", "限定非医疗、非特种干员2次", "两次分别抽取并正常计算指示物与10名上限。"),
-                    Line("近卫真伤", "融合消耗至少8时本回合胜率翻倍", "多次触发按层连续翻倍。"),
-                ),
-            ),
-        ),
-        hints=(
-            "末日方舟的“明日”会在双方领域对抗获胜或单方领域命中时触发。",
-            "医疗会即时把重伤恢复为轻伤；特种不再加重伤势盘。",
-        ),
+        hints=("连续法术涌动每次使整轮各招额外+3；标记只保留一层。",
+               "曲径折跃每次永久超负荷+4；领域与双超负荷共享每轮最多一次下轮加招。"),
     )
 
 
 def _firefly_wheels(identity: CommandIdentity, level: int) -> BattleView:
-    definition = FIGHTERS_BY_ID["firefly"]
+    moves = fighter_moves("firefly", BATTLE_VERSION, level=level)
     firefly_options = []
     sam_options = []
     lines = []
-    for move in definition.moves:
+    for move in moves:
         base_units = move.resolved_draw_weight_units
         firefly_units = base_units - MOVE_WEIGHT_SCALE // 10 if "sam-skill" in move.tags else base_units
         firefly_options.append((move.name, max(1, firefly_units) / MOVE_WEIGHT_SCALE))
         sam_options.append((move.name, base_units / MOVE_WEIGHT_SCALE))
-        training = f"；强化后基础正数+{level}" if move.resolved_gain_tenths > 0 else ""
+        points = []
+        if move.gain:
+            points.append(f"自己+{move.gain + level}")
+        if move.opponent_reduction:
+            points.append(f"对手-{move.opponent_reduction}")
+        skill = ("、".join(points) + "。" if points else "") + move.description
         lines.append(
             Line(
                 move.name,
-                move.description + training,
+                skill,
                 f"基础抽取权重 {_move_weight(move)}",
             )
         )
     return view(
         identity,
         "栖夜流萤抱抱猪 · 双形态共鸣战斗盘",
-        banner=f"展示强化+{level}的规则。燃芯、溃败、形态与剩余回合均写入战斗状态，可断线恢复。",
+        banner=f"强化+{level}。攒燃芯变身萨姆，首个有效萨姆攻击额外+8。延长形态不会重复触发。",
         wheels=(
             wheel_card(
                 "move",
@@ -2572,111 +3194,163 @@ def _firefly_wheels(identity: CommandIdentity, level: int) -> BattleView:
             Panel(
                 "双形态共鸣",
                 (
-                    Line("燃芯", "最多3层", "每层令萨姆技能胜率+5、出现权重+0.1；点燃星海按技能规则结算后清空。"),
+                    Line("燃芯", "最多3层", "每层令萨姆技胜率权重+10、出现权重+0.1。点燃星海结算后清空。"),
                     Line("溃败", "最多3层",
-                         "每层令萨姆技能额外+5；1/2/3层令对手本回合力竭权重+0.08/+0.18/+0.35，半层按相邻档插值。"),
+                         "每层令萨姆技能额外+10。1/2/3层令对手力竭权重+0.08/+0.18/+0.35，半层取相邻两档中值。"),
                     Line("流萤 → 萨姆", "抽到萨姆技能立即切换", "萨姆形态持续2回合；流萤形态的该招基础出现权重-0.1。"),
                     Line("萨姆中的流萤技能", "残梦回声",
-                         "不退出萨姆、不获燃芯；飞萤之火选萨姆技+12，选流萤技按半效结算（溃败亦为半层）。"),
+                         "保留萨姆形态且不获燃芯。飞萤之火选萨姆技+24，选流萤技按半效结算，溃败也减半。"),
                 ),
                 "飞萤之火自动择优并保存候选。领域结算后延长已有萨姆形态1回合，下回合对手溃败+1、自己+1招。",
             ),
         ),
         hints=(
-            "领域命中或领域战获胜时，领域自身有效胜率翻倍；焦土陨击的+12不重复翻倍。",
-            "焦土陨击在对手满3层溃败时再使其胜率-15、本回合力竭权重+0.2。",
+            "领域命中或领域战获胜时，额外结算一份有效领域贡献，另追加焦土陨击+24。",
+            "焦土陨击在对手满3层溃败时再使其胜率权重-30、本回合力竭权重+0.2。",
         ),
     )
 
 
-def wheels(identity: CommandIdentity, fighter_id: str, level: int = 0) -> BattleView:
-    if fighter_id == "juejue":
-        return _juejue_wheels(identity, level)
-    if fighter_id == "daniya":
-        return _daniya_wheels(identity, level)
-    if fighter_id == "xixi":
-        return _xixi_wheels(identity, level)
-    if fighter_id == "asamu":
-        return _asamu_wheels(identity, level)
-    if fighter_id == "yilu":
-        return _yilu_wheels(identity, level)
-    if fighter_id == "firefly":
-        return _firefly_wheels(identity, level)
-    definition = FIGHTERS_BY_ID[fighter_id]
-    moves = []
-    wheel_name = {"miumiu": "流形与润化招式盘", "luoli": "黄瓜与账单招式盘"}.get(fighter_id, "等权招式盘")
-    for move in definition.moves:
-        effect = f"胜利权重+{move.gain + level}" if move.gain else ""
-        if move.opponent_reduction:
-            effect += f"；对方胜利权重-{move.opponent_reduction}"
-        if move.draws:
-            effect += f" 再抽{move.draws}次"
-        if move.loan:
-            effect += "；下个数值招式×2，下回合扣1招"
-        if move.description:
-            effect += "；" + move.description
-        total_units = sum(item.resolved_draw_weight_units for item in definition.moves)
-        moves.append(
+def _march_wheels(identity: CommandIdentity, level: int) -> BattleView:
+    from ..domain.trio_v26 import FIRST_COUNTER_BONUS
+
+    moves = fighter_moves("march-seven", BATTLE_VERSION, level=level)
+    total = sum(move.resolved_draw_weight_units for move in moves)
+    categories = {"preservation": "存护", "hunt": "巡猎", "memory": "记忆"}
+    lines = []
+    for move in moves:
+        category = next(label for tag, label in categories.items() if "march-" + tag in move.tags)
+        value = f"胜率权重+{move.gain + level}。" if move.gain else ""
+        lines.append(
             Line(
                 move.name,
-                effect.strip(),
-                f"抽取权重 {_move_weight(move)}；出现概率 "
-                f"{100 * move.resolved_draw_weight_units / total_units:.2f}%",
+                value + move.description,
+                f"{category} · 抽取权重 {_move_weight(move)} · 出现概率 "
+                f"{100 * move.resolved_draw_weight_units / total:.0f}%",
             )
         )
     return view(
         identity,
-        definition.name + " · 战斗轮盘",
-        banner=f"展示强化+{level}的数值。功能招式不强化，抽中概率不随升级变化。",
+        "三月七猪 · 统一战斗轮盘",
+        banner=f"强化+{level}。存护、巡猎和记忆共用12格主盘，护盾、充能与忆质仅本场有效。",
         wheels=(
             wheel_card(
                 "move",
-                definition.name + " · " + wheel_name,
-                tuple((move.name, _move_weight(move)) for move in definition.moves),
-                note="规则预览；没有抽取，强化只增加数值招式的胜利权重。",
+                "三月七猪 · 12格主盘",
+                tuple((move.name, _move_weight(move)) for move in moves),
+                note="惊鸿与师承续抽仍使用此盘；派生行动不重新抽主盘。",
             ),
-            wheel_card("count", "正常出招数", tuple((f"{number}招", weight) for number, weight in COUNT_WHEEL)),
-            wheel_card("count", "重伤出招数", tuple((f"{number}招", weight) for number, weight in HEAVY_COUNT_WHEEL)),
-            *(
-                wheel_card(
-                    "injury",
-                    ("初始风险", "轻伤风险", "重伤风险")[i],
-                    tuple(
-                        (INJURY_NAMES[key], _scaled_weight(weight, INJURY_WEIGHT_SCALE))
-                        for key, weight in options
-                    ),
-                    note="扇区面积为抽取权重占比；不是胜利概率。",
-                )
-                for i, options in enumerate(INJURY_WHEELS)
-            ),
+            *_common_battle_wheels(),
         ),
         panels=(
-            Panel(wheel_name, tuple(moves)),
-            *((Panel("黄瓜与账单状态", tuple(Line(name, summary) for name, summary in LUOLI_STATUS_HELP)),)
-              if fighter_id == "luoli" else ()),
+            Panel("主盘与技能点数", tuple(lines)),
             Panel(
-                "出招数与伤势盘",
+                "开场与资源",
                 (
-                    Line("正常出招数", " / ".join(f"{n}次:{w}" for n, w in COUNT_WHEEL)),
-                    Line("重伤出招数", " / ".join(f"{n}次:{w}" for n, w in HEAVY_COUNT_WHEEL)),
-                    *(
-                        Line(
-                            ("初始风险", "轻伤风险", "重伤风险")[i],
-                            " / ".join(
-                                f"{INJURY_NAMES[k]}:{_scaled_weight(w, INJURY_WEIGHT_SCALE)}" for k, w in wheel
-                            ),
-                        )
-                        for i, wheel in enumerate(INJURY_WHEELS)
+                    Line("六相冰盾", "开场6 / 上限24", "新盾有效本轮及下一轮；爆发后预约下轮+6盾。"),
+                    Line(
+                        "剑术充能",
+                        "开场1 / 上限10",
+                        "每轮首次合法主盘+1；普通剑+1、首次合法反击+1、师承协同+1各自计数。",
+                    ),
+                    Line("忆质", "开场0 / 上限24", "跨轮保留；强化剑每满2个真实段数+1、最多4；普通援招后+2。"),
+                ),
+            ),
+            Panel(
+                "追加招式",
+                (
+                    Line(
+                        "反击、协同、剑段与忆灵",
+                        f"以下点数已计入强化+{level}",
+                        "核心、重伤和器具按实战另计。强化不会增加盾量、充能或忆质。",
                     ),
                 ),
-                "这里的冒号后是抽取权重，不是百分比。",
+            ),
+            Panel(
+                "少女的特权与纯洁",
+                (
+                    Line(
+                        "盾抵消",
+                        "每个合格普通敌攻最多8",
+                        "按最终可抵消贡献实耗盾；不抵消领域追加、比例真伤、保护值、历史累计及派生。",
+                    ),
+                    Line(
+                        "反击",
+                        f"每轮最多2次，首次+{25 + level + FIRST_COUNTER_BONUS[level]}，第二次+{25 + level}",
+                        "实际耗盾抵消攻击时触发，首反额外获得1充能。召唤消耗的护盾不触发反击。",
+                    ),
+                    Line(
+                        "纯洁清控",
+                        "每轮最多解除一笔普通来源票据",
+                        "只解除尚待执行的普通冻结/敌向扣招；自身贷款、欠债、整场被动与回响不能解除。",
+                    ),
+                ),
+            ),
+            Panel(
+                "师承、惊鸿与强化剑",
+                (
+                    Line(
+                        "师承",
+                        "本轮及随后2轮 / 每轮额外招最多1",
+                        "开场+1与首次喝茶补抽合计一份；重复喝茶刷新。合法原生攻招触发一次协同，充能+1。",
+                    ),
+                    Line(
+                        "协同跟剑",
+                        f"胜率权重+{30 + level} / 每轮最多1次",
+                        "攻招资格为弓矢、箭雨、普通剑、女侠、岁月及成功合法领域；派生不能触发师承。",
+                    ),
+                    Line(
+                        "惊鸿",
+                        "首次合法发生本轮再抽2招",
+                        "每轮最多一份，重复仍得基础收益；与师承最多追加3个真实主盘招。",
+                    ),
+                    Line(
+                        "一扑眉攒，二扑心",
+                        f"7充能 / 每轮最多1次 / 每段+{20 + level}",
+                        "普通3段起、60%逐段续击，最多6段；女侠5段起、80%续击，最多8段，实际释放消费一份加成。",
+                    ),
+                ),
+            ),
+            Panel(
+                "长夜与至暗之谜",
+                (
+                    Line(
+                        "白昼召唤",
+                        "召唤/刷新3轮",
+                        "优先付6盾换3忆质；盾不足则付最多3当前胜权且最低留1，实耗转忆质，取消数值不退成本。",
+                    ),
+                    Line(
+                        "追忆，蹁跹，如雨",
+                        f"自己+{30 + level}，每满4点忆质再+5",
+                        "每轮普通援招最多1次，随后忆质+2。烛火额外+15，仅在实际援招时消耗。",
+                    ),
+                    Line(
+                        "迷梦，流失，如露",
+                        f"忆质≥16 / 自己+{40 + level}，每消耗1点忆质再+5",
+                        "每轮爆发最多1次，长夜必须在场；援招前满足则替代，援招后达标可立即爆发；消耗全部忆质后消失，预约下轮6盾。",
+                    ),
+                    Line(
+                        "至暗之谜",
+                        "领域对抗基础3 / 两轮内下次爆发的基础点数增加25%",
+                        "领域命中后召唤或刷新长夜，再结算一份有效领域贡献。爆发加成不放大强化点数。",
+                    ),
+                ),
+            ),
+            Panel(
+                "记住这一刻",
+                (
+                    Line(
+                        "留影",
+                        "两类充能+1、忆质+1；三类额外6盾",
+                        "每轮出招完成后判断一次。只统计自己的主盘招式，追加攻击与借用招式不计。",
+                    ),
+                    Line(
+                        "结算顺序",
+                        "主盘与续抽 → 公共取消/领域 → 留影 → 反击 → 协同 → 强化剑 → 忆灵",
+                        "追加攻击不会再触发反击或师承。",
+                    ),
+                ),
             ),
         ),
-        hints=(
-            "每次核心解除重伤并使后续数值招式+1，无叠加上限；历史风险不降低。",
-            "个体体型/体重在各自模板范围的平均位置≥75%：每回合首个数值招式另+1，不参与贷款翻倍。",
-            "黑闪基础+10并再抽2次；每次黑闪令后续数值招式再+1。苍/赫令两种茈的抽取权重各+0.1，任意茈发动后归零重算。",
-            "任意战斗猪单方领域命中或领域战获胜后，都会触发领域效果并翻倍一份仍有效领域胜率；撅撅猪双领域胜出使用双领域特例。",
-            "无下限每回合只免疫对方首个仍有效的数值招式；领域同回合只判定一次。",
-        ),
+        hints=("选择不同类别的招式可触发留影，帮助更快攒齐7点充能。",),
     )

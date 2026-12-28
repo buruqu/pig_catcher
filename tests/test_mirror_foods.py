@@ -104,6 +104,18 @@ async def test_parfait_all_ten_after_quota_exhaustion_cooldown_restart_and_dupli
             async with db.transaction() as session:
                 await session.execute("PRAGMA user_version=68")
                 await session.execute("DELETE FROM schema_migrations WHERE version>68")
+                await session.execute("DROP TRIGGER birthday_sp_receipt_guard")
+                for table in (
+                    "birthday_sp_draws", "birthday_sp_batches", "birthday_gifts",
+                    "birthday_notices", "birthday_calendar_state", "admin_alice_feasts",
+                    "admin_collectible_food_grants", "admin_mirror_grants",
+                    "alice_feasts", "alice_dessert_grants",
+                    "mirror_draws", "mirror_clue_grants", "pig_edition_claims", "pig_editions",
+                    "sp_dessert_grants", "sp_admin_grants", "sp_tour_draws", "sp_tour_batches", "sp_band_unlocks",
+                ):
+                    await session.execute(f"DROP TABLE {table}")
+                await session.execute("ALTER TABLE water_mirror_targets DROP COLUMN expires_at")
+                await session.execute("DROP TABLE material_retirement_items")
                 await session.execute("DROP TABLE player_clover_chains")
                 await session.execute("DROP TABLE player_moon_feasts")
                 await session.execute("ALTER TABLE battle_profiles DROP COLUMN battle_form_id")

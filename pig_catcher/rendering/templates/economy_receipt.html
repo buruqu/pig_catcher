@@ -6,6 +6,21 @@
   <style>
     :root { --font-family: {{ font_family }}; }
     {{ theme_css | safe }}
+    {% if view.showcase|default(none) %}
+    .showcase-selection {
+      margin:26px 36px; padding:22px 32px; gap:44px;
+      background-image:radial-gradient(circle at 92% 10%, #ffebba7a, transparent 35%),
+        linear-gradient(124deg,#ffe7e2,#fffefc 55%,#ffeefa);
+    }
+    .showcase-selection.display-slot--food {background:linear-gradient(124deg,#ffdfa4,#fffcf4 55%,#ffefd0)}
+    .showcase-selection :is(figure,.display-placeholder) {flex-basis:390px; width:390px; height:390px}
+    .showcase-selection .display-placeholder {font-size:30px}
+    .showcase-selection .display-placeholder :is(.asset-feature-icon,.asset-icon) {width:92px; height:92px}
+    .showcase-selection .display-copy>span {font-size:37px; letter-spacing:4px; color:#c47322}
+    .showcase-selection .display-copy>h2 {font-size:48px; margin:7px 0 17px}
+    .showcase-selection .display-copy :is(code,strong) {font-size:36px; color:#864260}
+    .showcase-selection+.game-footer {font-size:26px}
+    {% endif %}
   </style>
 </head>
 <body>
@@ -13,6 +28,32 @@
   <main class="game-sheet economy-receipt" data-pig-catcher-root data-render-ready="true">
 {{ header('collection', view.eyebrow, view.title, view.badge_value, view.badge_label, 'receipt') }}
 
+    {% set item = view.showcase|default(none) %}
+    {% if item %}
+    <article class="display-slot display-slot--{{ item.kind }} showcase-selection">
+      {% if showcase_image|default('') %}
+      <figure><img class="display-portrait" alt="{{ item.name }}" src="{{ showcase_image }}"></figure>
+      {% else %}
+      <div class="display-placeholder">{{ asset_icon(item.kind) }}<span>暂无配图</span></div>
+      {% endif %}
+      <div class="display-copy">
+        <span>{{ item.stars }}</span>
+        <h2>{{ item.name }}</h2>
+        {% if item.is_edition %}<strong>收藏号 {{ item.code }}</strong>{% else %}<code>#{{ item.code }}</code>{% endif %}
+        {% if item.kind == 'pig' and item.is_edition and item.name in mirror_sets.values()|map(attribute='pig')|list %}
+        <div style="font-size:22px;line-height:1.7;margin-top:16px;color:#683657">
+          重播　/展示猪猪 {{ item.name }}#{{ item.code }}<br>
+          换装　解锁后发 /佩戴成就 {{ item.name }}<br>
+          切换　/主题背景 经典 或 /主题背景 舞台
+        </div>
+        {% endif %}
+      </div>
+    </article>
+    <footer class="game-footer">
+      <span>排行榜会优先展示这款{{ view.badge_label }}</span>
+      <strong>/抓猪状态 查看展示柜</strong>
+    </footer>
+    {% else %}
     <section class="economy-receipt__body">
       <div class="feature-receipt-seal">{{ feature_icon('exchange' if '交易' in view.eyebrow or '赠送' in view.eyebrow else 'pot' if '美食' in view.eyebrow else 'coin' if '购买' in view.eyebrow or '售卖' in view.eyebrow else 'receipt') }}</div>
       <h2 style="font-size: {% if view.summary|length > 60 %}17{% elif view.summary|length > 40 %}22{% elif view.summary|length > 24 %}28{% else %}34{% endif %}px">{{ view.summary }}</h2>
@@ -31,6 +72,7 @@
       <span>业务已提交，图片故障不会回滚结算</span>
       <strong>一次且仅一次</strong>
     </footer>
+    {% endif %}
   </main>
 </body>
 </html>

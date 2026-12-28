@@ -22,6 +22,8 @@ from pig_catcher.domain.food_effects import (
     ActiveFoodEffect,
     apply_catch_effects,
     apply_cooking_effects,
+    effect_summary,
+    resolve_food_effect,
 )
 from pig_catcher.domain.xixi_feast import (
     DANIYA_BIRTHDAY_FEAST,
@@ -43,17 +45,49 @@ from .test_economy import FixedClock, SequenceRandom, _database_with_catalog, _f
     "roll,branch",
     [
         (0, "five-star"),
-        (math.nextafter(0.1, 0), "five-star"),
-        (0.1, "daniya-peach"),
-        (math.nextafter(0.5, 0), "daniya-peach"),
-        (0.5, "xixi-mandarin"),
-        (math.nextafter(0.9, 0), "xixi-mandarin"),
-        (0.9, "daniya-birthday-cake"),
+        (math.nextafter(0.15, 0), "five-star"),
+        (0.15, "daniya-peach"),
+        (math.nextafter(0.55, 0), "daniya-peach"),
+        (0.55, "xixi-mandarin"),
+        (math.nextafter(0.95, 0), "xixi-mandarin"),
+        (0.95, "daniya-birthday-cake"),
         (math.nextafter(1, 0), "daniya-birthday-cake"),
     ],
 )
 def test_exact_branch_boundaries(roll, branch):
     assert choose_star_cheese_prize(roll) == branch
+
+
+@pytest.mark.parametrize(
+    "roll,branch",
+    [
+        (0, "five-star"),
+        (math.nextafter(0.30, 0), "five-star"),
+        (0.30, "daniya-peach"),
+        (math.nextafter(0.60, 0), "daniya-peach"),
+        (0.60, "xixi-mandarin"),
+        (math.nextafter(0.90, 0), "xixi-mandarin"),
+        (0.90, "daniya-birthday-cake"),
+        (math.nextafter(0.95, 0), "daniya-birthday-cake"),
+        (0.95, "other-six-star"),
+        (math.nextafter(1, 0), "other-six-star"),
+    ],
+)
+def test_rebalanced_branch_boundaries(roll, branch):
+    assert choose_star_cheese_prize(roll, pool_version=2) == branch
+
+
+@pytest.mark.parametrize("version", [True, False, 1, 3, 2.0, "2", None, []])
+def test_only_explicit_integer_pool_two_is_accepted(version):
+    with pytest.raises(FoodEffectError):
+        resolve_food_effect(XIXI_STAR_CHEESE_LOTTERY, {"pool_version": version})
+
+
+def test_pool_parameter_schemas_stay_closed():
+    with pytest.raises(FoodEffectError):
+        resolve_food_effect(XIXI_STAR_CHEESE_LOTTERY, {"pool_version": 2, "draws": 7})
+    with pytest.raises(FoodEffectError):
+        resolve_food_effect(DANIYA_BIRTHDAY_FEAST, {"pool_version": 2})
 
 
 @pytest.mark.parametrize("roll", [-0.1, 1, float("nan"), float("inf")])
@@ -120,6 +154,13 @@ async def db(tmp_path):
         entry = _pig_entry(6, group_id="100", template_suffix=suffix, paired_food_template_id=f"food-g100-{dish}")
         entry.update(template_id=f"pig-g100-{suffix}", display_name=suffix)
         entries.append(entry)
+    foreign = _food_entry(6, group_id="101", template_suffix="foreign")
+    entries.extend(
+        [
+            foreign,
+            _pig_entry(6, group_id="101", template_suffix="foreign", paired_food_template_id=foreign["template_id"]),
+        ]
+    )
     database = await _database_with_catalog(tmp_path, food_rarities=(1, 5), extra_entries=tuple(entries))
     yield database
     await database.close()
@@ -159,12 +200,21 @@ async def _seed_food(db, suffix, effect, params=None):
 
 async def test_five_independent_draws_zero_value_and_eat_replay(db):
     instance, selector = await _seed_food(db, "xixi-sun-star-cheese", XIXI_STAR_CHEESE_LOTTERY)
-    random = SequenceRandom(0, 0.1, 0.5, 0.9, 0.49, 0, 0.5, 0.5, 0.5, 0.5, 0.5)
+    async with db.transaction() as session:
+        await session.execute(
+            "UPDATE food_templates SET effect_params_json=? WHERE effect_id=?",
+            (json.dumps({"pool_version": 2}), XIXI_STAR_CHEESE_LOTTERY),
+        )
+    random = SequenceRandom(0, 0.15, 0.55, 0.95, 0.49, 0, 0.5, 0.5, 0.5, 0.5, 0.5)
     service = EconomyService(
         db, CookingSection(cooldown_seconds=0), EconomySection(), clock=FixedClock(), random_source=random
     )
     actor = _identity(message_id="star-cheese")
+    old = await service.food_detail(actor, selector)
+    assert old.effect_params == {}
+    assert "15%随机五星菜、40%水蜜桃、40%粑粑柑、5%达妮娅的生日蛋糕" in effect_summary(old.effect_id, old.effect_params)
     result = await service.eat(actor, selector)
+    assert "pool_version" not in result.reward_payload
     assert result.reward_payload["branches"] == [
         "five-star",
         "daniya-peach",
@@ -182,6 +232,144 @@ async def test_five_independent_draws_zero_value_and_eat_replay(db):
     assert (await db.fetch_one("SELECT COUNT(*) FROM food_instances WHERE food_instance_id<>?", (instance,)))[0] == 5
 
 
+async def test_new_cheese_keeps_pool_through_cooking_template_change_and_restart(db):
+    params = {"pool_version": 2}
+    async with db.transaction() as session:
+        await session.execute(
+            "UPDATE food_templates SET effect_params_json=? WHERE effect_id=?",
+            (json.dumps(params), XIXI_STAR_CHEESE_LOTTERY),
+        )
+    _, cake = await _seed_food(db, "daniya-birthday-cake", DANIYA_BIRTHDAY_FEAST)
+    service = EconomyService(
+        db,
+        CookingSection(cooldown_seconds=0),
+        EconomySection(),
+        clock=FixedClock(),
+        random_source=SequenceRandom(*([0.5] * 13)),
+    )
+    feast = await service.eat(_identity(message_id="pool-two-cake"), cake)
+    pig = next(item for item in feast.reward_payload["items"] if item["template_id"] == "pig-g100-xixi")
+    cooked = await service.cook(_identity(message_id="pool-two-cook"), f"{pig['name']}#{pig['short_code']}")
+    cheese = cooked.foods[0]
+    assert cheese.effect_id == XIXI_STAR_CHEESE_LOTTERY and cheese.effect_params == params
+    async with db.transaction() as session:
+        await session.execute(
+            "UPDATE food_templates SET effect_params_json='{}' WHERE effect_id=?", (cheese.effect_id,)
+        )
+    actor = _identity(message_id="pool-two-eat")
+    detail = await service.food_detail(actor, cheese.selector)
+    assert "30%随机五星菜、30%水蜜桃、30%粑粑柑、5%达妮娅的生日蛋糕、5%其他常规六星菜" in effect_summary(
+        detail.effect_id, detail.effect_params
+    )
+    random = SequenceRandom(0.0, 0.3, 0.6, 0.9, 0.95, *([0.5] * 7))
+    result = await EconomyService(db, CookingSection(), EconomySection(), clock=FixedClock(), random_source=random).eat(
+        actor, cheese.selector
+    )
+    assert not random.values
+    assert result.reward_payload["pool_version"] == 2
+    assert result.reward_payload["branches"] == [
+        "five-star",
+        "daniya-peach",
+        "xixi-mandarin",
+        "daniya-birthday-cake",
+        "other-six-star",
+    ]
+    assert len(result.reward_payload["items"]) == 5
+    last = result.reward_payload["items"][-1]
+    assert last["template_id"] == "food-g100-other-dish" and last["rarity"] == 6 and last["value"] > 0
+    for item in result.reward_payload["items"]:
+        row = await db.fetch_one(
+            "SELECT random_snapshot_json FROM food_instances WHERE food_instance_id=?", (item["instance_id"],)
+        )
+        assert json.loads(row[0])["pool_version"] == 2
+    await db.close()
+    await db.open()
+    replay = await EconomyService(
+        db, CookingSection(), EconomySection(), clock=FixedClock(), random_source=SequenceRandom()
+    ).eat(actor, cheese.selector)
+    assert not replay.receipt_created and replay.reward_payload == result.reward_payload
+    assert replay.effect.queued_effect_params == params
+    assert (await db.fetch_one("SELECT COUNT(*) FROM food_instances WHERE state='active'"))[0] == 5
+
+
+async def test_bad_pool_instance_rolls_back_without_fallback_or_consumption(db):
+    instance, selector = await _seed_food(db, "xixi-sun-star-cheese", XIXI_STAR_CHEESE_LOTTERY, {"pool_version": 2.0})
+    service = EconomyService(
+        db,
+        CookingSection(),
+        EconomySection(),
+        clock=FixedClock(),
+        random_source=SequenceRandom(),
+        effect_handlers={XIXI_STAR_CHEESE_LOTTERY: lambda *_: pytest.fail("奖池无效时不能绕过校验")},
+    )
+    with pytest.raises(FoodEffectError, match="奖池参数"):
+        await service.eat(_identity(message_id="invalid-pool"), selector)
+    assert (await db.fetch_one("SELECT state FROM food_instances WHERE food_instance_id=?", (instance,)))[0] == "active"
+    assert (await db.fetch_one("SELECT COUNT(*) FROM food_instances"))[0] == 1
+
+
+async def test_other_six_star_is_uniform_by_eligible_local_dish_and_replays_after_revocation(db):
+    _, selector = await _seed_food(db, "xixi-sun-star-cheese", XIXI_STAR_CHEESE_LOTTERY, {"pool_version": 2})
+    actor = _identity(message_id="other-six-uniform")
+    rolls = [0.0, math.nextafter(0.5, 0), 0.5, 0.75, math.nextafter(1, 0)]
+    random = SequenceRandom(*([0.95] * 5), *(value for draw in rolls for value in (draw, 0.5)))
+    result = await EconomyService(db, CookingSection(), EconomySection(), clock=FixedClock(), random_source=random).eat(
+        actor, selector
+    )
+    assert not random.values
+    assert [item["template_id"] for item in result.reward_payload["items"]] == (
+        ["food-g100-daniya-bubble"] * 2 + ["food-g100-other-dish"] * 3
+    )
+    for item, roll in zip(result.reward_payload["items"], rolls, strict=True):
+        row = await db.fetch_one(
+            "SELECT scope_id,random_snapshot_json FROM food_instances WHERE food_instance_id=?", (item["instance_id"],)
+        )
+        assert row["scope_id"] == actor.scope.value
+        snapshot = json.loads(row["random_snapshot_json"])
+        assert snapshot["prize_id"] == "other-six-star" and snapshot["template_roll"] == roll
+    async with db.transaction() as session:
+        await session.execute("UPDATE scope_pig_templates SET authorized=0 WHERE scope_id=?", (actor.scope.value,))
+    replay = await EconomyService(
+        db, CookingSection(), EconomySection(), clock=FixedClock(), random_source=SequenceRandom()
+    ).eat(actor, selector)
+    assert not replay.receipt_created and replay.reward_payload == result.reward_payload
+    assert (await db.fetch_one("SELECT COUNT(*) FROM food_instances WHERE state='active'"))[0] == 5
+
+
+@pytest.mark.parametrize(
+    "disable",
+    [
+        "UPDATE scope_pig_templates SET authorized=0 WHERE template_id='pig-g100-other'",
+        "UPDATE pig_templates SET enabled=0 WHERE template_id='pig-g100-other'",
+        "UPDATE pig_templates SET consent_status='revoked' WHERE template_id='pig-g100-other'",
+        "UPDATE scope_food_templates SET authorized=0 WHERE template_id='food-g100-other-dish'",
+        "UPDATE food_templates SET enabled=0 WHERE template_id='food-g100-other-dish'",
+        "UPDATE food_templates SET consent_status='revoked' WHERE template_id='food-g100-other-dish'",
+        "UPDATE food_templates SET recipe_tags_json='[\"special-reward-food\"]' "
+        "WHERE template_id='food-g100-other-dish'",
+        "UPDATE food_templates SET recipe_tags_json='[\"zero-value\"]' WHERE template_id='food-g100-other-dish'",
+        "UPDATE pig_templates SET paired_food_template_id='food-g100-xixi-mandarin' WHERE template_id='pig-g100-other'",
+    ],
+)
+async def test_other_six_star_empty_pool_rolls_back_earlier_prizes_and_source(db, disable):
+    instance, selector = await _seed_food(db, "xixi-sun-star-cheese", XIXI_STAR_CHEESE_LOTTERY, {"pool_version": 2})
+    async with db.transaction() as session:
+        await session.execute("UPDATE pig_templates SET enabled=0 WHERE template_id='pig-g100-daniya'")
+        await session.execute(disable)
+    with pytest.raises(FoodEffectError, match="其他常规六星菜"):
+        await EconomyService(
+            db,
+            CookingSection(),
+            EconomySection(),
+            clock=FixedClock(),
+            random_source=SequenceRandom(0.3, 0.95, 0.6, 0.3, 0.3, 0.5),
+        ).eat(_identity(message_id="empty-other-six"), selector)
+    assert (await db.fetch_one("SELECT state FROM food_instances WHERE food_instance_id=?", (instance,)))[0] == "active"
+    for table in ("food_catalog_entries", "command_receipts", "achievement_operations"):
+        assert (await db.fetch_one(f"SELECT COUNT(*) FROM {table}"))[0] == 0
+    assert (await db.fetch_one("SELECT COUNT(*) FROM food_instances"))[0] == 1
+
+
 async def test_missing_reward_template_rolls_back_whole_lottery(db):
     instance, selector = await _seed_food(db, "xixi-sun-star-cheese", XIXI_STAR_CHEESE_LOTTERY)
     async with db.transaction() as session:
@@ -192,7 +380,7 @@ async def test_missing_reward_template_rolls_back_whole_lottery(db):
             CookingSection(cooldown_seconds=0),
             EconomySection(),
             clock=FixedClock(),
-            random_source=SequenceRandom(0.1, 0.5, 0.1, 0.1, 0.1, 0.5),
+            random_source=SequenceRandom(0.15, 0.55, 0.15, 0.15, 0.15, 0.5),
         ).eat(_identity(message_id="missing"), selector)
     assert (await db.fetch_one("SELECT state FROM food_instances WHERE food_instance_id=?", (instance,)))[0] == "active"
     assert (await db.fetch_one("SELECT COUNT(*) FROM food_instances"))[0] == 1
@@ -373,7 +561,7 @@ async def test_scope_inventory_and_reward_authorization_are_enforced(db):
             CookingSection(),
             EconomySection(),
             clock=FixedClock(),
-            random_source=SequenceRandom(*([0.1] * 5)),
+            random_source=SequenceRandom(*([0.15] * 5)),
         ).eat(_identity(message_id="unauthorized-reward"), selector)
     assert (await db.fetch_one("SELECT state FROM food_instances WHERE food_instance_id=?", (food_id,)))[0] == "active"
 

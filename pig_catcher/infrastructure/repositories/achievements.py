@@ -12,10 +12,15 @@ from collections.abc import Sequence
 
 from ...domain.enums import AssetKind
 from ...domain.errors import AssetStateConflictError, DomainValidationError
+from ...domain.theme import THEME_COMMAND_NAME
 from ..database import DatabaseSession
 from .asset_codes import AssetCodeRepository
 
-_BADGE_PROJECTION = """
+# 同一批外观查询取最后一笔已提交选择。发送失败不撤销设置，同一消息重放不会插入新行。
+_BADGE_PROJECTION = f"""
+    (SELECT pref.result_object_id FROM command_receipts pref
+     WHERE pref.player_id=ap.player_id AND pref.command_name='{THEME_COMMAND_NAME}'
+       AND pref.business_status='committed' ORDER BY pref.rowid DESC LIMIT 1) AS theme_mode,
     (SELECT json_group_object(b.slot, b.badge_id)
      FROM achievement_badge_slots b JOIN achievement_reward_inventory r
        ON r.player_id=b.player_id AND r.reward_type='badge'
@@ -590,6 +595,43 @@ class AchievementRepository:
             int(row["red_activations"] if row else 0),
         )
 
+    async def clock_outfit_sources(
+        self, session: DatabaseSession, *, receipt_id: str | None = None
+    ) -> list[dict[str, str]]:
+        """按原始获奖人查账。易主、改号、注销收藏保护均不改变这份记录。"""
+        only = "AND c.receipt_id=:receipt_id" if receipt_id is not None else ""
+        rows = await session.fetch_all(
+            f"""
+            WITH wins AS (
+                SELECT c.idempotency_key, c.created_at, c.scope_id, d.player_id, d.pig_instance_id
+                FROM mirror_draws d JOIN command_receipts c ON c.idempotency_key=d.receipt_key
+                WHERE d.mirror_key='clock' AND d.pig_instance_id IS NOT NULL {only}
+                  AND c.scope_id=d.scope_id AND c.player_id=d.player_id AND c.business_status='committed'
+                  AND c.command_name='pig-catcher.catch' AND c.result_type='pig'
+                  AND json_extract(c.result_json,'$.mirror_draw.won')=1
+                  AND json_extract(c.result_json,'$.mirror_draw.key')='clock'
+                  AND json_extract(c.result_json,'$.mirror_draw.pig_instance_id')=d.pig_instance_id
+                UNION ALL
+                SELECT c.idempotency_key, c.created_at, c.scope_id, g.player_id, g.pig_instance_id
+                FROM admin_mirror_grants g JOIN command_receipts c USING(receipt_id)
+                WHERE g.mirror_key='clock' AND g.is_first=1 AND g.scope_id=c.scope_id {only}
+                  AND c.business_status='committed' AND c.command_name='pig-catcher.admin-grant-mirror'
+                  AND c.result_type='admin-mirror-grant'
+                  AND json_extract(c.result_json,'$.target_player_id')=g.player_id
+            )
+            SELECT w.idempotency_key, w.player_id, w.pig_instance_id
+            FROM wins w JOIN pig_editions e USING(scope_id,pig_instance_id)
+            WHERE e.series='mirror:clock'
+              AND (:receipt_id IS NOT NULL OR NOT EXISTS (
+                  SELECT 1 FROM achievement_unlocks u
+                  WHERE u.player_id=w.player_id AND u.achievement_id='mirror-clock'
+              ))
+            ORDER BY w.created_at, w.idempotency_key
+            """,
+            {"receipt_id": receipt_id},
+        )
+        return [dict(row) for row in rows]
+
     async def pending_unlock_rows(
         self, session: DatabaseSession, *, player_id: str, receipt_id: str
     ) -> list[dict[str, object]]:
@@ -603,7 +645,8 @@ class AchievementRepository:
              AND d.definition_version=u.definition_version
             WHERE u.player_id=? AND u.source_receipt_id=?
               AND u.notification_status='pending'
-            ORDER BY u.unlocked_at, u.unlock_id
+            ORDER BY CASE WHEN u.achievement_id LIKE 'sp-%' OR u.achievement_id LIKE 'mirror-%' THEN 0 ELSE 1 END,
+                     u.unlocked_at, u.unlock_id
             """,
             (player_id, receipt_id),
         )
@@ -618,7 +661,9 @@ class AchievementRepository:
             JOIN achievement_definition_snapshots d
               ON d.achievement_id=u.achievement_id
              AND d.definition_version=u.definition_version
+            JOIN achievement_events e ON e.event_id=u.source_event_id
             WHERE u.player_id=? AND u.notification_status='summary'
+              AND e.event_type NOT IN ('admin-sp-grant','admin-mirror-grant','mirror-clock-backfill')
             ORDER BY d.points DESC, u.unlocked_at, u.unlock_id
             """,
             (player_id,),
@@ -693,12 +738,13 @@ class AchievementRepository:
             FROM achievement_definition_snapshots d
             LEFT JOIN achievement_progress p
               ON p.achievement_id=d.achievement_id AND p.player_id=?
-            WHERE d.definition_version=(
-                SELECT MAX(d2.definition_version)
-                FROM achievement_definition_snapshots d2
-                WHERE d2.achievement_id=d.achievement_id
-            ) AND (? IS NULL OR d.category=?)
-            ORDER BY d.hidden, d.category, d.points, d.achievement_id
+            WHERE d.definition_version=CASE WHEN p.unlocked_at IS NOT NULL
+                THEN p.definition_version ELSE (
+                    SELECT MAX(d2.definition_version)
+                    FROM achievement_definition_snapshots d2
+                    WHERE d2.achievement_id=d.achievement_id
+                ) END AND (? IS NULL OR d.category=?)
+            ORDER BY d.hidden, d.category='SP乐队', d.category, d.points, d.achievement_id
             """,
             (player_id, category, category),
         )
@@ -782,9 +828,18 @@ class AchievementRepository:
             ) if showcase_achievement_id else ""
             if showcase_achievement_id and not badge_id:
                 return False
-            await self.update_badge_slot(
-                session, player_id=player_id, slot=1, badge_id=badge_id, now=now
+            # 套装铭牌已在扩展槽时，保留原有排列和首槽。
+            is_plate = badge_id.startswith(("badge-sp-", "badge-mirror-"))
+            already_worn = is_plate and await session.fetch_one(
+                "SELECT 1 FROM achievement_badge_slots WHERE player_id=? AND badge_id=? AND slot<>1",
+                (player_id, badge_id),
             )
+            if already_worn:
+                showcase_achievement_id = None
+            else:
+                await self.update_badge_slot(
+                    session, player_id=player_id, slot=1, badge_id=badge_id, now=now
+                )
         await session.execute(
             """
             UPDATE achievement_profiles

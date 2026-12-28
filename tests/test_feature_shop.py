@@ -24,10 +24,8 @@ from pig_catcher.infrastructure.database import PigCatcherDatabase
 from pig_catcher.infrastructure.migrations.v0048_feature_tool_store_ledger import MIGRATION_0048
 
 EXPECTED_PRICES = {
-    "feature-dispatch-region-map": 460,
     "feature-dispatch-souvenir-camera": 640,
     "feature-dispatch-encounter-compass": 1320,
-    "feature-dispatch-sorting-box": 370,
     "feature-tour-cable": 460,
     "feature-tour-cue": 680,
     "feature-tour-recorder": 780,
@@ -38,11 +36,11 @@ EXPECTED_PRICES = {
 }
 
 
-def test_feature_shop_has_exactly_eleven_unique_products_and_prices() -> None:
-    assert len(FEATURE_SHOP_PRODUCTS) == 11
-    assert len(FEATURE_SHOP_PRODUCTS_BY_ID) == 11
-    assert len(FEATURE_SHOP_PRODUCTS_BY_NAME) == 11
-    assert len({(product.system, product.tool_id) for product in FEATURE_SHOP_PRODUCTS}) == 11
+def test_feature_shop_has_exactly_nine_unique_products_and_prices() -> None:
+    assert len(FEATURE_SHOP_PRODUCTS) == 9
+    assert len(FEATURE_SHOP_PRODUCTS_BY_ID) == 9
+    assert len(FEATURE_SHOP_PRODUCTS_BY_NAME) == 9
+    assert len({(product.system, product.tool_id) for product in FEATURE_SHOP_PRODUCTS}) == 9
     assert {product.product_id: product.unit_price for product in FEATURE_SHOP_PRODUCTS} == EXPECTED_PRICES
 
 
@@ -72,6 +70,14 @@ def test_each_feature_shop_reuses_the_complete_verified_tool_catalog(
         tool.tool_id: getattr(tool, "summary", getattr(tool, "description", "")) for tool in definitions
     }
     assert {product.tool_id: product.effect_summary for product in products} == expected_summaries
+
+
+@pytest.mark.parametrize(("name", "tool_id"), [("区域地图", "region-map"), ("整理箱", "sorting-box")])
+def test_retired_tools_are_unavailable_by_name_and_id(name, tool_id) -> None:
+    with pytest.raises(StoreProductError):
+        feature_shop_product_by_name(name)
+    with pytest.raises(StoreProductError):
+        feature_shop_product_by_id(f"feature-dispatch-{tool_id}")
 
 
 def test_feature_shop_lookup_is_exact_and_rejects_unknown_products() -> None:
@@ -127,9 +133,7 @@ def test_feature_tool_store_ledger_is_scoped_and_immutable() -> None:
             ("wrong-scope", row[1], "qq:group-b", *row[3:]),
         )
     with pytest.raises(sqlite3.IntegrityError, match="不可改写"):
-        connection.execute(
-            "UPDATE feature_tool_store_ledger SET balance_after=4 WHERE entry_key='purchase-a'"
-        )
+        connection.execute("UPDATE feature_tool_store_ledger SET balance_after=4 WHERE entry_key='purchase-a'")
     with pytest.raises(sqlite3.IntegrityError, match="不可删除"):
         connection.execute("DELETE FROM feature_tool_store_ledger WHERE entry_key='purchase-a'")
 

@@ -271,23 +271,9 @@ class WeeklyTransitionService:
         )
 
     async def pending_notices(self) -> list[tuple[str, DispatchResult]]:
-        results = []
         async with self.database.transaction(immediate=False) as session:
-            rows = await session.fetch_all(
-                "SELECT r.idempotency_key,s.stream_id FROM command_receipts r JOIN scopes s ON s.scope_id=r.scope_id "
-                "WHERE r.command_name=? AND r.send_status='pending' AND s.enabled=1 AND s.stream_id<>'' "
-                "ORDER BY r.created_at,r.scope_id",
-                (NOTICE_COMMAND,),
-            )
-            for row in rows:
-                receipt = await self.receipts.get_by_key(session, row["idempotency_key"])
-                results.append(
-                    (
-                        row["stream_id"],
-                        DispatchResult(DispatchView.from_payload(json.loads(receipt.result_json)["view"]), receipt),
-                    )
-                )
-        return results
+            notices = await self.receipts.pending_notices(session, command=NOTICE_COMMAND)
+        return DispatchResult.from_notices(notices)
 
     @staticmethod
     async def _audit(session, key: str, action: str, detail: dict, now: str) -> None:

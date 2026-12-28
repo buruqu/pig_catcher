@@ -7,13 +7,26 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
-from ...domain.dispatch import MATERIAL_SCALE
-from ...domain.tour import canonical_members, score_stage, validate_formation, validate_plan
+from ...domain.sp_desserts import dessert_week, touring_sp
+from ...domain.tour import (
+    SP_BATCH_SIZE,
+    SP_CAP,
+    SP_ENCORE_BPS,
+    canonical_members,
+    score_stage,
+    sp_base_rate,
+    sp_encore,
+    sp_lineup,
+    validate_formation,
+    validate_plan,
+)
 from ...domain.tour_catalog import (
     CHARACTERS,
     GUESTS,
     REWARDS,
     THEMES_BY_ID,
+    TOUR_DAILY_TICKETS,
+    TOUR_TICKET_CAP,
     TOUR_VERSION,
     VENUES_BY_ID,
     TourError,
@@ -24,16 +37,24 @@ from ..database import DatabaseSession
 from .achievement_coupons import AchievementCouponRepository
 from .dispatch import DispatchRepository, encode, iso_ms
 from .economy import EconomyRepository
-from .materials import MaterialRepository
+from .sp_desserts import grant_dessert
 
 
 def beijing_day(now_ms: int) -> str:
     return datetime.fromtimestamp(now_ms / 1000, timezone(timedelta(hours=8))).date().isoformat()
 
 
+async def sp_queue(session: DatabaseSession, scope_id: str, player_id: str) -> list:
+    """只读尚未用完的批次，按结算顺序消费，最多 35 行。"""
+    return await session.fetch_all(
+        """SELECT run_id,band,rate_bps,remaining FROM sp_tour_batches
+           WHERE scope_id=? AND player_id=? AND remaining>0 ORDER BY sequence""",
+        (scope_id, player_id),
+    )
+
+
 class TourRepository:
     def __init__(self) -> None:
-        self.materials = MaterialRepository()
         self.economy = EconomyRepository()
         self.dispatch = DispatchRepository()
 
@@ -71,11 +92,11 @@ class TourRepository:
                 raise TourError("档期账本重试参数不一致。")
             return
         changed = await session.execute(
-            "UPDATE tour_profiles SET tickets=tickets+? WHERE player_id=? AND tickets+? BETWEEN 0 AND 7",
-            (delta, player_id, delta),
+            "UPDATE tour_profiles SET tickets=tickets+? WHERE player_id=? AND tickets+? BETWEEN 0 AND ?",
+            (delta, player_id, delta, TOUR_TICKET_CAP),
         )
         if changed.rowcount != 1:
-            raise TourError("档期不足或超过七张上限，本次没有开始巡演。")
+            raise TourError(f"档期不足或超过{TOUR_TICKET_CAP}张上限，本次没有开始巡演。")
         row = await session.fetch_one("SELECT tickets FROM tour_profiles WHERE player_id=?", (player_id,))
         await session.execute(
             "INSERT INTO tour_ticket_ledger VALUES(?,?,?,?,?,?,?)",
@@ -88,12 +109,12 @@ class TourRepository:
         row = await session.fetch_one("SELECT * FROM tour_profiles WHERE player_id=?", (player_id,))
         if row is None:
             if required:
-                raise TourError("还没有乐队，请先 /组建乐队 乐队名字。")
+                raise TourError("还没有乐队，请先 /组建乐队 乐队名字。也可用 /猪猪巡演 自动 直接预览三站。")
             return None
         day = beijing_day(now_ms)
         if day > row["last_ticket_day"]:
             days = (date.fromisoformat(day) - date.fromisoformat(row["last_ticket_day"])).days
-            amount = min(7 - row["tickets"], days)
+            amount = min(TOUR_TICKET_CAP - row["tickets"], days * TOUR_DAILY_TICKETS)
             if amount:
                 await self.ticket_change(
                     session,
@@ -194,14 +215,34 @@ class TourRepository:
             )
         return item
 
+    async def available_music(self, session: DatabaseSession, player_id: str, scope_id: str) -> list:
+        return await session.fetch_all(
+            f"""SELECT p.pig_instance_id,p.template_id,p.display_name_snapshot,p.short_code,
+            CASE WHEN ed.edition_number IS NOT NULL THEN printf('%08d',ed.edition_number)
+                 ELSE p.short_code END AS display_code
+            FROM pig_instances p JOIN pig_templates t ON t.template_id=p.template_id
+            LEFT JOIN pig_editions ed ON ed.pig_instance_id=p.pig_instance_id AND ed.scope_id=p.scope_id
+            WHERE p.owner_player_id=? AND p.scope_id=? AND p.state='active'
+            AND p.template_id IN ({",".join("?" for _ in CHARACTERS)})
+            AND p.locked_trade_id IS NULL
+            AND NOT EXISTS(SELECT 1 FROM asset_occupancies o WHERE o.pig_instance_id=p.pig_instance_id)
+            AND (t.scope_type='common' OR EXISTS(SELECT 1 FROM scope_pig_templates s
+                WHERE s.scope_id=p.scope_id AND s.template_id=p.template_id
+                AND s.authorized=1 AND s.consent_status='granted'))
+            ORDER BY p.official_value,p.acquired_at,p.pig_instance_id""",
+            (player_id, scope_id, *CHARACTERS),
+        )
+
     async def roster(
         self, session: DatabaseSession, profile: dict, *, available: bool = False
     ) -> tuple[dict, list[dict]]:
-        row = await session.fetch_one(
+        row = profile.get("temporary_roster") or await session.fetch_one(
             "SELECT * FROM tour_rosters WHERE player_id=? AND slot=?", (profile["player_id"], profile["active_slot"])
         )
         if not row or not json.loads(row["member_ids_json"]):
-            raise TourError("当前阵容为空，请先 /乐队编队 1 猪名、猪名、猪名，然后确认。")
+            raise TourError(
+                "当前阵容为空，请先 /乐队编队 1 猪名、猪名、猪名，然后确认。也可用 /猪猪巡演 自动 临时编队。"
+            )
         members = [
             await self.member(session, profile["player_id"], pig_id, available=available)
             for pig_id in json.loads(row["member_ids_json"])
@@ -241,37 +282,26 @@ class TourRepository:
         kind: str,
         now_ms: int,
     ) -> None:
-        for material, amount in costs.items():
-            if amount == 0:
-                continue
-            if material == "coins":
-                balance = await self.economy.apply_currency_change(
-                    session,
-                    player_id=player_id,
-                    scope_id=scope_id,
-                    amount=-amount,
-                    reason_code=kind,
-                    reason_text="巡演养成与器具支出",
-                    source_object_type="tour",
-                    source_object_id=key,
-                    ledger_entry_id=uuid4().hex,
-                    idempotency_key=f"{key}:{player_id}:coins",
-                    now=iso_ms(now_ms),
-                )
-                if balance is None:
-                    raise TourError("猪币不足，本次没有消耗资源。")
-            else:
-                await self.materials.change(
-                    session,
-                    player_id=player_id,
-                    scope_id=scope_id,
-                    material_id=material,
-                    delta_units=-amount * MATERIAL_SCALE,
-                    source_kind=kind,
-                    source_id=key,
-                    entry_key=f"{key}:{player_id}:{material}",
-                    now=iso_ms(now_ms),
-                )
+        if not costs:
+            return
+        amount = costs.get("coins")
+        if set(costs) != {"coins"} or type(amount) is not int or amount <= 0:
+            raise TourError("费用已变化，请重新预览。")
+        balance = await self.economy.apply_currency_change(
+            session,
+            player_id=player_id,
+            scope_id=scope_id,
+            amount=-amount,
+            reason_code=kind,
+            reason_text="巡演养成与器具支出",
+            source_object_type="tour",
+            source_object_id=key,
+            ledger_entry_id=uuid4().hex,
+            idempotency_key=f"{key}:{player_id}:coins",
+            now=iso_ms(now_ms),
+        )
+        if balance is None:
+            raise TourError("猪币不足，本次没有消耗资源。")
 
     async def train(
         self,
@@ -345,7 +375,11 @@ class TourRepository:
         for plan in plans:
             validate_plan(plan, members, fans=profile["fans"])
         run_id = "T" + uuid4().hex[:10].upper()
-        coupon = await AchievementCouponRepository().consume(session, player_id, "tour-visual", run_id, iso_ms(now_ms))
+        coupon = (
+            {}
+            if profile.get("temporary_roster")
+            else await AchievementCouponRepository().consume(session, player_id, "tour-visual", run_id, iso_ms(now_ms))
+        )
         await self.ticket_change(
             session, player_id, -1, key=f"tour-start:{run_id}", reason="tour-start", source=run_id, now_ms=now_ms
         )
@@ -428,9 +462,13 @@ class TourRepository:
                 (player_id, tool),
             )
             if change.rowcount != 1:
-                raise TourError("本站器具不足，请补做器具或调整尚未演出的站点。")
-        coupon = await AchievementCouponRepository().consume(
-            session, player_id, "tour-stage", f"{run_id}:stage:{number}", iso_ms(now_ms)
+                raise TourError("本站器具不足，请去 /猪猪商城 巡演 购买或调整尚未演出的站点。")
+        coupon = (
+            {}
+            if profile.get("temporary_roster")
+            else await AchievementCouponRepository().consume(
+                session, player_id, "tour-stage", f"{run_id}:stage:{number}", iso_ms(now_ms)
+            )
         )
         result = score_stage(
             members,
@@ -505,6 +543,40 @@ class TourRepository:
         await self.release(session, run_id)
         return result
 
+    async def settle_sp(
+        self, session: DatabaseSession, run, stages: list[dict], rating: str
+    ) -> dict:
+        player_id, scope_id = run["player_id"], run["scope_id"]
+        band, members = sp_lineup(stages)
+        rate = sp_base_rate(members, rating)
+        queue = await sp_queue(session, scope_id, player_id)
+        current = sum(row["remaining"] for row in queue)
+        granted = min(SP_BATCH_SIZE, SP_CAP - current) if rate else 0
+        encore = bool(granted and sp_encore(run["random_seed"]))
+        if encore:
+            rate = SP_ENCORE_BPS
+        if granted:
+            await session.execute(
+                """INSERT INTO sp_tour_batches(run_id,scope_id,player_id,band,rate_bps,granted,remaining)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (run["run_id"], scope_id, player_id, band, rate, granted, granted),
+            )
+        unlocked = band and await session.fetch_one(
+            "SELECT 1 FROM sp_band_unlocks WHERE scope_id=? AND player_id=? AND band=?",
+            (scope_id, player_id, band),
+        )
+        fans, coins = REWARDS[rating]
+        return {
+            "band": band,
+            "members": members,
+            "granted": granted,
+            "remaining": current + granted,
+            "rate_bps": rate,
+            "encore": encore,
+            "bonus_fans": fans // 10 if unlocked else 0,
+            "bonus_coins": coins // 10 if unlocked else 0,
+        }
+
     async def finish(self, session: DatabaseSession, profile: dict, run_id: str, *, now_ms: int) -> dict:
         rows = await session.fetch_all(
             "SELECT snapshot_json FROM tour_stages WHERE run_id=? ORDER BY stage_number", (run_id,)
@@ -512,7 +584,7 @@ class TourRepository:
         run = await session.fetch_one(
             "SELECT * FROM tour_runs WHERE run_id=? AND player_id=?", (run_id, profile["player_id"])
         )
-        if run is None or len(rows) != 3 or run["stage_count"] != 3:
+        if run is None or run["scope_id"] != profile["scope_id"] or len(rows) != 3 or run["stage_count"] != 3:
             raise TourError("三站尚未完整结算，不能发放整趟奖励。")
         if run["status"] == "completed":
             return json.loads(run["summary_json"])
@@ -523,6 +595,16 @@ class TourRepository:
         rating = grade(average)
         fans, coins = REWARDS[rating]
         player_id, scope_id = profile["player_id"], profile["scope_id"]
+        sp = await self.settle_sp(session, run, stages, rating)
+        if pig_id := touring_sp(sp["band"], stages):
+            dessert = await grant_dessert(
+                session, player_id=player_id, scope_id=scope_id, band=sp["band"], period=dessert_week(now_ms),
+                source_id=run_id, pig_id=pig_id, now=iso_ms(now_ms),
+            )
+            if dessert:
+                sp["dessert"] = dessert
+        fans += sp["bonus_fans"]
+        coins += sp["bonus_coins"]
         balance = await self.economy.apply_currency_change(
             session,
             player_id=player_id,
@@ -561,6 +643,7 @@ class TourRepository:
             "band_name": profile["name"],
             "grade": rating,
             "score": average,
+            "sp": sp,
             "fans": fans,
             "coins": coins,
             "coin_balance": balance,

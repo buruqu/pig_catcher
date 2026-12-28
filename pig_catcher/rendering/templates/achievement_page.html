@@ -14,11 +14,15 @@
 .ach-reward{margin:12px 0 0;padding-top:14px;border-top:1px solid #efdee6;font-size:17px;line-height:1.8;color:#76576b;overflow-wrap:anywhere}
 .ach-state{font-size:16px;color:#93808a}
 </style></head><body>
-{% from 'cosmetic_components.html' import cosmetic_preview %}
+{% from 'cosmetic_components.html' import cosmetic_set %}
 <main class="game-sheet" data-pig-catcher-root data-render-ready="true">
 <header class="game-header"><div class="game-header__copy"><p class="game-header__eyebrow">PiG Dream! · {{ view.category }}</p><h1>{{ view.display_name }}的成就册</h1></div><div class="game-header__meta"><span>本类条目</span><strong>{{ view.total_count }}</strong></div></header>
 {% include 'achievement_strip.html' %}
 <section class="ach-list">
+{% if view.entries and view.category == '装扮' %}<div class="ach-next">/佩戴成就 成就名　穿上整套　·　/成就徽章　单独搭配　·　/取消佩戴成就　卸下</div>
+{% elif view.category == '奇镜' %}<div class="ach-next">解锁后发 /佩戴成就 爱丽丝猪 或 /佩戴成就 报时猪<br>用 /主题背景 预览，再发 /主题背景 舞台、/主题背景 经典 或 /主题背景 自动。</div>
+{% elif view.category == 'SP乐队' %}<div class="ach-next">首次收获对应 SP 猪猪，解锁称号、铭牌和带舞台背景的边框。</div>
+{% elif view.entries and view.category == '指引' %}<div class="ach-next">选择想完成的目标，发送下方指令开始。用 /成就详情 成就名 查看奖励。</div>{% endif %}
 {% for item in view.entries %}
 <article class="ach-item{% if item.unlocked %} done{% endif %}">
 <header><h2>{{ item.name }}</h2><span class="ach-tier">{{ item.tier_label }} · +{{ item.points }}点</span></header>
@@ -29,9 +33,11 @@
 <div class="ach-progress"><div class="bar"><i style="width:{{ [100, (item.progress * 100 / ([1, item.target]|max))]|min }}%"></i></div><span>{{ item.progress }}/{{ item.target }}</span></div>
 <div class="ach-state">{{ '已解锁' if item.unlocked else '进行中' }}{% if item.unlocked_at %} · {{ item.unlocked_at }}{% endif %}</div>
 <p class="ach-reward">{{ item.reward_text }}</p>
-{% if item.cosmetics %}<div class="cosmetic-gallery" aria-label="{{ '已获得纪念外观' if item.unlocked else '完成奖励预览' }}">{% for cosmetic in item.cosmetics %}{{ cosmetic_preview(cosmetic) }}{% endfor %}</div>{% endif %}
+{{ cosmetic_set(item.cosmetics, item.unlocked) }}
+{% if item.next_step|default('') %}<div class="ach-next">{{ item.next_step }}</div>
+{% elif item.cosmetics and item.unlocked %}<div class="ach-next">/佩戴成就 {{ item.name }}</div>{% endif %}
 {% endif %}
 </article>
-{% else %}<div class="empty-state">当前分类还没有可展示的条目</div>{% endfor %}
+{% else %}<div class="empty-state">{% if view.category == '装扮' %}还没有可佩戴的成就，发送 /猪猪成就 指引 寻找目标。{% elif view.category == '指引' %}暂时没有推荐目标，发送 /猪猪成就 查看完整成就册。{% else %}当前分类还没有可展示的条目{% endif %}</div>{% endfor %}
 </section><footer class="game-footer"><span>隐藏条目在解锁前不会公开准确条件或奖励图案</span><strong>{{ view.page }}/{{ view.page_count }}</strong></footer>
 </main></body></html>

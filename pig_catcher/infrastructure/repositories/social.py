@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from ...domain.collectible_food import COLLECTIBLE_PREFIX, food_label
 from ...domain.enums import AssetKind, RecordType, TradeStatus
 from ..database import DatabaseSession
 from .activity_locks import unoccupied_clause
+from .collectible_food import admin_grant_sql, collectible_code_sql, collectible_sql
 
 _ASSET_TABLES: dict[AssetKind, tuple[str, str]] = {
     AssetKind.PIG: ("pig_instances", "pig_instance_id"),
@@ -262,6 +264,9 @@ class SocialRepository:
         now: str,
     ) -> bool:
         table, id_column = _asset_table(asset_kind)
+        admin_guard = f"AND NOT {admin_grant_sql('food')}" if asset_kind is AssetKind.FOOD else ""
+        if asset_kind is AssetKind.FOOD:
+            table += " AS food"
         cursor = await session.execute(
             f"""
             UPDATE {table}
@@ -273,6 +278,8 @@ class SocialRepository:
               AND locked_trade_id IS NULL
               AND is_favorite = 0
               {unoccupied_clause(asset_kind.value)}
+              AND template_id NOT GLOB 'food-birthday-*'
+              {admin_guard}
             """,
             (
                 to_player_id,
@@ -296,6 +303,9 @@ class SocialRepository:
         now: str,
     ) -> bool:
         table, id_column = _asset_table(asset_kind)
+        admin_guard = f"AND NOT {admin_grant_sql('food')}" if asset_kind is AssetKind.FOOD else ""
+        if asset_kind is AssetKind.FOOD:
+            table += " AS food"
         cursor = await session.execute(
             f"""
             UPDATE {table}
@@ -307,6 +317,8 @@ class SocialRepository:
               AND locked_trade_id IS NULL
               AND is_favorite = 0
               {unoccupied_clause(asset_kind.value)}
+              AND template_id NOT GLOB 'food-birthday-*'
+              {admin_guard}
             """,
             (trade_id, now, asset_instance_id, scope_id, owner_player_id),
         )
@@ -347,6 +359,9 @@ class SocialRepository:
         now: str,
     ) -> bool:
         table, id_column = _asset_table(asset_kind)
+        admin_guard = f"AND NOT {admin_grant_sql('food')}" if asset_kind is AssetKind.FOOD else ""
+        if asset_kind is AssetKind.FOOD:
+            table += " AS food"
         cursor = await session.execute(
             f"""
             UPDATE {table}
@@ -361,6 +376,8 @@ class SocialRepository:
               AND state = 'locked-for-trade'
               AND locked_trade_id = ?
               {unoccupied_clause(asset_kind.value)}
+              AND template_id NOT GLOB 'food-birthday-*'
+              {admin_guard}
             """,
             (
                 recipient_player_id,
@@ -424,6 +441,7 @@ class SocialRepository:
                 recipient.display_name AS recipient_display_name,
                 COALESCE(pig.display_name_snapshot, food.display_name_snapshot, '') AS asset_display_name,
                 COALESCE(pig.short_code, food.short_code, '') AS asset_short_code,
+                edition.edition_number AS asset_edition,
                 COALESCE(pig.rarity, food.rarity, 0) AS asset_rarity,
                 COALESCE(pig.official_value, food.official_value, 0) AS asset_official_value
             FROM trade_offers AS offer
@@ -434,6 +452,7 @@ class SocialRepository:
             LEFT JOIN pig_instances AS pig
               ON offer.asset_kind = 'pig'
              AND pig.pig_instance_id = offer.asset_instance_id
+            LEFT JOIN pig_editions AS edition ON edition.pig_instance_id = pig.pig_instance_id
             LEFT JOIN food_instances AS food
               ON offer.asset_kind = 'food'
              AND food.food_instance_id = offer.asset_instance_id
@@ -688,30 +707,64 @@ class SocialRepository:
         player_id: str,
     ) -> dict[str, object]:
         row = await session.fetch_one(
-            """
+            f"""
             SELECT
-                preference.pig_instance_id,
-                preference.food_instance_id,
-                pig.display_name_snapshot AS pig_display_name,
+                pig.pig_instance_id,
+                food.food_instance_id,
+                CASE WHEN pt.template_id IS NOT NULL THEN pig.display_name_snapshot END AS pig_display_name,
                 pig.short_code AS pig_short_code,
-                food.display_name_snapshot AS food_display_name,
-                food.short_code AS food_short_code
+                pt.template_id AS pig_template_id,
+                edition.edition_number AS pig_edition_number,
+                pig.rarity AS pig_rarity,
+                CASE WHEN pig.display_variant='sticker' AND pt.alternate_image_relpath <> ''
+                     THEN pt.alternate_image_relpath ELSE pt.image_relpath END AS pig_image_relpath,
+                CASE WHEN ft.template_id IS NOT NULL THEN food.display_name_snapshot END AS food_display_name,
+                food.state='consumed' AS food_consumed,
+                {admin_grant_sql("food")} AS food_admin,
+                CASE WHEN food.state='consumed' THEN {collectible_code_sql("food")}
+                     ELSE food.short_code END AS food_short_code,
+                ft.template_id AS food_template_id,
+                food.rarity AS food_rarity,
+                ft.image_relpath AS food_image_relpath
             FROM players AS player
             LEFT JOIN display_preferences AS preference
               ON preference.player_id = player.player_id
             LEFT JOIN pig_instances AS pig
               ON pig.pig_instance_id = preference.pig_instance_id
-             AND pig.owner_player_id = player.player_id
+             AND pig.owner_player_id = player.player_id AND pig.scope_id = player.scope_id
              AND pig.state IN ('active', 'locked-for-trade')
+            LEFT JOIN pig_editions AS edition ON edition.pig_instance_id = pig.pig_instance_id
+            LEFT JOIN pig_templates AS pt
+              ON pt.template_id = pig.template_id AND pt.consent_status <> 'revoked'
+             AND (pt.scope_type = 'common' OR (pt.consent_status = 'granted' AND EXISTS (
+                 SELECT 1 FROM scope_pig_templates AS allowed
+                 WHERE allowed.scope_id=player.scope_id AND allowed.template_id=pt.template_id
+                   AND allowed.authorized=1 AND allowed.consent_status='granted'
+             )))
             LEFT JOIN food_instances AS food
               ON food.food_instance_id = preference.food_instance_id
-             AND food.owner_player_id = player.player_id
-             AND food.state IN ('active', 'locked-for-trade')
+             AND food.owner_player_id = player.player_id AND food.scope_id = player.scope_id
+             AND (food.state IN ('active', 'locked-for-trade') OR {collectible_sql('food')})
+            LEFT JOIN food_templates AS ft
+              ON ft.template_id = food.template_id AND ft.consent_status <> 'revoked'
+             AND (ft.scope_type = 'common' OR (ft.consent_status = 'granted' AND EXISTS (
+                 SELECT 1 FROM scope_food_templates AS allowed
+                 WHERE allowed.scope_id=player.scope_id AND allowed.template_id=ft.template_id
+                   AND allowed.authorized=1 AND allowed.consent_status='granted'
+             )))
             WHERE player.player_id = ?
             """,
             (player_id,),
         )
-        return dict(row) if row is not None else {}
+        if row is None:
+            return {}
+        result = dict(row)
+        if result["food_display_name"]:
+            prefix = COLLECTIBLE_PREFIX if result["food_consumed"] else ""
+            result["food_display_name"] = prefix + food_label(
+                result["food_template_id"], result["food_display_name"], admin=result["food_admin"]
+            )
+        return result
 
     async def trade_page(
         self,
@@ -747,6 +800,7 @@ class SocialRepository:
                 recipient.display_name AS recipient_display_name,
                 COALESCE(pig.display_name_snapshot, food.display_name_snapshot, '') AS asset_display_name,
                 COALESCE(pig.short_code, food.short_code, '') AS asset_short_code,
+                edition.edition_number AS asset_edition,
                 COALESCE(pig.rarity, food.rarity, 0) AS asset_rarity
             FROM trade_offers AS offer
             JOIN players AS sender
@@ -756,6 +810,7 @@ class SocialRepository:
             LEFT JOIN pig_instances AS pig
               ON offer.asset_kind = 'pig'
              AND pig.pig_instance_id = offer.asset_instance_id
+            LEFT JOIN pig_editions AS edition ON edition.pig_instance_id = pig.pig_instance_id
             LEFT JOIN food_instances AS food
               ON offer.asset_kind = 'food'
              AND food.food_instance_id = offer.asset_instance_id
@@ -819,7 +874,7 @@ class SocialRepository:
             (scope_id,),
         )
         rows = await session.fetch_all(
-            """
+            f"""
             SELECT
                 player.player_id,
                 player.display_name,
@@ -891,7 +946,7 @@ class SocialRepository:
                         SELECT food.food_instance_id
                         FROM food_instances AS food
                         WHERE food.owner_player_id = player.player_id
-                          AND food.state IN ('active', 'locked-for-trade')
+                          AND (food.state IN ('active', 'locked-for-trade') OR {collectible_sql('food')})
                         ORDER BY food.official_value DESC, food.acquired_at, food.food_instance_id
                         LIMIT 1
                     )
@@ -979,7 +1034,7 @@ class SocialRepository:
                      FROM food_instances AS shown_food
                      WHERE shown_food.food_instance_id = preference.food_instance_id
                        AND shown_food.owner_player_id = player.player_id
-                       AND shown_food.state IN ('active', 'locked-for-trade')
+                       AND (shown_food.state IN ('active', 'locked-for-trade') OR {collectible_sql('shown_food')})
                  )
              )
             WHERE player.scope_id = ?

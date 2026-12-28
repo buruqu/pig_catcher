@@ -2,7 +2,8 @@
 {% macro cosmetic_plate(value, compact=True) -%}
   {% set art = value if value is mapping else cosmetic_detail(value, variant='compact' if compact else 'detail') %}
   {% if art.image_data_url and art.is_plate %}
-  <figure class="cosmetic-plate{% if compact %} cosmetic-plate--compact{% endif %}"><img src="{{ art.image_data_url }}" width="1200" height="360" alt="{{ art.name }}"></figure>
+  {% set sticker = outfit_image(art.stage_band|default(''), art.kind) %}
+  <figure class="cosmetic-plate{% if sticker %} cosmetic-plate--sticker{% endif %}{% if art.stage_band|default('') %} cosmetic-plate--stage{% endif %}{% if compact %} cosmetic-plate--compact{% endif %}"><img src="{{ art.image_data_url }}"{% if sticker %} srcset="{{ sticker }} 1x"{% endif %} width="1200" height="360" alt="{{ art.name }}"></figure>
   {% elif art.name and not art.masked %}<span class="cosmetic-missing">{{ art.name }} · 外观图暂缺</span>{% endif %}
 {%- endmacro %}
 
@@ -21,7 +22,9 @@
     {% set value = slots[index] if index < slots|length else '' %}
     <div class="cosmetic-badge-slot{% if not value %} cosmetic-badge-slot--empty{% endif %}" data-badge-slot="{{ index + 1 }}">
       {% if capacity == 3 or show_empty %}<span class="cosmetic-badge-slot__label">第{{ index + 1 }}位</span>{% endif %}
-      {% if value %}{{ cosmetic_badge(value) }}{% else %}<span class="cosmetic-badge-slot__empty">空位 · 待佩戴</span>{% endif %}
+      {% if value %}{% set badge = value if value is mapping else cosmetic_detail(value, kind='badge') %}{{ cosmetic_badge(badge) }}
+      {% if capacity == 3 and badge.is_plate and badge.name %}<span class="cosmetic-badge-slot__caption">{{ badge.name }}</span>{% endif %}
+      {% else %}<span class="cosmetic-badge-slot__empty">空位 · 待佩戴</span>{% endif %}
     </div>
     {% endfor %}
   </div>
@@ -31,13 +34,45 @@
 {% macro cosmetic_preview(value) -%}
   {% set art = value if value is mapping else cosmetic_detail(value) %}
   {% if art.is_plate %}{{ cosmetic_plate(art, compact=False) }}
-  {% elif art.kind == 'frame' and art.image_data_url %}<figure class="cosmetic-frame-preview"><img src="{{ art.image_data_url }}" width="480" height="600" alt="{{ art.name }}"><figcaption>{{ art.name }}</figcaption></figure>
+  {% elif art.kind == 'frame' and art.image_data_url %}
+  {% set cover = outfit_cover(art.stage_band|default('')) %}
+  <figure class="cosmetic-frame-preview"><img{% if cover %} class="sp-thumbnail" style="background-image:url('{{ cover.scene }}')" srcset="{{ cover.portrait }} 1x"{% endif %} src="{{ art.image_data_url }}" width="480" height="600" alt="{{ art.name }}"><figcaption>{{ art.name }}{% if art.stage_band|default('') %}<small>边框 · 联动背景</small>{% endif %}</figcaption></figure>
   {% elif art.image_data_url %}{{ cosmetic_badge(art) }}
   {% elif art.masked %}<span class="cosmetic-locked">未解锁外观</span>
   {% elif art.name %}<span class="cosmetic-missing">{{ art.name }} · 外观图暂缺</span>{% endif %}
 {%- endmacro %}
 
-{% macro cosmetic_frame(value, result_media=False) -%}
+{% macro outfit_style(cover) -%}
+--sp-ink:{{ cover.ink }};--sp-body:{{ cover.body }};--sp-light:{{ cover.light }};--sp-bust:{{ cover.width }}px;--sp-scene:url('{{ cover.scene }}')
+{%- endmacro %}
+
+{% macro concert_scene(art, classic=False) -%}
+  {% set cover = outfit_cover(art.stage_band|default('')) %}
+  {% set colors %}{% if cover %};--sp-ink:{{ cover.ink }};--sp-body:{{ cover.body }};--sp-light:{{ cover.light }};--sp-portrait:url('{{ cover.portrait }}'){% endif %}{% endset %}
+  {% if classic and art.stage_data_url|default('') %}
+  <div class="cosmetic-classic" data-stage-set="{{ art.stage_band }}"{% if cover %} data-sp-outfit="{{ art.stage_band }}"{% endif %} aria-hidden="true"
+       style="--stage-sky:url('{{ art.stage_data_url }}');--stage-color:{{ art.color }}{{ colors }}"></div>
+  {% elif art.concert|default(none) %}
+  {% set scene = art.concert %}
+  <div class="cosmetic-stage" data-stage-set="{{ art.stage_band }}"{% if cover %} data-sp-outfit="{{ art.stage_band }}"{% endif %} aria-hidden="true"
+       style="--stage-sky:url('{{ art.stage_data_url }}');--stage-color:{{ art.color }};--stage-ink:{{ scene.ink }};--stage-light:{{ scene.light }};--upper:url('{{ scene.upper }}');--wings:url('{{ scene.wings }}');--foot:url('{{ scene.foot }}'){{ colors }}"></div>
+  {% elif art.frame_data_url|default('') %}
+  <div class="cosmetic-paper" aria-hidden="true" style="--paper-color:{{ art.color or '#c981a2' }}"></div>
+  {% endif %}
+{%- endmacro %}
+
+{% macro cosmetic_frame(value, result_media=False, classic=False) -%}
   {% set art = value if value is mapping else cosmetic_detail(value, kind='frame') %}
+  {{ concert_scene(art, classic=classic) }}
   {% if art.kind == 'frame' and art.frame_data_url %}<div class="cosmetic-frame-layer{% if result_media %} cosmetic-frame-layer--result-media{% endif %}" aria-hidden="true" style="--cosmetic-border:url('{{ art.frame_data_url }}');--cosmetic-accent:{{ art.color or '#c981a2' }}"><div class="cosmetic-edge"></div>{% if result_media %}<div class="cosmetic-media-edge"></div><div class="cosmetic-header-rail"></div>{% endif %}</div>{% endif %}
+{%- endmacro %}
+
+{% macro cosmetic_set(arts, unlocked=True) -%}
+  {% if arts %}
+    <div class="cosmetic-gallery cosmetic-set" aria-label="{{ '已获得纪念外观' if unlocked else '完成奖励预览' }}">
+      {% for art in arts %}
+        <div class="cosmetic-set__{{ 'plate' if art.is_plate else art.kind }}">{{ cosmetic_preview(art) }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
 {%- endmacro %}

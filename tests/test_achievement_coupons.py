@@ -1,13 +1,11 @@
 """Typed coupon costs, preview binding, irreversible uses and no probability effects."""
 
 from dataclasses import replace
-from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 
 from pig_catcher.domain.activity_achievements import ACTIVITY_REWARDS
-from pig_catcher.domain.dispatch import MATERIAL_SCALE
 from pig_catcher.domain.errors import PigCatcherError, ReceiptConflictError
 from pig_catcher.domain.tour import score_stage
 from pig_catcher.domain.tour_catalog import default_plan
@@ -53,32 +51,24 @@ async def quantity(w, ticket, identity=None):
     return row[0] if row else 0
 
 
-async def test_choice_preview_exact_quantity_confirm_retry_and_expiry(tour_world):
+async def test_material_commands_retired_without_spending_or_reserving_stock(tour_world):
     w = tour_world
     await grant(w, "materials-choice", 20)
     service = AchievementRewardService(AchievementService(w.db, clock=w.clock))
-    actor = replace(w.identity, message_id="preview")
-    preview = await service.execute(actor, "材料 基础材料自选份 训练矿石 10")
-    assert "仅兑换训练矿石×10" in preview.view.text()
-    assert await quantity(w, "materials-choice") == 20
-    confirm = replace(actor, message_id="confirm")
-    await service.execute(confirm, "确认")
-    await service.execute(confirm, "确认")
-    assert await quantity(w, "materials-choice") == 10
-    assert (await w.db.fetch_one("SELECT quantity FROM material_balances WHERE material_id='training-ore'"))[0] == 10
+    before = (await w.db.fetch_one("SELECT COUNT(*) FROM material_ledger"))[0]
+    for command in ("材料 基础材料自选份 训练矿石 10", "确认", "取消"):
+        actor = replace(w.identity, message_id=command)
+        for _ in range(2):
+            preview = await service.execute(actor, command)
+            assert "已停用" in preview.view.text()
+        assert await quantity(w, "materials-choice") == 20
+    assert (await w.db.fetch_one("SELECT COUNT(*) FROM achievement_material_choices"))[0] == 0
+    assert (await w.db.fetch_one("SELECT COUNT(*) FROM material_ledger"))[0] == before
     with pytest.raises(ReceiptConflictError):
-        await service.execute(confirm, "材料 基础材料自选份 训练矿石 1")
-    await service.execute(replace(actor, message_id="preview2"), "材料 基础材料自选份 舞台组件 3")
-    w.clock.value += timedelta(seconds=30)
-    with pytest.raises(PigCatcherError, match="有效"):
-        await service.execute(replace(actor, message_id="expired"), "确认")
-    assert await quantity(w, "materials-choice") == 10
-    await grant(w, "training-choice")
-    with pytest.raises(PigCatcherError, match="范围"):
-        await service.execute(replace(actor, message_id="invalid"), "材料 训练材料自选份 舞台组件 1")
+        await service.execute(actor, "材料 基础材料自选份 训练矿石 1")
 
 
-async def test_dispatch_luggage_is_flat_three_and_surprise_is_visual_only(dispatch_world):
+async def test_dispatch_luggage_and_surprise_are_visual_only(dispatch_world):
     w = dispatch_world
     await w.team()
     await grant(w, "dispatch-luggage")
@@ -92,12 +82,11 @@ async def test_dispatch_luggage_is_flat_three_and_surprise_is_visual_only(dispat
     assert await quantity(w, "dispatch-luggage") == 1
     await w.advance(4)
     rows = await w.db.fetch_all("SELECT * FROM material_ledger WHERE source_kind='achievement-coupon'")
-    assert (
-        len(rows) == 1 and rows[0]["material_id"] == "travel-supplies" and rows[0]["delta_units"] == 3 * MATERIAL_SCALE
-    )
+    assert not rows
     trip = await w.db.fetch_one("SELECT * FROM dispatch_trips")
     detail = await w.send(trip["trip_id"], "journal")
     assert "口袋里的第六张明信片" in detail.view.text()
+    assert "旅行纪念卡" in detail.view.text()
     assert (await w.db.fetch_one("SELECT COUNT(*) FROM achievement_ticket_effects"))[0] == 0
     await w.send()
     assert (await w.db.fetch_one("SELECT COUNT(*) FROM achievement_coupon_uses"))[0] == 2
@@ -135,16 +124,26 @@ async def test_dispatch_changed_selection_invalidates_confirmation(dispatch_worl
     assert (await w.db.fetch_one("SELECT COUNT(*) FROM dispatch_trips"))[0] == 0
 
 
-async def test_tour_date_respects_seven_cap_and_idempotency(tour_world):
+async def test_tour_date_respects_ten_cap_and_idempotency(tour_world):
     w = tour_world
     await grant(w, "tour-date", 9)
-    await use(w, "tour-date")
+    service = AchievementRewardService(AchievementService(w.db, clock=w.clock))
+    message = replace(w.identity, message_id="same-tour-date")
+    for _ in range(2):
+        result = await service.execute(message, "使用 " + ACTIVITY_REWARDS["tour-date"]["name"])
+        assert "3/10" in result.view.text()
     assert (await w.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 3
-    for _ in range(4):
+    assert await quantity(w, "tour-date") == 8
+    for _ in range(7):
         await use(w, "tour-date")
-    with pytest.raises(PigCatcherError, match="7张"):
+    with pytest.raises(PigCatcherError, match="10张"):
         await use(w, "tour-date")
-    assert await quantity(w, "tour-date") == 4
+    assert await quantity(w, "tour-date") == 1
+    assert (await w.db.fetch_one("SELECT tickets FROM tour_profiles"))[0] == 10
+    credits = await w.db.fetch_one(
+        "SELECT COUNT(*),SUM(delta) FROM tour_ticket_ledger WHERE reason='achievement-coupon'"
+    )
+    assert tuple(credits) == (8, 8)
 
 
 async def test_tour_selected_coupon_one_stage_only_and_photo_after_completion(tour_world):
@@ -192,7 +191,7 @@ async def test_battle_coupon_waits_for_acceptance_and_keeps_initial_weights(batt
     assert all(f.weight == "5" for f in result.view.fighters)
 
 
-async def test_training_discount_materials_and_repeated_confirm(battle_world):
+async def test_training_discount_without_materials_and_repeated_confirm(battle_world):
     w = battle_world
     await w.fund()
     await grant(w, "training-rebate")
@@ -208,9 +207,4 @@ async def test_training_discount_materials_and_repeated_confirm(battle_world):
         0
     ] == coin_before
     rows = await w.db.fetch_all("SELECT delta_units FROM material_ledger WHERE source_kind='battle-spend'")
-    assert sorted(r[0] for r in rows) == [
-        -60 * MATERIAL_SCALE,
-        -20 * MATERIAL_SCALE,
-        -20 * MATERIAL_SCALE,
-        -20 * MATERIAL_SCALE,
-    ]
+    assert not rows

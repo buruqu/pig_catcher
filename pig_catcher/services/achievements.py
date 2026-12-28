@@ -18,8 +18,14 @@ from typing import Any
 from uuid import uuid4
 
 from ..domain.achievements import (
+    ACHIEVEMENT_BY_ID,
     ACHIEVEMENT_DEFINITIONS,
+    ALICE_ACHIEVEMENT,
+    CLOCK_ACHIEVEMENT,
     LEGACY_ACHIEVEMENT_DEFINITIONS,
+    MIRROR_ACHIEVEMENT_DEFINITIONS,
+    OUTFIT_ACHIEVEMENTS,
+    SP_ACHIEVEMENT_DEFINITIONS,
     TIER_LABELS,
     UNLOCK_SUMMARY_LIMIT,
     AchievementConditionKind,
@@ -29,13 +35,16 @@ from ..domain.achievements import (
     AchievementUnlock,
 )
 from ..domain.activity_achievements import ACTIVITY_REWARDS, LEGACY_REGULAR_IDS
-from ..domain.dispatch import MATERIAL_SCALE, safe_display_name
+from ..domain.dispatch import safe_display_name
 from ..domain.errors import DomainValidationError
 from ..domain.gameplay import generate_pig_attributes, level_progress
 from ..domain.mid_autumn import EXCLUSIVE_MOONCAKE_IDS, mid_autumn_boost_active
+from ..domain.mirror_outfits import MIRROR_SETS, mirror_set_key
 from ..domain.models import CommandIdentity, CommandReceipt
 from ..domain.ports import Clock, SystemClock
 from ..domain.short_codes import new_short_code, normalize_short_code
+from ..domain.sp_bands import SP_BANDS
+from ..domain.theme import theme_mode
 from ..domain.weekly_competitions import WEEKLY_REWARD_NAMES
 from ..infrastructure.database import DatabaseSession, PigCatcherDatabase
 from ..infrastructure.repositories import (
@@ -43,6 +52,7 @@ from ..infrastructure.repositories import (
     EconomyRepository,
     FrameworkRepository,
     GameplayRepository,
+    ReceiptRepository,
 )
 from ..version import RULESET_VERSION
 
@@ -119,6 +129,16 @@ _REWARD_NAMES: Mapping[str, str] = {
     "all-minis": "掌上万猪",
     "badge-showcase-3": "三格徽章展示架",
     **WEEKLY_REWARD_NAMES,
+    **{
+        f"{kind}-mirror-{key}": getattr(spec, kind)
+        for key, spec in MIRROR_SETS.items()
+        for kind in ("title", "badge", "frame")
+    },
+    **{
+        f"{kind}-sp-{band}": getattr(spec, kind)
+        for band, spec in SP_BANDS.items()
+        for kind in ("title", "badge", "frame")
+    },
     **{key: value["name"] for key, value in ACTIVITY_REWARDS.items()},
 }
 
@@ -139,6 +159,34 @@ def _safe_mapping(raw: str) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+_OUTFIT_BY_NAME = {item.name: item for item in OUTFIT_ACHIEVEMENTS}
+_OUTFIT_IDS = frozenset(item.achievement_id for item in OUTFIT_ACHIEVEMENTS)
+_EQUIPMENT_TYPES = {"title", "badge", "frame"}
+_ACTION_BY_METRIC = {
+    "total_catches": "/抓猪",
+    "five_star_pigs": "/抓猪",
+    "six_star_pigs": "/抓猪",
+    "pig_catalog_count": "/猪猪图鉴 品质=未收集",
+    "food_catalog_count": "/美食图鉴 品质=未收集",
+    "foods_eaten": "/吃菜",
+    "favorite_assets": "/收藏 猪猪 猪名",
+    "showcase_set": "/设置展示 猪猪 猪名",
+    "gift_partners": "/猪猪赠送 猪名 @成员",
+    "trade_partners": "/猪猪交易 猪名 @成员 猪币",
+    "player_level": "/抓猪",
+    "ordinary_coins_earned": "/售卖猪猪 猪名",
+    "battle.own_upgrade_one": "/战斗猪 强化",
+}
+_ACTION_BY_CATEGORY = {
+    "料理品鉴": "/做菜",
+    "巨物纪录": "/抓猪",
+    "联动印章": "/猪猪图鉴 品质=未收集",
+    "远行手账": "/猪猪派遣 路线",
+    "巡演纪念": "/猪猪巡演 自动",
+    "比划档案": "/比划比划 自动 @成员",
+}
+
+
 @dataclass(frozen=True, slots=True)
 class AchievementEntry:
     achievement_id: str
@@ -156,6 +204,39 @@ class AchievementEntry:
     rewards: tuple[AchievementReward, ...]
     unlocked_at: str = ""
 
+    @property
+    def wearable(self) -> bool:
+        return self.unlocked and any(reward.reward_type in _EQUIPMENT_TYPES for reward in self.rewards)
+
+    @property
+    def next_step(self) -> str:
+        if self.hidden and not self.unlocked:
+            return ""
+        if self.wearable:
+            return f"/佩戴成就 {self.name}"
+        if self.unlocked:
+            return "/猪猪成就 装扮"
+        if self.achievement_id in _OUTFIT_IDS:
+            return self.hint
+        definition = ACHIEVEMENT_BY_ID.get(self.achievement_id)
+        metric = definition.condition.metric if definition else ""
+        return _ACTION_BY_METRIC.get(metric) or _ACTION_BY_CATEGORY.get(self.category, "")
+
+
+def _guide_entries(entries: Sequence[AchievementEntry]) -> list[AchievementEntry]:
+    """Recommend the nearest actionable public goal in each of at most five categories."""
+    candidates = [
+        item for item in entries
+        if not item.unlocked and not item.hidden and item.achievement_id not in _OUTFIT_IDS and item.next_step
+    ]
+    candidates.sort(key=lambda item: (
+        -item.progress / item.target, item.achievement_id != "catch-total-1", item.target - item.progress, item.points
+    ))
+    by_category = {}
+    for item in candidates:
+        by_category.setdefault(item.category, item)
+    return list(by_category.values())[:5]
+
 
 @dataclass(frozen=True, slots=True)
 class AchievementOverview:
@@ -171,6 +252,11 @@ class AchievementOverview:
     recent: tuple[AchievementEntry, ...]
     badge_ids: tuple[str, ...] = ()
     badge_capacity: int = 1
+    sp_unlocked_count: int = 0
+    sp_total_count: int = len(SP_ACHIEVEMENT_DEFINITIONS)
+    theme_mode: str = "stage"
+    mirror_unlocked_count: int = 0
+    mirror_total_count: int = len(MIRROR_ACHIEVEMENT_DEFINITIONS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +309,182 @@ class AchievementCosmetics:
     badge_name: str = ""
     badge_ids: tuple[str, ...] = ()
     badge_capacity: int = 1
+    theme_mode: str = "stage"
+
+
+async def _sync_definition(
+    repository: AchievementRepository, session: DatabaseSession, definition: AchievementDefinition, now: str
+) -> str:
+    condition = {
+        "kind": definition.condition.kind.value,
+        "metric": definition.condition.metric,
+        "target": definition.condition.target,
+        "parameters": dict(definition.condition.parameters),
+    }
+    rewards = [
+        {"type": reward.reward_type, "id": reward.reward_id, "quantity": reward.quantity}
+        for reward in definition.rewards
+    ]
+    rewards_json = _json(rewards)
+    await repository.sync_definition(
+        session,
+        achievement_id=definition.achievement_id,
+        definition_version=definition.definition_version,
+        name=definition.name,
+        category=definition.category,
+        tier=definition.tier.value,
+        hidden=definition.hidden,
+        points=definition.points,
+        description=definition.description,
+        hint=definition.hint,
+        condition_json=_json(condition),
+        rewards_json=rewards_json,
+        now=now,
+    )
+    return rewards_json
+
+
+async def grant_sp_achievement(session: DatabaseSession, *, receipt: CommandReceipt, band: str) -> bool:
+    """在获得 SP 的原事务内发放成就和对应套装。"""
+    if band not in SP_BANDS or not receipt.player_id:
+        raise DomainValidationError("无法确认 SP 乐队或获奖玩家。")
+    is_admin = receipt.command_name == "pig-catcher.admin-grant-sp"
+    if is_admin:
+        # 管理员是回执的操作人。成就只能归到已核对过回执、审计与实例的首获玩家。
+        source = await session.fetch_one(
+            """SELECT g.player_id FROM sp_admin_grants g JOIN command_receipts c ON c.receipt_id=g.receipt_id
+               WHERE g.receipt_id=? AND c.player_id=? AND g.scope_id=? AND g.band=? AND g.is_first=1
+                 AND c.command_name='pig-catcher.admin-grant-sp' AND c.result_type='admin-sp-grant'""",
+            (receipt.receipt_id, receipt.player_id, receipt.scope_id, band),
+        )
+    else:
+        source = await session.fetch_one(
+            """SELECT c.player_id FROM command_receipts c
+               JOIN sp_band_unlocks u ON u.scope_id=c.scope_id AND u.player_id=c.player_id
+               WHERE c.receipt_id=? AND c.player_id=? AND c.scope_id=? AND u.band=?
+                 AND c.command_name='pig-catcher.catch' AND c.result_type='pig'
+                 AND json_extract(c.result_json, '$.sp_draw.won')=1
+                 AND json_extract(c.result_json, '$.sp_draw.band')=u.band""",
+            (receipt.receipt_id, receipt.player_id, receipt.scope_id, band),
+        )
+    if not source:
+        raise DomainValidationError("无法确认本群 SP 获得记录。")
+    return await _grant_outfit(
+        session, receipt=receipt, player_id=str(source["player_id"]), definition=ACHIEVEMENT_BY_ID[f"sp-{band}"],
+        event_key=f"sp-admin:{receipt.receipt_id}:{band}" if is_admin else f"sp:{receipt.receipt_id}",
+        event_type="admin-sp-grant" if is_admin else "sp-encounter", payload={"band": band},
+        notification_status="summary" if is_admin else "pending",
+    )
+
+
+async def grant_admin_alice_achievement(session: DatabaseSession, *, receipt: CommandReceipt) -> bool:
+    """核实本次猪管发猪和随赠美食，装扮只归实际获赠者。"""
+    source = await session.fetch_one(
+        """SELECT g.player_id,g.pig_instance_id FROM admin_mirror_grants g
+           JOIN admin_collectible_food_grants f USING(scope_id,player_id,pig_instance_id,receipt_id)
+           JOIN command_receipts c USING(receipt_id)
+           WHERE g.receipt_id=? AND g.scope_id=? AND c.player_id=? AND g.is_first=1
+             AND g.mirror_key='alice' AND f.template_id='food-mirror-alice'
+             AND c.command_name='pig-catcher.admin-grant-mirror' AND c.result_type='admin-mirror-grant'""",
+        (receipt.receipt_id, receipt.scope_id, receipt.player_id),
+    )
+    if not source:
+        raise DomainValidationError("无法确认本群爱丽丝猪的发放和赠品记录。")
+    return await _grant_outfit(
+        session, receipt=receipt, player_id=str(source["player_id"]), definition=ALICE_ACHIEVEMENT,
+        event_key=f"mirror-admin:{receipt.receipt_id}", event_type="admin-mirror-grant",
+        payload={"pig_instance_id": source["pig_instance_id"]}, notification_status="summary",
+    )
+
+
+async def grant_alice_achievement(session: DatabaseSession, *, receipt: CommandReceipt) -> bool:
+    """以抓猪原回执与赠品账本的同群、同人、同实例匹配为准，不按当前持有者补发。"""
+    source = await session.fetch_one(
+        """SELECT g.player_id FROM alice_dessert_grants g
+           JOIN command_receipts c ON c.scope_id=g.scope_id AND c.player_id=g.player_id
+             AND c.result_object_id=g.pig_instance_id
+           WHERE c.receipt_id=? AND c.scope_id=? AND c.player_id=? AND c.result_object_id=?
+             AND c.command_name='pig-catcher.catch' AND c.result_type='pig'""",
+        (receipt.receipt_id, receipt.scope_id, receipt.player_id, receipt.result_object_id),
+    )
+    if not source:
+        raise DomainValidationError("无法确认本群爱丽丝猪的抓取和赠品记录。")
+    return await _grant_outfit(
+        session, receipt=receipt, player_id=str(source["player_id"]), definition=ALICE_ACHIEVEMENT,
+        event_key=f"mirror-alice:{receipt.receipt_id}", event_type="mirror-alice",
+        payload={"pig_instance_id": receipt.result_object_id}, notification_status="pending",
+    )
+
+
+async def grant_clock_achievement(session: DatabaseSession, *, receipt: CommandReceipt | None) -> bool:
+    """新回执即时解锁。初始化时仅补历史首获者，不弹通知、发猪、改装扮。"""
+    sources = await AchievementRepository().clock_outfit_sources(
+        session, receipt_id=receipt.receipt_id if receipt else None,
+    )
+    if receipt and len(sources) != 1:
+        raise DomainValidationError("无法确认本群报时猪的获得记录。")
+    rewarded: set[str] = set()
+    receipts = ReceiptRepository()
+    for source in sources:
+        player_id = source["player_id"]
+        if player_id in rewarded:
+            continue
+        original = await receipts.get_by_key(session, source["idempotency_key"])
+        if not original or (receipt and (receipt.scope_id, receipt.player_id, receipt.idempotency_key) != (
+            original.scope_id, original.player_id, original.idempotency_key
+        )):
+            raise DomainValidationError("报时猪回执与获得记录不符。")
+        admin = original.command_name == "pig-catcher.admin-grant-mirror"
+        event_type = ("admin-mirror-grant" if admin else "mirror-clock") if receipt else "mirror-clock-backfill"
+        if await _grant_outfit(
+            session, receipt=original, player_id=player_id, definition=CLOCK_ACHIEVEMENT,
+            event_key=f"mirror-clock:{original.receipt_id}", event_type=event_type,
+            payload={"pig_instance_id": source["pig_instance_id"]},
+            notification_status="pending" if receipt and not admin else "summary",
+        ):
+            rewarded.add(player_id)
+    return bool(rewarded)
+
+
+async def _grant_outfit(
+    session: DatabaseSession, *, receipt: CommandReceipt, player_id: str, definition: AchievementDefinition,
+    event_key: str, event_type: str, payload: dict[str, str], notification_status: str,
+) -> bool:
+    """套装在原事务内仅发放一次，不改变玩家已佩戴的部位。"""
+    if await session.fetch_one(
+        "SELECT 1 FROM achievement_unlocks WHERE player_id=? AND achievement_id=?",
+        (player_id, definition.achievement_id),
+    ):
+        return False
+    repository = AchievementRepository()
+    now = receipt.created_at
+    event_id = str(uuid4())
+    if not await repository.insert_event(
+        session, event_id=event_id, receipt_id=event_key, player_id=player_id,
+        scope_id=receipt.scope_id, event_type=event_type,
+        payload_json=_json(payload), now=now,
+    ):
+        return False
+    rewards_json = await _sync_definition(repository, session, definition, now)
+    await repository.ensure_profile(session, player_id=player_id, now=now)
+    if not await repository.insert_unlock(
+        session, unlock_id=str(uuid4()), player_id=player_id, scope_id=receipt.scope_id,
+        achievement_id=definition.achievement_id, definition_version=definition.definition_version,
+        source_event_id=event_id, source_receipt_id=receipt.receipt_id, points_awarded=definition.points,
+        rewards_json=rewards_json, notification_status=notification_status, now=now,
+    ):
+        raise DomainValidationError(f"{definition.category}成就未能保存，本次获得已撤销。")
+    await repository.upsert_progress(
+        session, player_id=player_id, achievement_id=definition.achievement_id,
+        definition_version=definition.definition_version, progress_value=1, state_json=_json({"target": 1}),
+        unlocked_at=now, now=now,
+    )
+    for reward in definition.rewards:
+        await repository.grant_reward(
+            session, player_id=player_id, reward_type=reward.reward_type, reward_id=reward.reward_id,
+            quantity=reward.quantity, now=now,
+        )
+    return True
 
 
 class AchievementService:
@@ -248,35 +510,12 @@ class AchievementService:
         now = _now_text(self.clock)
         async with self.database.transaction() as session:
             await self._sync_definitions(session, now=now)
+            await grant_clock_achievement(session, receipt=None)
         self._definitions_ready = True
 
     async def _sync_definitions(self, session: DatabaseSession, *, now: str) -> None:
         for definition in ACHIEVEMENT_DEFINITIONS:
-            condition = {
-                "kind": definition.condition.kind.value,
-                "metric": definition.condition.metric,
-                "target": definition.condition.target,
-                "parameters": dict(definition.condition.parameters),
-            }
-            rewards = [
-                {"type": reward.reward_type, "id": reward.reward_id, "quantity": reward.quantity}
-                for reward in definition.rewards
-            ]
-            await self.repository.sync_definition(
-                session,
-                achievement_id=definition.achievement_id,
-                definition_version=definition.definition_version,
-                name=definition.name,
-                category=definition.category,
-                tier=definition.tier.value,
-                hidden=definition.hidden,
-                points=definition.points,
-                description=definition.description,
-                hint=definition.hint,
-                condition_json=_json(condition),
-                rewards_json=_json(rewards),
-                now=now,
-            )
+            await _sync_definition(self.repository, session, definition, now)
 
     async def process_receipt(self, receipt: CommandReceipt) -> tuple[AchievementUnlock, ...]:
         business = await self._process_business_receipt(receipt)
@@ -287,6 +526,31 @@ class AchievementService:
         from .activity_achievements import ActivityAchievements
 
         return await ActivityAchievements(self).process_scope(scope_id, receipt_id, _now_text(self.clock))
+
+    async def resume_dispatch_backlog(self, logger) -> None:
+        """重载时按群继续派遣 v2 阻塞的队列，仍由原事务按提交顺序结算。"""
+        rows = await self.database.fetch_all(
+            """SELECT q.scope_id, MIN(q.sequence) AS first_id FROM achievement_activity_queue q
+               JOIN activity_facts f USING(fact_key)
+               WHERE q.processed_at IS NULL AND q.historical=0
+                 AND f.source_type='dispatch' AND f.definition_version=2
+               GROUP BY q.scope_id ORDER BY first_id"""
+        )
+        for row in rows:
+            scope_id = row["scope_id"]
+            try:
+                # 常规消费遇到耗时较长的批次会主动让出。每群限四轮，余下仍可由指令续办。
+                for _ in range(4):
+                    await self.process_activity_facts(
+                        scope_id=scope_id, receipt_id=f"activity-resume:{row['first_id']}"
+                    )
+                    if not await self.database.fetch_one(
+                        "SELECT 1 FROM achievement_activity_queue WHERE scope_id=? AND processed_at IS NULL LIMIT 1",
+                        (scope_id,),
+                    ):
+                        break
+            except Exception:
+                logger.exception("派遣成就续办失败，未完成的事件保留到下次处理")
 
     async def notification_players(self, *, scope_id: str, receipt_id: str) -> tuple[str, ...]:
         async with self.database.transaction(immediate=False) as session:
@@ -711,7 +975,12 @@ class AchievementService:
                 deltas["weight_record_breaks"] = 1
             streak_six = rarity == 6
             flags["catch_is_six"] = streak_six
-            summaries = " ".join(str(value) for value in payload.get("effect_summaries", []) if value)
+            # 复制说明内含收件人的昵称，不能作为食用效果的证据。
+            summaries = " ".join(
+                str(value)
+                for value in payload.get("effect_summaries", [])
+                if value and not str(value).startswith("流形水镜冻：为")
+            )
             if "珍猪奶茶" in effect_source_names or "珍猪奶茶" in summaries:
                 flags["pearl_effect_used"] = True
                 additions["pearl_copy_results"] = {"1" if payload.get("duplication_triggered") else "0"}
@@ -972,20 +1241,8 @@ class AchievementService:
                 )
                 if balance is None:
                     raise RuntimeError("成就猪币奖励无法写入玩家余额。")
-            elif reward.reward_type == "material":
-                from ..infrastructure.repositories.materials import MaterialRepository
-
-                await MaterialRepository().change(
-                    session,
-                    player_id=player_id,
-                    scope_id=scope_id,
-                    material_id=ACTIVITY_REWARDS[reward.reward_id]["material_id"],
-                    delta_units=reward.quantity * MATERIAL_SCALE,
-                    source_kind="achievement-reward",
-                    source_id=source_key,
-                    entry_key=f"{source_key}:{player_id}:{reward.reward_id}",
-                    now=now,
-                )
+            elif ACTIVITY_REWARDS.get(reward.reward_id, {}).get("retired"):
+                raise RuntimeError("成就定义仍引用已停用的奖励，结算已回滚。")
             else:
                 await self.repository.grant_reward(
                     session,
@@ -1155,8 +1412,8 @@ class AchievementService:
         return AchievementOverview(
             str(profile["display_name"]),
             points,
-            int(profile["unlocked_count"]),
-            len(ACHIEVEMENT_DEFINITIONS),
+            sum(entry.unlocked for entry in entries if entry.achievement_id not in _OUTFIT_IDS),
+            len(ACHIEVEMENT_DEFINITIONS) - len(_OUTFIT_IDS),
             _REWARD_NAMES.get(
                 str(profile["equipped_title_id"]),
                 str(profile["equipped_title_id"]),
@@ -1178,33 +1435,52 @@ class AchievementService:
             recent,
             cosmetics.badge_ids,
             cosmetics.badge_capacity,
+            sp_unlocked_count=sum(entry.unlocked for entry in entries if entry.category == "SP乐队"),
+            mirror_unlocked_count=sum(entry.unlocked for entry in entries if entry.category == "奇镜"),
+            theme_mode=cosmetics.theme_mode,
         )
 
     async def page(self, identity: CommandIdentity, *, category: str | None, page: int) -> AchievementPage:
         await self._ensure_identity_profile(identity)
         normalized = str(category or "").strip() or None
-        valid_categories = {item.category for item in ACHIEVEMENT_DEFINITIONS}
+        if normalized and normalized.casefold() in {"sp", "sp乐队"}:
+            normalized = "SP乐队"
+        virtual = {"指引", "装扮"}
+        valid_categories = {item.category for item in ACHIEVEMENT_DEFINITIONS} | virtual
         if normalized is not None and normalized not in valid_categories:
             raise DomainValidationError("成就分类不存在，可用分类：" + "、".join(sorted(valid_categories)))
         async with self.database.transaction(immediate=False) as session:
             profile = await self.repository.profile_row(session, player_id=identity.player_id)
             rows = await self.repository.list_achievement_rows(
-                session, player_id=identity.player_id, category=normalized
+                session, player_id=identity.player_id, category=None if normalized in virtual else normalized
             )
-        total = len(rows)
+        entries = [self._entry_from_row(row) for row in rows] if normalized in virtual else []
+        if normalized == "装扮":
+            entries = sorted(
+                (item for item in entries if item.wearable), key=lambda item: item.unlocked_at, reverse=True
+            )
+        elif normalized == "指引":
+            entries = _guide_entries(entries)
+        total = len(entries) if normalized in virtual else len(rows)
         page_count = max(1, math.ceil(total / 10))
         selected_page = max(1, min(int(page), page_count))
-        sliced = rows[(selected_page - 1) * 10 : selected_page * 10]
+        window = slice((selected_page - 1) * 10, selected_page * 10)
+        if normalized not in virtual:
+            entries = [self._entry_from_row(row) for row in rows[window]]
+        else:
+            entries = entries[window]
         return AchievementPage(
             str(profile["display_name"] if profile else identity.display_name),
             normalized or "全部",
             selected_page,
             page_count,
             total,
-            tuple(self._entry_from_row(row) for row in sliced),
+            tuple(entries),
         )
 
     async def detail(self, identity: CommandIdentity, name: str) -> AchievementEntry:
+        if key := mirror_set_key(name):
+            name = MIRROR_SETS[key].achievement
         await self._ensure_identity_profile(identity)
         async with self.database.transaction(immediate=False) as session:
             rows = await self.repository.list_achievement_rows(session, player_id=identity.player_id, category=None)
@@ -1244,7 +1520,41 @@ class AchievementService:
             raise DomainValidationError("称号奖励尚未进入库存。")
         return title
 
+    @staticmethod
+    def is_sp_outfit(name: str) -> bool:
+        return any(item.name == name.strip() for item in SP_ACHIEVEMENT_DEFINITIONS)
+
+    @staticmethod
+    def is_alice_outfit(name: str) -> bool:
+        return mirror_set_key(name) == "alice"
+
+    @staticmethod
+    def is_mirror_outfit(name: str) -> bool:
+        return mirror_set_key(name) is not None
+
     async def equip_cosmetics_by_achievement(self, identity: CommandIdentity, name: str) -> tuple[str, ...]:
+        # 抓获套装在源事务中发放，佩戴不触发历史成就补录或额外点数门槛。
+        key = mirror_set_key(name)
+        definition = _OUTFIT_BY_NAME.get(MIRROR_SETS[key].achievement if key else name.strip())
+        if definition:
+            async with self.database.transaction() as session:
+                owned = await session.fetch_one(
+                    "SELECT 1 FROM achievement_unlocks WHERE player_id=? AND scope_id=? AND achievement_id=?",
+                    (identity.player_id, identity.scope.value, definition.achievement_id),
+                )
+                if not owned:
+                    if key:
+                        raise DomainValidationError(
+                            f"本群尚未解锁这套装扮，请用 /猪猪百科 {MIRROR_SETS[key].pig} 查看获取条件。"
+                        )
+                    raise DomainValidationError("本群尚未解锁这套装扮，请用 /猪猪图鉴 SP 查看巡演机会。")
+                rewards = {item.reward_type: item.reward_id for item in definition.rewards}
+                if not await self.repository.update_equipped_cosmetics(
+                    session, player_id=identity.player_id, title_id=rewards["title"], frame_id=rewards["frame"],
+                    showcase_achievement_id=definition.achievement_id, now=_now_text(self.clock),
+                ):
+                    raise DomainValidationError("成就外观奖励尚未进入库存。")
+            return tuple(_REWARD_NAMES[item.reward_id] for item in definition.rewards)
         entry = await self.detail(identity, name)
         if not entry.unlocked:
             raise DomainValidationError("这个成就尚未解锁，不能佩戴其外观。")
@@ -1610,6 +1920,7 @@ class AchievementService:
             _REWARD_NAMES.get(badge_ids[0], badge_ids[0]),
             badge_ids,
             capacity,
+            theme_mode(profile.get("theme_mode") if profile else None),
         )
 
     async def ranking(self, identity: CommandIdentity, *, page: int) -> AchievementRanking:
@@ -1651,6 +1962,11 @@ class AchievementService:
                 scope_id=identity.scope.value,
                 now=now,
             )
+            from .activity_achievements import ActivityAchievements
+
+            await ActivityAchievements(self).upgrade_player_state(
+                session, identity.player_id, identity.scope.value, now
+            )
         await self.process_activity_facts(
             scope_id=identity.scope.value, receipt_id=f"activity-query:{identity.message_id}"
         )
@@ -1668,6 +1984,9 @@ class AchievementService:
         )
         name = str(row["name"]) if unlocked or not hidden else "？？？"
         description = str(row["description"]) if unlocked or not hidden else str(row["hint"])
+        if row["achievement_id"] == ALICE_ACHIEVEMENT.achievement_id:
+            # 旧快照只写了自然首获；展示补上猪管发放条件，历史解锁和奖励快照保持原样。
+            description = ALICE_ACHIEVEMENT.description
         return AchievementEntry(
             str(row["achievement_id"]),
             name,
@@ -1698,6 +2017,16 @@ def reward_label(reward: AchievementReward) -> str:
         "material": "材料",
     }
     display_name = _REWARD_NAMES.get(reward.reward_id, reward.reward_id)
+    if reward.reward_id.startswith("frame-mirror-") and (
+        spec := MIRROR_SETS.get(reward.reward_id.removeprefix("frame-mirror-"))
+    ):
+        return f"边框·{display_name}（含主题背景「{spec.theme}」）"
+    if reward.reward_id.startswith("badge-mirror-"):
+        return f"铭牌·{display_name}"
+    if reward.reward_id.startswith("frame-sp-"):
+        return f"边框·{display_name}（含主题背景）"
+    if reward.reward_id.startswith("badge-sp-"):
+        return f"名牌·{display_name}"
     if reward.reward_type == "coin":
         return f"{display_name} ×{reward.quantity}"
     return f"{labels.get(reward.reward_type, reward.reward_type)}·{display_name} ×{reward.quantity}"
@@ -1708,6 +2037,8 @@ def format_achievement_unlocks(unlocks: tuple[AchievementUnlock, ...]) -> str:
     for unlock in unlocks[:UNLOCK_SUMMARY_LIMIT]:
         rewards = "、".join(reward_label(item) for item in unlock.rewards) or "成就点"
         lines.append(f"{TIER_LABELS[unlock.tier]} · {unlock.name}（+{unlock.points} 点）\n奖励：{rewards}")
+        if any(item.reward_type in _EQUIPMENT_TYPES for item in unlock.rewards):
+            lines.append(f"/佩戴成就 {unlock.name}")
     if len(unlocks) > UNLOCK_SUMMARY_LIMIT:
         lines.append(f"另有{len(unlocks) - UNLOCK_SUMMARY_LIMIT}项已达成，全部奖励已到账；/猪猪成就 分页查看。")
     return "\n".join(lines)
@@ -1724,5 +2055,8 @@ __all__ = [
     "AchievementRankingEntry",
     "AchievementService",
     "format_achievement_unlocks",
+    "grant_alice_achievement",
+    "grant_clock_achievement",
+    "grant_sp_achievement",
     "reward_label",
 ]

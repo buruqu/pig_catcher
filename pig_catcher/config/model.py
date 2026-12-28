@@ -121,6 +121,10 @@ class FeaturesSection(PluginConfigBase):
     __ui_icon__ = "sliders-horizontal"
     __ui_order__ = 10
 
+    band_birthdays_enabled: bool = Field(
+        default=False, description="北京时间零点向已启用的白名单群发放乐队生日礼物和贺图",
+        json_schema_extra=_ui("乐队生日祭", "全群玩家获赠寿星猪和藏品蛋糕，生日当天新玩家也能收到"),
+    )
     red_packets_enabled: bool = Field(
         default=True, description="是否允许普通玩家发送、抢领和查看猪币红包",
         json_schema_extra=_ui("猪币红包", "普通红包扣发起者猪币；猪管可独立发放系统福利红包"),
@@ -139,7 +143,7 @@ class FeaturesSection(PluginConfigBase):
     profile_enabled: bool = Field(
         default=True,
         description="是否允许查看个人抓猪档案",
-        json_schema_extra=_ui("允许抓猪档案", "对应 /抓猪档案，展示经验、猪币、次数与收藏进度"),
+        json_schema_extra=_ui("允许抓猪档案", "/抓猪状态、/抓猪额度、/抓猪档案 可查看次数、刷新时间和收藏进度"),
     )
     achievements_enabled: bool = Field(
         default=True,
@@ -164,7 +168,7 @@ class FeaturesSection(PluginConfigBase):
     )
     dispatch_enabled: bool = Field(
         default=True,
-        description="是否启用猪猪派遣、材料背包、奇遇与游记",
+        description="是否启用猪猪派遣、派遣背包、奇遇与游记",
         json_schema_extra=_ui(
             "启用猪猪派遣",
             "对应 /猪猪派遣、/派遣背包、/派遣游记、/派遣奇遇；关闭后已出发队伍仍会到期安全结算",
@@ -186,7 +190,7 @@ class FeaturesSection(PluginConfigBase):
     catalog_enabled: bool = Field(
         default=True,
         description="是否允许查看猪猪图鉴",
-        json_schema_extra=_ui("允许猪猪图鉴", "对应 /猪猪图鉴；未发现群专属素材不会泄露"),
+        json_schema_extra=_ui("允许猪猪图鉴", "控制 /猪猪图鉴 和 /猪猪百科，未发现的群专属猪隐藏名称和原图"),
     )
     records_enabled: bool = Field(
         default=True,

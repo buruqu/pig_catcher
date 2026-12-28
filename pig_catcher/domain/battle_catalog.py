@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .daniya_catalog import build_forms as build_daniya_forms
 from .errors import PigCatcherError
 from .firefly_catalog import build_moves as build_firefly_moves
+from .luoli_catalog_v25 import build_moves as build_luoli_moves_v25
+from .march_catalog import MARCH_PIG_TEMPLATE_IDS
+from .march_catalog import build_moves as build_march_moves
 from .mirror_battle_catalog import luoli_moves, miumiu_moves
+from .mirror_battle_v20_catalog import luoli_moves as luoli_moves_v20
 from .miumiu_catalog import build_moves
+from .miumiu_catalog_v23 import build_moves as build_miumiu_moves_v23
 from .special_content import GOJO_PIG_TEMPLATE_ID, SUKUNA_PIG_TEMPLATE_ID
 from .xixi_battle_catalog import XIXI_FORM_CELESTIAL, XIXI_FORM_EMPEROR, XIXI_PIG_TEMPLATE_IDS
 from .xixi_battle_catalog import build_moves as build_xixi_moves
+from .xixi_battle_catalog import build_moves_v20 as build_xixi_moves_v20
 
 # 对战规则版本与活动成就事实版本分离：新版对战会改变随机命名空间，
 # 但新增字段仍是 activity_progress v1 可以向后兼容读取的事实载荷。
-BATTLE_RULE_VERSION = 19
+BATTLE_RULE_VERSION = 29
 BATTLE_FACT_VERSION = 1
 DAILY_BATTLE_ROLE_LIMIT = 2
 BATTLE_VERSION = BATTLE_RULE_VERSION
@@ -51,13 +57,7 @@ LEGACY_LOOT_WEIGHTS = (5, 10, 10, 25, 30, 20)
 LOOT_WEIGHTS = (5, 10, 10, 30, 30, 15)
 LEGACY_LOOT_ATTEMPTS = 5
 LOOT_ATTEMPTS = 3
-UPGRADE_COSTS = (
-    {"ore": 60, "parts": 20, "fiber": 20, "supplies": 20, "coins": 300},
-    {"ore": 150, "parts": 50, "fiber": 50, "supplies": 50, "coins": 800},
-    {"ore": 300, "parts": 100, "fiber": 100, "supplies": 100, "coins": 2000},
-    {"ore": 540, "parts": 180, "fiber": 180, "supplies": 180, "coins": 4500},
-    {"ore": 900, "parts": 300, "fiber": 300, "supplies": 300, "coins": 9000},
-)
+UPGRADE_COSTS = tuple({"coins": price} for price in (300, 800, 2000, 4500, 9000))
 
 
 class BattleError(PigCatcherError):
@@ -178,6 +178,12 @@ JUEJUE_ACCELERATION_TIERS = (
     JuejueAccelerationTier(2, 75, 20, 2, 2),
     JuejueAccelerationTier(3, 50, 25, 3, 3),
 )
+JUEJUE_ACCELERATION_TIERS_V28 = (
+    JUEJUE_ACCELERATION_TIERS[0],
+    replace(JUEJUE_ACCELERATION_TIERS[1], gain=21),
+    replace(JUEJUE_ACCELERATION_TIERS[2], gain=26),
+)
+JUEJUE_ZERO_GAIN_V28 = 41
 JUEJUE_DELAY_TIERS = (
     JuejueDelayTier(1, 100, 15, 5, 0, 0),
     JuejueDelayTier(2, 75, 15, 10, 1, 1),
@@ -297,6 +303,28 @@ JUEJUE_FORMS = (
     FighterForm(JUEJUE_FORM_TIME, "时之沙", JUEJUE_TIME_MOVES),
     FighterForm(JUEJUE_FORM_VIRTUAL, "虚拟声", JUEJUE_VIRTUAL_MOVES),
 )
+
+
+def juejue_realization_gain(prior_stacks: int, version: int = BATTLE_RULE_VERSION) -> int:
+    if version >= 28 and prior_stacks:
+        return 18 + 5 * (prior_stacks - 1)
+    return 12 + 5 * prior_stacks
+
+
+def _juejue_move_v28(move: Move) -> Move:
+    # 只替换点数和说明。沿用旧盘顺序、抽取权重和功能标签。
+    if move.move_id == "make-real":
+        return replace(move, description="首次+12，第二次+18，之后每次再加5，层数持续整场。")
+    gain = {"sand-seal": 31, "sand-domain": 26, "chaos-domain": 21}.get(move.move_id)
+    if gain is None:
+        return move
+    return replace(move, gain=gain, description=move.description.replace(f"权重+{move.gain}", f"权重+{gain}", 1))
+
+
+_JUEJUE_FORMS_V28 = {
+    form.form_id: tuple(_juejue_move_v28(move) for move in form.moves) for form in JUEJUE_FORMS
+}
+_JUEJUE_MOVES_V28 = _JUEJUE_FORMS_V28[JUEJUE_FORM_TIME] + _JUEJUE_FORMS_V28[JUEJUE_FORM_VIRTUAL]
 
 DANIYA_STAGING_MOVES = (
     Move(
@@ -704,15 +732,27 @@ FIREFLY_FORMS = (
 
 
 MIUMIU_MOVES_V16 = build_moves(Move)
-MIUMIU_MOVES = miumiu_moves(Move)
-LUOLI_MOVES = luoli_moves(Move)
+MIUMIU_MOVES_V22 = miumiu_moves(Move)
+MIUMIU_MOVES = build_miumiu_moves_v23(Move)
+LUOLI_MOVES_V19 = luoli_moves(Move)
+LUOLI_MOVES_V24 = luoli_moves_v20(Move)
+LUOLI_MOVES = build_luoli_moves_v25(Move)
 LUOLI_PIG_TEMPLATE_IDS = tuple(value.replace("firefly-embrace", "luoli-c") for value in FIREFLY_PIG_TEMPLATE_IDS)
 MIUMIU_PIG_TEMPLATE_IDS = tuple(value.replace("firefly-embrace", "miumiu-flow") for value in FIREFLY_PIG_TEMPLATE_IDS)
 
 DANIYA_FORMS_V19 = build_daniya_forms(Move, FighterForm)
 DANIYA_MOVES_V19 = tuple(move for form in DANIYA_FORMS_V19 for move in form.moves)
+DANIYA_FORMS_V20 = build_daniya_forms(Move, FighterForm, version=20)
+DANIYA_MOVES_V20 = tuple(move for form in DANIYA_FORMS_V20 for move in form.moves)
+DANIYA_FORMS_V23 = build_daniya_forms(Move, FighterForm, version=23)
+DANIYA_MOVES_V23 = tuple(move for form in DANIYA_FORMS_V23 for move in form.moves)
 DANIYA_MOVES_V18 = DANIYA_STAGING_MOVES + DANIYA_DISILLUSION_MOVES + DANIYA_COMMON_MOVES
-XIXI_MOVES = build_xixi_moves(Move)
+XIXI_MOVES_V19 = build_xixi_moves(Move)
+XIXI_FORMS_V19 = (
+    FighterForm(XIXI_FORM_CELESTIAL, "西天帝", XIXI_MOVES_V19),
+    FighterForm(XIXI_FORM_EMPEROR, "西天帝·成帝", tuple(m for m in XIXI_MOVES_V19 if "xixi-equipment" not in m.tags)),
+)
+XIXI_MOVES = build_xixi_moves_v20(Move)
 XIXI_FORMS = (
     FighterForm(XIXI_FORM_CELESTIAL, "西天帝", XIXI_MOVES),
     FighterForm(XIXI_FORM_EMPEROR, "西天帝·成帝", tuple(m for m in XIXI_MOVES if "xixi-equipment" not in m.tags)),
@@ -777,9 +817,9 @@ FIGHTERS = (
         "daniya",
         DANIYA_PIG_TEMPLATE_IDS[0],
         "达妮娅猪",
-        DANIYA_MOVES_V19,
+        DANIYA_MOVES_V23,
         template_aliases=DANIYA_PIG_TEMPLATE_IDS[1:],
-        forms=DANIYA_FORMS_V19,
+        forms=DANIYA_FORMS_V23,
         initial_form_id=DANIYA_FORM_STAGING,
     ),
     FighterDefinition(
@@ -827,6 +867,11 @@ FIGHTERS += (
         initial_form_id=XIXI_FORM_CELESTIAL,
     ),
 )
+MARCH_MOVES = build_march_moves(Move)
+FIGHTERS += (FighterDefinition(
+    "march-seven", MARCH_PIG_TEMPLATE_IDS[0], "三月七猪", MARCH_MOVES,
+    template_aliases=MARCH_PIG_TEMPLATE_IDS[1:],
+),)
 FIGHTERS_BY_ID = {item.fighter_id: item for item in FIGHTERS}
 FIGHTERS_BY_TEMPLATE = {
     template_id: item for item in FIGHTERS for template_id in (item.template_id, *item.template_aliases)
@@ -838,16 +883,37 @@ LEGACY_MOVE_IDS = {
 }
 
 
-def fighter_moves(fighter_id: str, rule_version: int = BATTLE_RULE_VERSION) -> tuple[Move, ...]:
+def fighter_moves(fighter_id: str, rule_version: int = BATTLE_RULE_VERSION, *, level: int = 0) -> tuple[Move, ...]:
+    if rule_version >= 26 and fighter_id != "juejue":
+        if rule_version >= 27:
+            from .battle_v27 import moves_for
+        else:
+            from .battle_v26 import moves_for
+
+        if rule_version >= 29 and fighter_id == "daniya":
+            from . import daniya_v29
+
+            return daniya_v29.moves_for(None, level)
+        return moves_for(fighter_id, None, level)
+    if fighter_id == "march-seven" and rule_version < 24:
+        return ()
     moves = FIGHTERS_BY_ID[fighter_id].moves
     if fighter_id == "xixi" and rule_version < 19:
         return ()
     if fighter_id == "luoli" and rule_version < 17:
         return ()
+    if fighter_id == "luoli" and rule_version < 20:
+        return LUOLI_MOVES_V19
+    if fighter_id == "luoli" and rule_version < 25:
+        return LUOLI_MOVES_V24
+    if fighter_id == "xixi" and rule_version == 19:
+        return XIXI_MOVES_V19
     if fighter_id == "miumiu" and rule_version == 16:
         return MIUMIU_MOVES_V16
     if fighter_id == "miumiu" and rule_version < 16:
         return ()
+    if fighter_id == "miumiu" and rule_version < 23:
+        return MIUMIU_MOVES_V22
     if fighter_id in {"daniya", "asamu"} and rule_version < 5:
         return ()
     if fighter_id == "yilu" and rule_version < 7:
@@ -856,12 +922,19 @@ def fighter_moves(fighter_id: str, rule_version: int = BATTLE_RULE_VERSION) -> t
         return ()
     if fighter_id == "firefly" and rule_version < 18:
         return FIREFLY_MOVES_V17
-    if fighter_id == "juejue" and rule_version < 4:
-        return ()
+    if fighter_id == "juejue":
+        if rule_version < 4:
+            return ()
+        if rule_version >= 28:
+            return _JUEJUE_MOVES_V28
     if fighter_id == "daniya" and rule_version < 15:
         return DANIYA_STAGING_MOVES + DANIYA_DISILLUSION_MOVES + DANIYA_COMMON_MOVES_V14
     if fighter_id == "daniya" and rule_version < 19:
         return DANIYA_MOVES_V18
+    if fighter_id == "daniya" and rule_version == 19:
+        return DANIYA_MOVES_V19
+    if fighter_id == "daniya" and rule_version < 23:
+        return DANIYA_MOVES_V20
     if rule_version == 1:
         return tuple(move for move in moves if move.move_id in LEGACY_MOVE_IDS[fighter_id])
     return moves
@@ -871,7 +944,22 @@ def fighter_form_moves(
     fighter_id: str,
     form_id: str,
     rule_version: int = BATTLE_RULE_VERSION,
+    *,
+    level: int = 0,
 ) -> tuple[Move, ...]:
+    if rule_version >= 26 and fighter_id != "juejue":
+        if rule_version >= 27:
+            from .battle_v27 import moves_for
+        else:
+            from .battle_v26 import moves_for
+
+        if (fighter_id, form_id) not in FIGHTER_FORMS_BY_ID:
+            raise BattleError("未知战斗猪形态。")
+        if rule_version >= 29 and fighter_id == "daniya":
+            from . import daniya_v29
+
+            return daniya_v29.moves_for(form_id, level)
+        return moves_for(fighter_id, form_id, level)
     if fighter_id == "firefly" and form_id in {FIREFLY_FORM_FIREFLY, FIREFLY_FORM_SAM}:
         return fighter_moves(fighter_id, rule_version)
     if fighter_id == "daniya" and rule_version < 15:
@@ -884,7 +972,15 @@ def fighter_form_moves(
         return next(form.moves for form in DANIYA_FORMS if form.form_id == form_id)
     if fighter_id == "xixi" and rule_version < 19:
         raise BattleError("此规则版本没有西西战斗盘。")
+    if fighter_id == "daniya" and rule_version == 19:
+        return next(form.moves for form in DANIYA_FORMS_V19 if form.form_id == form_id)
+    if fighter_id == "daniya" and rule_version < 23:
+        return next(form.moves for form in DANIYA_FORMS_V20 if form.form_id == form_id)
+    if fighter_id == "xixi" and rule_version == 19:
+        return next(form.moves for form in XIXI_FORMS_V19 if form.form_id == form_id)
     try:
+        if fighter_id == "juejue" and rule_version >= 28:
+            return _JUEJUE_FORMS_V28[form_id]
         return FIGHTER_FORMS_BY_ID[(fighter_id, form_id)].moves
     except KeyError as exc:
         raise BattleError("未知战斗猪形态。") from exc
@@ -895,33 +991,14 @@ class BattleTool:
     tool_id: str
     name: str
     description: str
-    costs: tuple[tuple[str, int], ...]
 
 
-# 仅使用派遣共用材料制作；不加入永久概率、不改变固定转盘、不使用成就专属券。
 TOOLS = (
-    BattleTool(
-        "wristband",
-        "练习护腕",
-        "本场首次数值招式额外+2胜利权重，不参与贷款翻倍。",
-        (("ore", 4), ("fiber", 2), ("supplies", 2)),
-    ),
-    BattleTool(
-        "bandage",
-        "应急绷带",
-        "本场首次重伤数值招式免除该招-1；不治疗伤势或降低风险。",
-        (("fiber", 4), ("parts", 2), ("supplies", 3)),
-    ),
-    BattleTool("confetti", "入场彩纸", "入场时展示彩纸庆典，不改变战斗数值。", (("fiber", 2), ("supplies", 1))),
+    BattleTool("wristband", "练习护腕", "本场首次数值招式额外+2胜利权重，不参与贷款翻倍。"),
+    BattleTool("bandage", "应急绷带", "本场首次重伤数值招式免除该招-1；不治疗伤势或降低风险。"),
+    BattleTool("confetti", "入场彩纸", "入场时展示彩纸庆典，不改变战斗数值。"),
 )
 TOOLS_BY_ID = {item.tool_id: item for item in TOOLS}
-MATERIAL_IDS = {
-    "ore": "training-ore",
-    "parts": "machine-parts",
-    "fiber": "agility-fiber",
-    "supplies": "travel-supplies",
-    "coins": "coins",
-}
 
 
 def tool_id(value: str) -> str:

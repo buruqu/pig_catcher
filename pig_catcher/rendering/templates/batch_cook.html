@@ -44,16 +44,16 @@
         <div class="inventory-item__media">
           {% if media_data_urls.get(item.key) %}
           <img src="{{ media_data_urls[item.key] }}" alt="{{ item.display_name }}" style="object-fit: {{ item.image_fit }}">
-          {% elif item.is_animated and item.media_visible %}
-          <span>动态美食<br>详情查看</span>
           {% elif not item.media_visible %}
           <span>授权已撤回</span>
           {% else %}
-          <span>暂无预览</span>
+          <span>图片暂缺</span>
           {% endif %}
         </div>
-        <h2 style="font-size: {% if item.display_name|length > 45 %}12{% elif item.display_name|length > 28 %}15{% elif item.display_name|length > 18 %}18{% else %}21{% endif %}px">{{ item.display_name }}</h2>
-        <div class="inventory-item__code">{{ "★" * item.rarity }} · #{{ item.short_code }}</div>
+        <h2 style="font-size: {% if item.display_name|length > 45 %}12{% elif item.display_name|length > 28 %}15{% elif item.display_name|length > 18 %}18{% else %}24{% endif %}px">{{ item.display_name }}</h2>
+        <div class="inventory-item__code">
+          <span>{{ "★" * item.rarity }}</span><strong>#{{ item.short_code }}</strong>
+        </div>
         <div class="inventory-item__facts">
           <span>{{ item.portion_weight|physical_weight }}</span>
           <span>{{ item.fat_label }}</span>

@@ -62,6 +62,11 @@ def test_challenge_at_filters_leading_bot_for_both_adapters(field):
         assert parse_battle_request(
             arguments, section="challenge", target_user_id=target.user_id, target_name=target.display_name
         ).args == {"target_user_id": "MEMBER"}
+        temporary = f"自动 {arguments}"
+        target = extract_mention_target(kwargs, arguments=temporary)
+        assert parse_battle_request(
+            temporary, section="challenge", target_user_id=target.user_id, target_name=target.display_name
+        ).args == {"target_user_id": "MEMBER", "temporary": True}
 
 
 @pytest.mark.parametrize(

@@ -3,7 +3,7 @@
 BLACK_HOLE = "black-hole"
 
 
-def build_forms(Move, FighterForm):
+def build_forms(Move, FighterForm, *, version=19):
     descriptions = {
         ("staging", "curtain"): "自身胜率+20。",
         ("staging", "knock"): "自身胜率+30。",
@@ -60,6 +60,21 @@ def build_forms(Move, FighterForm):
             )
         descriptions[key] += "每获得新粒子永久敌减权：布景/幻灭每点0.521，黑洞每点0.823。"
 
+    if version >= 20:
+        for key, text in descriptions.items():
+            text = text.replace("52.1", "52")
+            text = text.replace("累计领域命中7次进入黑洞。", "")
+            text = text.replace("、拟态坍塌权重+0.08；25粒子立即进入黑洞。", "；粒子和领域命中次数不再强制进入黑洞。")
+            text = text.replace("、虚质崩坏权重+0.05；25粒子立即进入黑洞。", "；粒子和领域命中次数不再强制进入黑洞。")
+            if key[1] == "collapse":
+                text = text.replace("直接进入黑洞。", "彩蛋：抽中后进入黑洞；出现权重固定0.0001，不随出招成长。")
+            if key[0] != BLACK_HOLE:
+                text += "力竭抵消整场最多1次，消耗5点粒子；贷款不能绕过。胜利权重按整数结算。"
+            descriptions[key] = text
+    if version >= 23:
+        descriptions[("staging", "collapse")] = "自身胜率+20；累计1次回响招式资格，不直接进入黑洞。"
+        descriptions[("disillusion", "collapse")] = "敌方胜率-20；累计1次回响招式资格，不直接进入黑洞。"
+
     def move(form, suffix, name, *, gain=0, reduction=0, weight=10000, draws=0, loan=False, domain=False):
         tags = ("daniya-v19", f"daniya-v19-{form}", f"daniya-v19-{suffix}")
         if domain:
@@ -83,20 +98,22 @@ def build_forms(Move, FighterForm):
         move("staging", "knock", "久疏问候！", gain=300, weight=9000),
         move("staging", "flawless", "天衣无缝", gain=350, draws=2, weight=8000),
         move("staging", "lie", "未竟的谎言", draws=1, loan=True, weight=9000),
-        move("staging", "timer", "计时的溃灭", gain=521, weight=9000),
+        move("staging", "timer", "计时的溃灭", gain=520 if version >= 20 else 521, weight=9000),
         move("staging", "domain", "蚀域", gain=400, domain=True),
         move("staging", "world-work", "丸山大姐达妮娅·世界·上班", weight=5000),
-        move("staging", "collapse", "拟态坍塌", weight=1000),
+        move("staging", "collapse", "拟态坍塌", gain=200 if version >= 23 else 0,
+             weight=9000 if version >= 23 else 1 if version >= 20 else 1000),
     )
     disillusion = (
         move("disillusion", "curtain", "帷幕终景", reduction=200),
         move("disillusion", "knock", "轻叩门扉", reduction=300),
         move("disillusion", "flawless", "天衣无缝", reduction=350, weight=6000),
         move("disillusion", "lie", "未竟的谎言", loan=True, weight=8000),
-        move("disillusion", "timer", "计时的溃灭", reduction=521, weight=4000),
+        move("disillusion", "timer", "计时的溃灭", reduction=520 if version >= 20 else 521, weight=4000),
         move("disillusion", "domain", "蚀域", reduction=400, weight=12000, domain=True),
         move("disillusion", "world-work", "丸山大姐达妮娅·世界·上班", draws=1, weight=5000),
-        move("disillusion", "collapse", "虚质崩坏", weight=5000),
+        move("disillusion", "collapse", "虚质崩坏", reduction=200 if version >= 23 else 0,
+             weight=10000 if version >= 23 else 1 if version >= 20 else 5000),
     )
     black_hole = (
         move(BLACK_HOLE, "red-supergiant", "红特超巨星", gain=150, reduction=200, weight=40000),

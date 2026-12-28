@@ -61,6 +61,11 @@ MUTATIONS = SETUP - QUERIES | frozenset(
         "loot",
     )
 )
+# 这些操作只能推进当前场次。刚到期时返回已提交的收尾提示，而不是
+# 再执行原操作并用异常把 touch_identity 的过期清理一起回滚。
+MATCH_ACTIONS = frozenset(
+    ("accept", "decline", "cancel_invite", "surrender_preview", "surrender_confirm", "count", "move")
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,12 +114,21 @@ class BattleService:
                         session, identity, BattleView.from_payload(loads(old.result_json)["view"])
                     )
                     return BattleResult(result_view, old)
+            expired_match = None
+            if request.action in MATCH_ACTIONS:
+                previous_match = await self.repo.active(session, identity.scope.value)
+                if previous_match and previous_match["expires_ms"] <= now_ms:
+                    expired_match = previous_match
             await self.framework.touch_identity(session, identity=identity, now=now)
             scope = await session.fetch_one("SELECT enabled FROM scopes WHERE scope_id=?", (identity.scope.value,))
             if not scope or not scope[0]:
                 raise BattleError("本群玩法已关闭。")
             await self.check_participants(session, identity.scope.value, [identity.player_id], now_ms, social=False)
-            result_view = await self._perform(session, identity, request.action, request.args, now_ms, key)
+            result_view = (
+                self._expired_action_view(identity, expired_match, request.action)
+                if expired_match
+                else await self._perform(session, identity, request.action, request.args, now_ms, key)
+            )
             result_view = await DispatchService._restrict_media(session, identity, result_view)
             if not key:
                 return BattleResult(result_view)
@@ -133,6 +147,26 @@ class BattleService:
                 catch_quota_cost=0,
             )
             return BattleResult(result_view, receipt.receipt)
+
+    @staticmethod
+    def _expired_action_view(identity: CommandIdentity, match: dict, action: str) -> BattleView:
+        """只承认同群真实参与者，超时提示不代替接受、出招或认输。"""
+        ids = (match["initiator_id"], match["opponent_id"])
+        if identity.player_id not in ids:
+            raise BattleError("只有本场双方可以执行此操作；其他群友可用 /对战状态 观战。")
+        if action in {"accept", "decline", "cancel_invite"}:
+            expected_side = 0 if action == "cancel_invite" else 1
+            if identity.player_id != ids[expected_side]:
+                raise BattleError("接受/拒绝只能由受邀者操作，取消只能由发起者操作。")
+        active = match["status"] == "active"
+        return view(
+            identity, "对战已超时结束", battle_id=match["battle_id"],
+            banner=(
+                "本次操作未执行。已解除本场猪猪占用，未触发器具已退回；不退已用每日额度，不发战利品。"
+                if active else "邀请已超时，本次操作未执行；没有扣除每日额度或器具，不发战利品。"
+            ),
+            hints=("/对战记录 查看已保存的场次；重新对战请 /比划比划 @群友。",),
+        )
 
     async def execute_pending_loot(self, identity: CommandIdentity) -> BattleResult | None:
         """Route a normal catch to the oldest pending battle reward, if one exists.
@@ -290,7 +324,10 @@ class BattleService:
             profile = await self.repo.profile(session, identity.player_id)
             if profile["last_invite_ms"] and now_ms - profile["last_invite_ms"] < INVITE_COOLDOWN_MS:
                 raise BattleError("两次成功发出邀请至少间隔60秒，避免反复打扰。")
-            snapshots = [await self.repo.snapshot(session, pid, identity.scope.value, now_ms) for pid in ids]
+            temporary = args.get("temporary") is True
+            snapshots = [
+                await self.repo.snapshot(session, pid, identity.scope.value, now_ms, temporary=temporary) for pid in ids
+            ]
             battle_seed = self.seed_factory()
             state = new_state(snapshots, seed=battle_seed)
             state["status"] = "pending"
@@ -336,7 +373,7 @@ class BattleService:
             raise BattleError("只有本场双方可以执行此操作；其他群友可用 /对战状态 观战。")
         side = ids.index(identity.player_id)
         state = loads(match["state_json"])
-        if match["definition_version"] not in {17, 18, BATTLE_VERSION}:
+        if match["definition_version"] not in {17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, BATTLE_VERSION}:
             raise BattleError("当前对战规则版本不可恢复，保留现场等待维护。")
         if state["version"] != match["definition_version"]:
             raise BattleError("对战现场与规则快照版本不一致，保留现场等待维护。")
@@ -352,13 +389,17 @@ class BattleService:
                 return matchup(identity, match, state, now_ms, banner="未消耗双方每日额度，也没有发放战利品。")
             await self.check_participants(session, identity.scope.value, ids, now_ms)
             await self.check_quota(session, ids, now_ms)
-            snapshots = [await self.repo.snapshot(session, pid, identity.scope.value, now_ms) for pid in ids]
-            if [self.repo.fingerprint(snap) for snap in snapshots] != loads(match["invitation_json"]):
+            invitation = loads(match["invitation_json"])
+            temporary = invitation[0].get("temporary") is True
+            snapshots = [
+                await self.repo.snapshot(session, pid, identity.scope.value, now_ms, temporary=temporary) for pid in ids
+            ]
+            if [self.repo.fingerprint(snap) for snap in snapshots] != invitation:
                 raise BattleError("邀请后战斗猪、强化或器具设置发生变化，请取消后重新邀请。")
             from ..infrastructure.repositories.achievement_coupons import AchievementCouponRepository
 
             for snap in snapshots:
-                snap["achievement_entry"] = await AchievementCouponRepository().consume(
+                snap["achievement_entry"] = {} if temporary else await AchievementCouponRepository().consume(
                     session, snap["player_id"], "battle-visual", match["battle_id"], iso_ms(now_ms)
                 )
             state = new_state(snapshots, seed=match["random_seed"], version=match["definition_version"])
@@ -455,6 +496,7 @@ class BattleService:
         events = []
         round_number = state["round"]
         summary = None
+        resolution_advanced = False
         if action == "count":
             result = roll_count(state, side, match["random_seed"])
             changed = result.pop("changed")
@@ -485,7 +527,13 @@ class BattleService:
                     now_ms,
                     event,
                 )
+            before_resolution = dumps(state)
             summary = resolve_round(state, match["random_seed"])
+            # 共鸣·喜可在双方已出完后分配补抽：这时没有新招式事件，
+            # 也尚未形成回合结果，但资格消费和补抽队列必须一起提交。
+            # 否则下一条 /出招 会反复读取旧的 done=True 现场而无法推进。
+            resolution_advanced = dumps(state) != before_resolution
+            changed = changed or resolution_advanced
             if summary:
                 changed = True
         else:
@@ -542,7 +590,10 @@ class BattleService:
             )
             events = [loads(row[0]) for row in rows]
         if state["status"] == "completed":
-            await self.repo.finish(session, match, state, "completed", now_ms, winner_id=ids[state["winner"]])
+            await self.repo.finish(
+                session, match, state, "completed", now_ms,
+                winner_id=None if state.get("draw") else ids[state["winner"]],
+            )
             match["status"] = "completed"
         elif changed:
             match["expires_ms"] = now_ms + ACTION_TTL_MS
@@ -561,10 +612,14 @@ class BattleService:
                 if changed
                 else "本回合出招数已经确定，不会重新抽取。"
             )
+            if changed and state["version"] >= 29 and state["sides"][side]["snapshot"]["fighter_id"] == "daniya":
+                banner = "出招数和粒子变化已显示在你的战斗猪下方。"
         elif action == "move":
             title = "双方出招 · 回合结算" if summary else "招式已展示"
             if summary:
                 banner = "双方都已完成出招，本回合立即结算；以下完整展示双方本回合全部招式与伤势结果。"
+            elif resolution_advanced and not events:
+                banner = "共鸣回响已解锁额外出招；获得补抽的一方请继续 /出招，已保存的招式不会重新抽取。"
             elif state["sides"][side]["turn"]["done"]:
                 banner = "你的本回合招式已完整展示，等待对方完成出招后自动结算。"
             elif changed:
@@ -603,7 +658,8 @@ class BattleService:
             for row in rows:
                 state = loads(row["state_json"])
                 names = " vs ".join(s["snapshot"]["player_name"] for s in state["sides"])
-                lines.append(Line(row["battle_id"], names, STATUS_NAMES[row["status"]] + f" · 第{state['round']}回合"))
+                status_label = "彩蛋平局" if state.get("draw") else STATUS_NAMES[row["status"]]
+                lines.append(Line(row["battle_id"], names, status_label + f" · 第{state['round']}回合"))
             return view(
                 identity,
                 "我的对战记录",
@@ -652,6 +708,7 @@ class BattleService:
             line = move_line(
                 event,
                 side_adjustments.get(int(event["ordinal"])),
+                version=int(state.get("version", match["definition_version"])),
                 effective_total=effective_total_after(event, side_adjustments),
             )
             lines.append(

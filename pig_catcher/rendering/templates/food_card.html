@@ -10,64 +10,88 @@
   </style>
 </head>
 <body>
-  {% from 'cosmetic_components.html' import cosmetic_plate, cosmetic_badges, cosmetic_frame %}
+  {% from 'cosmetic_components.html' import cosmetic_plate, cosmetic_badges, cosmetic_frame, concert_scene %}
   {% set has_probability = view.coin_reward is not none and (view.probability_line or view.probability_summary) %}
-  <main class="game-sheet pig-card food-card rarity-{{ view.rarity }}{% if view.description|length > 160 %} pig-card--long{% endif %}{% if has_probability %} pig-card--probability{% endif %}" data-achievement-frame="{{ view.achievement_frame }}" data-pig-catcher-root data-render-ready="true">
-    {{ cosmetic_frame(view.achievement_frame) }}
+  {% set stage = cosmetic_detail('frame-sp-' ~ view.sp_band, kind='frame') if view.media_visible and view.sp_band|default('') else none %}
+  <main {% if stage %}style="--live:{{ stage.color }};--live-sky:url('{{ stage.stage_data_url }}');--live-border:url('{{ stage.frame_data_url }}')" data-sp-band="{{ stage.stage_band }}" {% endif %}class="game-sheet pig-card food-card rarity-{{ view.rarity }}{% if view.description|length > 160 %} pig-card--long{% endif %}{% if has_probability %} pig-card--probability{% endif %}" data-achievement-frame="{{ view.achievement_frame }}" data-pig-catcher-root data-render-ready="true">
+    {{ cosmetic_frame(view.achievement_frame, classic=classic) }}
+    {% if view.media_visible and not view.achievement_frame and stage and stage.stage_band|default('') %}{{ concert_scene(stage, classic=classic) }}{% endif %}
     {% if view.achievement_firework %}<div class="achievement-firework"><span>✦ ✧ ✦</span><span>PiG Dream!</span><span>✦ ✧ ✦</span></div>{% endif %}
     <header class="game-header pig-card__header">
       <div class="game-header__copy">
-        <p class="game-header__eyebrow">{{ view.mode_label }} · {{ view.owner_display_name }}</p>
+        <p class="game-header__eyebrow{% if view.owner_display_name|length > 62 %} game-header__eyebrow--extra{% elif view.owner_display_name|length > 30 %} game-header__eyebrow--long{% endif %}">{{ view.mode_label }} · {{ view.owner_display_name }}</p>
         <h1 style="font-size: {% if view.display_name|length > 50 %}21{% elif view.display_name|length > 30 %}27{% elif view.display_name|length > 18 %}34{% else %}42{% endif %}px">{{ view.display_name }}</h1>
       </div>
-      <div class="game-header__meta" style="min-width:290px;padding:18px 24px">
-        <span style="font-size:18px;font-weight:800">{{ view.rarity_name }}</span>
+      <div class="game-header__meta{% if stage %} pig-card__rarity-meta{% endif %}" style="min-width:290px;padding:18px 24px">
+        <span style="font-size:18px;font-weight:800">{{ 'SP 应援甜品' if stage else view.rarity_name }}</span>
         <strong style="font-size:38px;line-height:1.1">{{ "★" * view.rarity }}</strong>
       </div>
     </header>
 
+    {% if stage %}<div class="stage-spotlight" aria-hidden="true"></div>{% endif %}
     <section class="pig-card__media" aria-label="美食素材">
       {% if media_data_url %}
       <img src="{{ media_data_url }}" alt="{{ view.display_name }}" style="object-fit: {{ view.image_fit }}">
       {% elif not view.media_visible %}
       <div class="pig-card__media-placeholder">历史实例仍然保留<br>素材授权已撤回</div>
-      {% else %}
-      <div class="pig-card__media-placeholder">素材文件暂时不可用<br>业务数据仍然安全保留</div>
+      {% elif not composite_media|default(false) %}
+      <div class="pig-card__media-placeholder">素材文件暂时不可用</div>
       {% endif %}
     </section>
 
     <section class="pig-card__detail">
       <div class="pill-row" style="margin-bottom: 16px">
-        <span class="pill pill--strong">#{{ view.short_code }}</span>
-        <span class="pill">{{ view.media_format }}{% if view.is_animated %} · 动态{% endif %}</span>
+        <span class="pill pill--strong result-code">#{{ view.short_code }}</span>
+        {% if view.is_collectible %}<span class="pill pill--mint">藏品美食 · 仅供展示</span>
+        {% elif view.is_collectible_food %}<span class="pill pill--mint">藏品美食 · 享用后留存</span>{% endif %}
+        {% if view.is_favorite %}<span class="pill pill--gold">已收藏保护</span>{% endif %}
+        {% if view.is_animated and (media_data_url or composite_media|default(false)) %}<span class="pill">动态</span>{% endif %}
         {% if view.catalog_new_count %}<span class="pill pill--mint">新图鉴 {{ view.catalog_new_count }}</span>{% endif %}
         {% if view.bonus_selector %}<span class="pill pill--gold">{{ view.bonus_label }}</span>{% endif %}
       </div>
-      {% if view.achievement_title or view.achievement_badge or view.achievement_badges|reject('equalto', '')|list or view.achievement_badge_capacity == 3 %}<div class="result-cosmetics">{{ cosmetic_plate(view.achievement_title) }}{{ cosmetic_badges(view.achievement_badges, view.achievement_badge, view.achievement_badge_capacity) }}</div>{% endif %}
       <div class="pig-card__facts">
         <div class="pig-card__fact">
           <span>出餐份量</span>
           <strong>{{ view.portion_weight|physical_weight }}</strong>
         </div>
         <div class="pig-card__fact">
-          <span>原料肥瘦</span>
-          <strong>{{ view.fat_label }}</strong>
+          {% if view.is_collectible %}<span>收藏状态</span><strong>已留存</strong>
+          {% elif view.admin_gift %}<span>猪管赠礼</span><strong>仅本人享用</strong>
+          {% elif view.birthday_dish %}<span>生日赠礼</span><strong>10 次 SP 机会</strong>
+          {% elif view.alice_dish %}<span>奇镜赠礼</span><strong>全群 30 分钟</strong>
+          {% elif stage %}<span>巡演赠礼</span><strong>每团每周 1 份</strong>
+          {% else %}<span>原料肥瘦</span><strong>{{ view.fat_label }}</strong>{% endif %}
         </div>
         <div class="pig-card__fact">
           <span>官方价值</span>
-          <strong>{{ view.official_value }} 猪币</strong>
+          <strong>{{ "无交易价值" if view.is_collectible_food or view.birthday_dish or view.admin_gift else view.official_value ~ " 猪币" }}</strong>
         </div>
         <div class="pig-card__fact">
-          <span>原料猪</span>
+          <span>{{ '赠送来源' if view.alice_dish or view.birthday_dish or view.admin_gift else '应援成员' if stage else '原料猪' }}</span>
           <strong style="font-size: {% if view.source_selector|length > 30 %}14{% elif view.source_selector|length > 20 %}17{% else %}20{% endif %}px">{{ view.source_selector }}</strong>
         </div>
       </div>
+      {% if view.is_collectible %}
+      <p class="pig-card__description">这份甜品已经享用过了。可以设为展示，不能再次食用、出售或交易。</p>
+      <p class="pig-card__subline">获得于 {{ view.acquired_at }} · /美食背包 藏品</p>
+      {% elif view.birthday_dish or view.admin_gift %}
+      <p class="pig-card__description">{{ view.effect_summary }}</p>
+      <p class="pig-card__subline">不可转赠、交易或出售。获得于 {{ view.acquired_at }}</p>
+      {% elif view.alice_dish %}
+      <p class="pig-card__description">蓝莓落进苏打冻，杯底冒出一片小小的云上王国。</p>
+      <p class="pig-card__subline">{{ view.effect_summary }}<br>获得于 {{ view.acquired_at }}</p>
+      {% elif stage %}
+      <p class="sp-dessert__note"><b>享用效果</b>　{{ view.effect_summary }}</p>
+      <p class="pig-card__subline">首获送 1 份。三站都让同一只 SP 上场，每站凑齐本团 3 位不同成员（含 SP），每周可再领 1 份。<br>获得于 {{ view.acquired_at }}</p>
+      {% else %}
       <p class="pig-card__description" style="font-size: {% if view.description|length > 350 %}13{% elif view.description|length > 250 %}14{% elif view.description|length > 160 %}15{% elif view.description|length > 115 %}16{% elif view.description|length > 80 %}17{% else %}19{% endif %}px;line-height:{% if view.description|length > 160 %}1.45{% else %}1.55{% endif %}">{{ view.description }}</p>
       <p class="pig-card__subline">
         {% if not has_probability %}效果：{{ view.effect_summary }} · {% endif %}获得于 {{ view.acquired_at }}
       </p>
+      {% endif %}
     </section>
 
+    {% if view.achievement_title or view.achievement_badge or view.achievement_badges|reject('equalto', '')|list or view.achievement_badge_capacity == 3 %}<div class="result-cosmetics achievement-strip result-stage-shelf">{{ cosmetic_plate(view.achievement_title) }}{{ cosmetic_badges(view.achievement_badges, view.achievement_badge, view.achievement_badge_capacity) }}</div>{% endif %}
     <section class="pig-card__receipt">
       {% if view.coin_reward is not none %}
       <div class="pig-card__receipt-item">
@@ -79,7 +103,7 @@
         {% if view.player_level is not none %}
         <span>等级阶段</span>
         <strong>Lv.{{ view.player_level }} · {{ view.level_title }}</strong>
-        <small>+{{ view.experience_reward }} EXP · {{ view.total_experience }}/{{ view.next_level_experience }}</small>
+        <small>+{{ view.experience_reward }} EXP · {% if view.next_level_experience is none %}已满级{% else %}{{ view.total_experience }}/{{ view.next_level_experience }}{% endif %}</small>
         <div class="receipt-level-progress" aria-label="等级进度">
           <i style="width: {{ "%.2f"|format(view.level_progress_percent) }}%"></i>
         </div>
@@ -89,12 +113,14 @@
         {% endif %}
       </div>
       <div class="pig-card__receipt-item">
-        <span>厨具 / 道具</span>
-        <strong>Lv.{{ view.cookware_level }} · {{ (view.item_name ~ "（剩 " ~ view.item_remaining_uses ~ " 次）") if view.item_name else "无" }}</strong>
+        <span>厨具等级</span>
+        <strong>Lv.{{ view.cookware_level }}</strong>
+        {% if view.item_name %}<small>{{ view.item_name }} · 剩 {{ view.item_remaining_uses }} 次</small>{% endif %}
       </div>
       <div class="pig-card__receipt-item">
-        <span>加餐 / 当前状态</span>
-        <strong style="font-size: {% if view.bonus_selector|length > 24 %}13{% else %}16{% endif %}px">{{ view.bonus_selector or "无" }} · {{ view.coin_balance }} 币</strong>
+        <span>当前余额</span>
+        <strong>{{ view.coin_balance }} 猪币</strong>
+        {% if view.bonus_selector %}<small>加餐 · {{ view.bonus_selector }}</small>{% endif %}
       </div>
       {% if has_probability %}
       <div class="food-card__probability" data-food-probability>
@@ -124,26 +150,28 @@
       {% endif %}
       {% else %}
       <div class="pig-card__receipt-item">
-        <span>实例编号</span>
-        <strong>{{ view.display_name }}#{{ view.short_code }}</strong>
+        <span>{{ "藏品编号" if view.is_collectible else "实例编号" }}</span>
+        <strong>{% if view.is_collectible %}藏品·{% endif %}{{ view.display_name }}#{{ view.short_code }}</strong>
       </div>
       <div class="pig-card__receipt-item">
         <span>美食品质</span>
         <strong>{{ view.rarity_name }}</strong>
       </div>
       <div class="pig-card__receipt-item">
-        <span>原料</span>
-        <strong>{{ view.source_selector }}</strong>
+        {% if view.is_collectible %}<span>查看藏品</span><strong>/美食背包 藏品</strong>
+        {% elif view.birthday_dish %}<span>使用方式</span><strong style="font-size:22px">/吃菜 {{ view.display_name }}</strong>
+        {% elif stage or view.alice_dish %}<span>使用方式</span><strong>/吃菜 {{ view.display_name }}</strong>
+        {% else %}<span>原料</span><strong>{{ view.source_selector }}</strong>{% endif %}
       </div>
       <div class="pig-card__receipt-item">
         <span>素材状态</span>
-        <strong>{{ "可见" if media_data_url else ("授权已撤回" if not view.media_visible else "文件暂缺") }}</strong>
+        <strong>{{ "可见" if media_data_url or composite_media|default(false) else ("授权已撤回" if not view.media_visible else "文件暂缺") }}</strong>
       </div>
       {% endif %}
     </section>
 
     <footer class="game-footer"{% if not has_probability %} style="position:absolute;left:0;right:0;bottom:0"{% endif %}>
-      <span>名称与短编号共同定位这份美食</span>
+      <span>{{ "藏品·名称#编号　可设为展示" if view.is_collectible else "名称与短编号共同定位这份美食" }}</span>
       <strong>{{ view.mode_label }}</strong>
     </footer>
   </main>

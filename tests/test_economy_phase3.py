@@ -134,7 +134,7 @@ def test_chef_spice_runs_after_attributes_but_does_not_change_same_family_food()
 
 
 def test_packaged_upgrade_defaults_match_model_and_do_not_override_custom_prices():
-    config = tomllib.loads((ROOT / "config.toml").read_text(encoding="utf-8"))
+    config = tomllib.loads((ROOT / "config.example.toml").read_text(encoding="utf-8"))
     model = EconomySection()
     assert model.feed_upgrade_prices == config["economy"]["feed_upgrade_prices"] == [
         300, 600, 1000, 1600, 2600, 4200, 6800, 10500, 16000, 25000

@@ -116,7 +116,10 @@ def extract_command_identity(stream_id: str, kwargs: Mapping[str, Any]) -> Comma
     group_id = str(group_info.get("group_id") or additional.get("platform_io_target_group_id") or "").strip()
     user_id = str(user_info.get("user_id") or "").strip()
     group_name = str(group_info.get("group_name") or "").strip()
-    display_name = str(user_info.get("user_cardname") or user_info.get("user_nickname") or user_id).strip()
+    card = str(user_info.get("user_cardname") or "").strip()
+    if card in {user_id, f"{platform}:{group_id}:{user_id}"}:
+        card = ""
+    display_name = card or str(user_info.get("user_nickname") or "").strip()
     resolved_stream_id = str(stream_id or message.get("session_id") or message.get("stream_id") or "").strip()
     message_id = str(message.get("message_id") or additional.get("message_id") or "").strip()
 
@@ -128,7 +131,7 @@ def extract_command_identity(stream_id: str, kwargs: Mapping[str, Any]) -> Comma
         scope=ScopeKey(platform=platform, group_id=group_id),
         stream_id=resolved_stream_id,
         user_id=user_id,
-        display_name=display_name or user_id,
+        display_name=display_name,
         message_id=message_id,
         group_name=group_name,
     )

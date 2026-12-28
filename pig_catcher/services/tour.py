@@ -190,14 +190,41 @@ class TourService:
             )
         if action == "confirm":
             return await self._confirm(session, identity, now_ms, key)
+        if action == "craft":
+            return self.queries.view(
+                identity,
+                "舞台小器具",
+                banner="材料制作已取消，没有扣费。可在 /猪猪商城 巡演 购买器具。",
+                hints=("/我的猪猪乐队 器具 查看库存",),
+            )
         if action == "tour_overview":
             return await self.queries.overview(session, identity, now_ms)
         if action in {"equipment", "tools"}:
             return await self.queries.equipment(session, identity, now_ms, tools=action == "tools")
         if action in {"auto_roster", "auto_tour"}:
             theme_id = args.get("theme", "")
+            if not theme_id and (action != "auto_tour" or args.get("temporary") is not True):
+                raise TourError("请选择乐队，或用 /猪猪巡演 自动 临时编队。")
             profile = await self.repository.profile(session, identity.player_id, now_ms, required=False)
-            if not profile or profile["archived"]:
+            activation = ""
+            if not theme_id:
+                # 未组队和已解散玩家都只预览，确认前不创建乐队、不发档期、不恢复档案。
+                if not profile:
+                    activation = "new"
+                    profile = {
+                        "player_id": identity.player_id,
+                        "name": "我的猪猪乐队",
+                        "tickets": 2,
+                        "fans": 0,
+                        "equipment": 0,
+                        "active_slot": 1,
+                        "guest_id": None,
+                        "revision": 1,
+                    }
+                elif profile["archived"]:
+                    activation = "restore"
+                    profile = {**profile, "revision": profile["revision"] + 1}
+            elif not profile or profile["archived"]:
                 from ..domain.tour_catalog import THEMES_BY_ID
 
                 theme = THEMES_BY_ID.get(theme_id)
@@ -218,20 +245,26 @@ class TourService:
                 theme_id,
                 now_ms,
                 full_tour=action == "auto_tour",
+                activation=activation,
             )
-        profile = await self.repository.profile(session, identity.player_id, now_ms)
+        profile = await self.repository.profile(session, identity.player_id, now_ms, required=action != "all")
+        if action == "all" and (not profile or profile["archived"]):
+            return await self.queries.band(session, identity, now_ms)
         if action in _SETTINGS:
             return await self.setup.settings(session, identity, profile, action, args, now_ms)
         if action in _PREVIEWS:
             return await self.setup.preview(session, identity, profile, action, args, now_ms)
-        if action == "craft":
-            return await self.setup.craft(session, identity, profile, args, now_ms, key)
         if action == "preview":
             roster, members = await self.repository.roster(session, profile)
             for plan in json.loads(profile["plans_json"]):
                 validate_plan(plan, members, fans=profile["fans"])
             return await self.queries.preview(session, identity, profile, roster, members)
         if action in {"start", "all"} and not await self.repository.active_run(session, identity.player_id):
+            if action == "all" and not await session.fetch_one(
+                "SELECT 1 FROM tour_rosters WHERE player_id=? AND slot=? AND json_array_length(member_ids_json)>0",
+                (identity.player_id, profile["active_slot"]),
+            ):
+                return await self.queries.band(session, identity, now_ms)
             snapshot = await self.setup.ready(session, profile)
             snapshot["all"] = action == "all"
             await self.setup.pending(session, identity.player_id, "start", snapshot, now_ms)
@@ -277,9 +310,30 @@ class TourService:
         if row["expires_ms"] <= now_ms:
             await session.execute("DELETE FROM tour_pending WHERE player_id=?", (identity.player_id,))
             return self.queries.view(identity, "确认已过期", banner="已超过两分钟，没有消耗资源，请重新预览。")
-        profile = await self.repository.profile(session, identity.player_id, now_ms)
         payload = json.loads(row["payload_json"])
         action = row["operation"]
+        temporary = action == "start" and payload.get("temporary") is True
+        if temporary and payload.get("activation"):
+            current = await self.repository.profile(session, identity.player_id, now_ms, required=False)
+            if (not current and payload["activation"] != "new") or (
+                current and (not current["archived"] or payload["activation"] != "restore")
+            ):
+                raise TourError("乐队状态已变化，请重新预览。")
+            await self.repository.create(
+                session,
+                identity.player_id,
+                identity.scope.value,
+                current["name"] if current else "我的猪猪乐队",
+                now_ms,
+            )
+        profile = await self.repository.profile(session, identity.player_id, now_ms)
+        if temporary:
+            profile = {
+                **profile,
+                "temporary_roster": payload["roster"],
+                "guest_id": None,
+                "plans_json": encode(payload["plans"]),
+            }
         if action == "start":
             snapshot = await self.setup.ready(session, profile)
             if not self.setup.same_ready(payload, snapshot):

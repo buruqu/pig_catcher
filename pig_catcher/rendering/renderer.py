@@ -6,9 +6,12 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import logging
 import os
+import re
 from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
@@ -16,16 +19,23 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+from markupsafe import Markup
 from PIL import Image, UnidentifiedImageError
 
 from ..domain.battle_views import BattleView
 from ..domain.dispatch_views import DispatchView
 from ..domain.display import format_length, format_measurement, format_weight
 from ..domain.errors import RenderError
+from ..domain.mirror_outfits import MIRROR_SETS
+from ..domain.models import CommandReceipt
+from ..domain.theme import THEME_LABELS, theme_mode
 from ..domain.tour_views import TourView
+from ..services.mirror_catch import mirror_art
+from .admin_grants import admin_sp_grant_view
 from .asset_icons import asset_icon
 from .cosmetics import clear_cosmetic_cache, cosmetic_detail, weekly_event_art
 from .feature_art import clear_feature_art_cache, feature_backdrop, feature_icon, feature_scene, feature_wheel
+from .mirror_stage import mirror_animation
 from .models import (
     AchievementBackfillSummaryViewModel,
     AchievementOverviewViewModel,
@@ -58,7 +68,11 @@ from .models import (
     WeeklyCompetitionAwardViewModel,
     WeeklyCompetitionViewModel,
 )
+from .sp_outfits import LONG_DESSERTS, outfit_cover, outfit_image
+from .sp_stage import pig_poster, stage_animation, stage_asset, stage_slot
 
+_LOGGER = logging.getLogger(__name__)
+_CACHE_FILENAME = re.compile(r"[0-9a-f]{64}\.webp")
 _ASSET_PREVIEW_SLOT = MediaSlot(x=38, y=154, width=500, height=500)
 _PIG_CARD_SLOT = MediaSlot(x=38, y=164, width=480, height=480)
 _FOOD_CARD_SLOT = MediaSlot(x=38, y=164, width=480, height=480)
@@ -69,11 +83,33 @@ _PREVIEW_CACHE_VERSION = "v1"
 _MAX_HTML_RPC_BYTES = 12 * 1024 * 1024
 
 
+class _PreviewUnavailable(RenderError):
+    """单个素材不可读，可在原位显示缺图标识。"""
+
+
 class HtmlRenderCapability(Protocol):
     """MaiBot `render.html2png` 能力的最小接口。"""
 
     async def html2png(self, html: str, **kwargs: object) -> object:
         """把完整 HTML 渲染为 PNG。"""
+
+
+def _theme_poster(band: str) -> Path | None:
+    if band.startswith("mirror-"):
+        return mirror_art("pig-" + band)
+    return stage_asset(band, "pig.png")
+
+
+def _classic_background(template_name: str, view: object) -> bool:
+    """每次渲染独立选择背景，避免并发出图时相互影响。"""
+    mode = theme_mode(getattr(view, "theme_mode", "stage"))
+    if mode != "auto":
+        return mode == "classic"
+    if template_name in {"profile.html", "cosmetic_receipt.html"}:
+        return False
+    if template_name in {"pig_card.html", "food_card.html"}:
+        return not any(getattr(view, key, None) for key in ("sp_band", "mirror_series", "sp_bonus", "mirror_bonus"))
+    return True
 
 
 class PigCatcherRenderer:
@@ -89,6 +125,11 @@ class PigCatcherRenderer:
     ) -> None:
         self.capability = capability
         self.options = options
+        # style 是原始文本节点。HTML 转义会把字体的引号变成 &#34;，使字体列表失效。
+        family = options.font_family.strip()
+        if not family or any(c in family for c in "{};<>\\\r\n") or "/*" in family:
+            raise ValueError("字体列表包含不允许的 CSS 控制字符")
+        self._css_font = Markup(family)
         root = templates_root or Path(__file__).with_name("templates")
         self.templates_root = Path(root).resolve()
         self._environment = Environment(
@@ -98,13 +139,19 @@ class PigCatcherRenderer:
             enable_async=False,
         )
         self._theme_css = (self.templates_root / "theme.css").read_text(encoding="utf-8")
-        for stylesheet in ("cosmetic.css", "feature.css", "result_cards.css", "asset_icons.css"):
+        for stylesheet in (
+            "cosmetic.css", "feature.css", "result_cards.css", "asset_icons.css", "concert.css", "sp_outfits.css",
+        ):
             path = self.templates_root / stylesheet
             if path.is_file():
                 self._theme_css += "\n" + path.read_text(encoding="utf-8")
         self._environment.globals.update(
             asset_icon=asset_icon,
             cosmetic_detail=cosmetic_detail,
+            outfit_image=outfit_image,
+            outfit_cover=outfit_cover,
+            sp_long_desserts=LONG_DESSERTS,
+            mirror_sets=MIRROR_SETS,
             weekly_event_art=weekly_event_art,
             feature_icon=feature_icon,
             feature_scene=feature_scene,
@@ -134,7 +181,7 @@ class PigCatcherRenderer:
         html = template.render(
             view=view,
             theme_css=self._theme_css,
-            font_family=self.options.font_family,
+            font_family=self._css_font,
         )
         try:
             result = await self.capability.html2png(
@@ -167,19 +214,11 @@ class PigCatcherRenderer:
         html = template.render(
             view=view,
             theme_css=self._theme_css,
-            font_family=self.options.font_family,
+            font_family=self._css_font,
             media_data_url="",
         )
         image = await self._render_asset_html(html)
-        if (
-            _ASSET_PREVIEW_SLOT.x + _ASSET_PREVIEW_SLOT.width > image.width
-            or _ASSET_PREVIEW_SLOT.y + _ASSET_PREVIEW_SLOT.height > image.height
-        ):
-            raise RenderError("素材底图尺寸不足以容纳固定素材区域")
-        return RenderedAssetPreviewBase(
-            image=image,
-            media_slot=_ASSET_PREVIEW_SLOT,
-        )
+        return self._animation_base(image, _ASSET_PREVIEW_SLOT)
 
     async def render_static_asset_preview(
         self,
@@ -198,7 +237,7 @@ class PigCatcherRenderer:
         html = template.render(
             view=view,
             theme_css=self._theme_css,
-            font_family=self.options.font_family,
+            font_family=self._css_font,
             media_data_url=media_data_url,
         )
         return await self._render_asset_html(html)
@@ -213,9 +252,139 @@ class PigCatcherRenderer:
             "pig_card.html",
             view=view,
             media_data_url="",
+            composite_media=view.media_visible,
         )
-        self._validate_slot(_PIG_CARD_SLOT, image)
-        return RenderedAssetPreviewBase(image=image, media_slot=_PIG_CARD_SLOT)
+        return self._animation_base(image, _PIG_CARD_SLOT)
+
+    async def sp_image_preview(self, path: Path, *, band: str = "") -> str:
+        # 调用方先按当前群核对可见性。普通角色卡只在独立舞台素材缺失时回退。
+        poster = stage_asset(band, "pig.png")
+        if poster:
+            preview = await self._optional_preview(
+                poster, is_animated=False, max_side=512, quality=_SINGLE_PREVIEW_WEBP_QUALITY
+            )
+            if preview:
+                return preview
+        return await self._optional_preview(
+            path, is_animated=True, max_side=512, quality=_SINGLE_PREVIEW_WEBP_QUALITY
+        )
+
+    async def _stage_overlay(
+        self, base: RenderedImage, band: str, filename: str, *, bonus: bool = False, slot: MediaSlot | None = None,
+    ) -> RenderedImage:
+        source = stage_asset(band, filename)
+        if source is None:
+            return base
+        async with self._preprocess_semaphore:
+            try:
+                return await asyncio.to_thread(
+                    stage_animation, base, source, bonus=bonus, max_bytes=self.options.max_animation_bytes,
+                    missing_duration=self.options.missing_frame_duration_ms, slot=slot,
+                )
+            except (OSError, EOFError, ValueError, SyntaxError, OverflowError, Image.DecompressionBombError) as exc:
+                _LOGGER.warning("SP 演出素材不可用，保留静态结算图（%s）", type(exc).__name__)
+                return base
+
+    async def render_admin_mirror_grant(self, receipt: CommandReceipt) -> RenderedImage:
+        from .admin_mirror_card import render_admin_mirror_grant
+
+        return await render_admin_mirror_grant(self, receipt)
+
+    async def render_admin_sp_grant(self, receipt: CommandReceipt) -> RenderedImage:
+        """整批合成一张送达回执，首获舞台只播一次。"""
+        view = admin_sp_grant_view(receipt)
+        lead = view.spotlight
+        paths = {}
+        for row in view.rows:
+            band = row.spec.band
+            if len(view.rows) > 1 and (poster := stage_asset(band, "pig.png")):
+                paths[band] = poster
+            if row.dessert_name and (dish := stage_asset(band, "dish.png")):
+                paths[f"dish-{band}"] = dish
+        previews = await self._list_media_data_urls(((key, True, False) for key in paths), paths)
+        if len(view.rows) == 1 and (poster := stage_asset(lead.spec.band, "pig.png")):
+            previews[lead.spec.band] = await self._optional_preview(
+                poster, is_animated=False, max_side=512, quality=_SINGLE_PREVIEW_WEBP_QUALITY
+            )
+        base = await self._render_template("admin_sp_grant.html", view=view, previews=previews)
+        if not previews.get(lead.spec.band):
+            return base
+        try:
+            slot = self._animation_base(base, view.slot).media_slot
+        except RenderError:
+            # 非标准尺寸无法安全定位舞台，保留整张静态回执。
+            return base
+        return await self._stage_overlay(base, lead.spec.band, "debut.gif" if lead.first else "pig.gif", slot=slot)
+
+    async def render_sp_pig_card(
+        self, view: PigCardViewModel, source_path: Path | None
+    ) -> RenderedImage:
+        """同一条回执保留普通抓取结果，额外 SP 在独立舞台演出。"""
+        bonus = view.sp_bonus
+        poster = stage_asset(view.sp_band, "pig.png") if view.media_visible and not bonus else None
+        media = ""
+        if view.media_visible and (poster or source_path):
+            media = await self._optional_preview(
+                poster or source_path, is_animated=bool(view.is_animated and not poster),
+                max_side=self.options.single_media_preview_max_side, quality=_SINGLE_PREVIEW_WEBP_QUALITY,
+            )
+        base = await self._render_template(
+            "pig_card.html", view=replace(view, is_animated=False), media_data_url=media,
+        )
+        if bonus and bonus.get("image_data_url"):
+            return await self._stage_overlay(
+                base, str(bonus["band"]), "debut.gif" if bonus["first"] else "pig.gif", bonus=True,
+            )
+        if view.sp_band and view.media_visible and media:
+            effect = "debut.gif" if view.mode_label == "猪猪展示" else "pig.gif"
+            return await self._stage_overlay(base, view.sp_band, effect)
+        return base
+
+    async def render_mirror_win(self, view: PigCardViewModel, source_path: Path | None) -> RenderedImage:
+        """同次安可保留原舞台演出和两份收获，单独命中时播放奇镜登场。"""
+        bonus = dict(view.mirror_bonus or {})
+        key = str(bonus["key"])
+        poster = mirror_art("pig-mirror-" + key)
+        bonus["image_data_url"] = await self._optional_preview(
+            poster, is_animated=False, max_side=512, quality=_SINGLE_PREVIEW_WEBP_QUALITY,
+        ) if poster else ""
+        base = await self.render_sp_pig_card(replace(view, mirror_bonus=bonus), source_path)
+        if view.sp_bonus or not bonus["image_data_url"]:
+            return base
+        return await self._mirror_overlay(base, "mirror:" + key, debut=True, bonus=True)
+
+    async def render_mirror_pig_card(
+        self, view: PigCardViewModel, source_path: Path | None, *, debut: bool,
+    ) -> RenderedImage:
+        """只在已授权的奇镜立绘上叠加镜面边框，失败沿用静态卡。"""
+        base = await self.render_static_pig_card(view, source_path)
+        if not (view.media_visible and view.mirror_series and source_path and source_path.is_file()):
+            return base
+        return await self._mirror_overlay(base, view.mirror_series, debut=debut)
+
+    async def _mirror_overlay(
+        self, base: RenderedImage, series: str, *, debut: bool, bonus: bool = False,
+    ) -> RenderedImage:
+        async with self._preprocess_semaphore:
+            try:
+                return await asyncio.to_thread(
+                    mirror_animation, base, debut=debut, max_bytes=self.options.max_animation_bytes,
+                    series=series, slot=stage_slot(base, bonus=bonus),
+                )
+            except (OSError, EOFError, ValueError, SyntaxError, OverflowError, Image.DecompressionBombError) as exc:
+                _LOGGER.warning("奇镜演出不可用，保留静态卡（%s）", type(exc).__name__)
+                return base
+
+    async def render_mirror_dish(self, view: FoodCardViewModel, source_path: Path | None) -> RenderedImage:
+        base = await self.render_static_food_card(view, source_path)
+        if view.alice_dish and view.media_visible and source_path and source_path.is_file():
+            return await self._mirror_overlay(base, "mirror:alice", debut=False)
+        return base
+
+    async def render_sp_food_card(self, view: FoodCardViewModel, source_path: Path | None) -> RenderedImage:
+        poster = stage_asset(view.sp_band, "dish.png") if view.media_visible else None
+        base = await self.render_static_food_card(replace(view, is_animated=False), poster or source_path)
+        return await self._stage_overlay(base, view.sp_band, "dish.gif") if poster else base
 
     async def render_static_pig_card(
         self,
@@ -227,7 +396,7 @@ class PigCatcherRenderer:
         media_data_url = ""
         if view.media_visible:
             if source_path is not None and source_path.is_file():
-                media_data_url = await self._cached_preview_data_url(
+                media_data_url = await self._optional_preview(
                     source_path,
                     is_animated=False,
                     max_side=self.options.single_media_preview_max_side,
@@ -239,9 +408,18 @@ class PigCatcherRenderer:
             media_data_url=media_data_url,
         )
 
-    async def render_profile(self, view: ProfileViewModel) -> RenderedImage:
-        """Render a player profile card."""
-
+    async def render_profile(
+        self, view: ProfileViewModel, media_paths: Mapping[str, Path] | None = None,
+    ) -> RenderedImage:
+        """展示位单独预览，动图仅取代表帧，坏图保留名字与编号。"""
+        if media_paths is not None:
+            previews = await self._list_media_data_urls(
+                (("pig", bool(view.showcase_pig), True), ("food", bool(view.showcase_food), True)),
+                media_paths,
+            )
+            view = replace(
+                view, showcase_pig_image=previews.get("pig", ""), showcase_food_image=previews.get("food", ""),
+            )
         return await self._render_template("profile.html", view=view)
 
     async def render_inventory(
@@ -326,9 +504,9 @@ class PigCatcherRenderer:
             "food_card.html",
             view=view,
             media_data_url="",
+            composite_media=view.media_visible,
         )
-        self._validate_slot(_FOOD_CARD_SLOT, image)
-        return RenderedAssetPreviewBase(image=image, media_slot=_FOOD_CARD_SLOT)
+        return self._animation_base(image, _FOOD_CARD_SLOT)
 
     async def render_static_food_card(
         self,
@@ -340,7 +518,7 @@ class PigCatcherRenderer:
         media_data_url = ""
         if view.media_visible:
             if source_path is not None and source_path.is_file():
-                media_data_url = await self._cached_preview_data_url(
+                media_data_url = await self._optional_preview(
                     source_path,
                     is_animated=False,
                     max_side=self.options.single_media_preview_max_side,
@@ -418,10 +596,16 @@ class PigCatcherRenderer:
     async def render_economy_receipt(
         self,
         view: EconomyReceiptViewModel,
+        *,
+        showcase_path: Path | None = None,
     ) -> RenderedImage:
-        """Render one purchase, eating, or sale receipt."""
-
-        return await self._render_template("economy_receipt.html", view=view)
+        """展示设置使用已复核的素材，动图也只取一帧。"""
+        preview = ""
+        if showcase_path is not None and view.showcase:
+            preview = await self._optional_preview(
+                showcase_path, is_animated=True, max_side=512, quality=_SINGLE_PREVIEW_WEBP_QUALITY,
+            )
+        return await self._render_template("economy_receipt.html", view=view, showcase_image=preview)
 
     async def render_group_event(
         self,
@@ -434,7 +618,7 @@ class PigCatcherRenderer:
 
         media_data_url = ""
         if view.media_visible and source_path is not None and source_path.is_file():
-            media_data_url = await self._cached_preview_data_url(
+            media_data_url = await self._optional_preview(
                 source_path,
                 is_animated=view.is_animated,
                 max_side=_COMPACT_PREVIEW_MAX_SIDE,
@@ -502,13 +686,50 @@ class PigCatcherRenderer:
     async def render_weekly_competition_award(self, view: WeeklyCompetitionAwardViewModel) -> RenderedImage:
         return await self._render_template("weekly_competition_award.html", view=view)
 
+    @staticmethod
+    def _performance_posters(view: DispatchView | TourView, media_paths: Mapping[str, Path]) -> dict[str, Path]:
+        paths = dict(media_paths)
+        for pig in view.pigs:
+            if pig.image_relpath and pig.short_code in paths and pig.rarity == 6:
+                name = re.sub(r"^[1-5]\. ", "", pig.name)
+                poster = pig_poster(name, pig.rarity, pig.template_id)
+                if poster:
+                    paths[pig.short_code] = poster
+        return paths
+
+    async def render_theme_preview(self, *, frame_id: str, mode: str) -> RenderedImage:
+        """在两张样卡上对照同一套已登记外观，不授予或变更任何装扮。"""
+        frame = cosmetic_detail(frame_id, kind="frame")
+        example = not frame.get("stage_band")
+        if example:
+            frame = cosmetic_detail("frame-sp-mygo", kind="frame")
+        band = frame["stage_band"]
+        poster = None if outfit_cover(band) else _theme_poster(band)
+        image = await self._optional_preview(
+            poster, is_animated=False, max_side=440, quality=90,
+        ) if poster else ""
+        return await self._render_template(
+            "theme_preview.html", frame=frame, mode=theme_mode(mode), labels=THEME_LABELS,
+            example=example, poster=image,
+            plate=cosmetic_detail(frame["id"].replace("frame-", "title-", 1), kind="title"),
+        )
+
     async def render_dispatch(self, view: DispatchView, media_paths: Mapping[str, Path]) -> RenderedImage:
         # 派遣/奖励行李箱都是静态总览卡；遇到 GIF/APNG 猪图时取中间帧，
         # 不能让一只动态素材导致整张已结算回执降级成文字。
         previews = await self._list_media_data_urls(
             ((pig.short_code, bool(pig.image_relpath), True) for pig in view.pigs),
-            media_paths,
+            self._performance_posters(view, media_paths),
         )
+        if view.presentation == "cosmetics" and not _classic_background("cosmetic_receipt.html", view):
+            band = cosmetic_detail(view.achievement_frame, kind="frame").get("stage_band", "")
+            poster = _theme_poster(band) if band else None
+            if band == "mirror-alice":
+                previews["__stage_pig__"] = cosmetic_detail(view.achievement_frame, kind="frame")["image_data_url"]
+            elif poster:
+                previews["__stage_pig__"] = await self._optional_preview(
+                    poster, is_animated=False, max_side=440, quality=90,
+                )
         template = (
             "weekly_event.html"
             if view.presentation == "weekly-event"
@@ -562,7 +783,7 @@ class PigCatcherRenderer:
     async def render_tour(self, view: TourView, media_paths: Mapping[str, Path]) -> RenderedImage:
         previews = await self._list_media_data_urls(
             ((pig.short_code, bool(pig.image_relpath), True) for pig in view.pigs),
-            media_paths,
+            self._performance_posters(view, media_paths),
         )
         return await self._render_template("tour.html", view=view, previews=previews)
 
@@ -583,8 +804,9 @@ class PigCatcherRenderer:
         template = self._environment.get_template(template_name)
         html = template.render(
             **context,
+            classic=_classic_background(template_name, context.get("view")),
             theme_css=self._theme_css,
-            font_family=self.options.font_family,
+            font_family=self._css_font,
         )
         return await self._render_asset_html(html)
 
@@ -605,7 +827,7 @@ class PigCatcherRenderer:
             return {}
         previews = await asyncio.gather(
             *(
-                self._cached_preview_data_url(
+                self._optional_preview(
                     path,
                     is_animated=is_animated,
                     max_side=_COMPACT_PREVIEW_MAX_SIDE,
@@ -614,7 +836,17 @@ class PigCatcherRenderer:
                 for _, path, is_animated in requested
             )
         )
-        return {key: preview for (key, _, _), preview in zip(requested, previews, strict=True)}
+        return {key: preview for (key, _, _), preview in zip(requested, previews, strict=True) if preview}
+
+    async def _optional_preview(self, path: Path, *, is_animated: bool, max_side: int, quality: int) -> str:
+        """仅隔离坏图；不捕获取消、渲染失败或误将动图作静图的契约错误。"""
+        try:
+            return await self._cached_preview_data_url(
+                path, is_animated=is_animated, max_side=max_side, quality=quality,
+            )
+        except (_PreviewUnavailable, OSError) as exc:
+            _LOGGER.warning("抓猪预览素材不可用，保留其他内容并显示占位图（%s）", type(exc).__name__)
+            return ""
 
     async def _cached_preview_data_url(
         self,
@@ -628,9 +860,9 @@ class PigCatcherRenderer:
         try:
             stat = path.stat()
         except OSError as exc:
-            raise RenderError(f"预览素材不存在：{path.name}") from exc
+            raise _PreviewUnavailable(f"预览素材不存在：{path.name}") from exc
         if not path.is_file():
-            raise RenderError(f"预览素材不存在：{path.name}")
+            raise _PreviewUnavailable(f"预览素材不存在：{path.name}")
         key: tuple[object, ...] = (
             _PREVIEW_CACHE_VERSION,
             str(path),
@@ -697,11 +929,9 @@ class PigCatcherRenderer:
         payload: bytes | None = None
         cache_path: Path | None = None
         if self.preview_cache_root is not None:
-            root = self.preview_cache_root
+            digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()
+            cache_path = self.preview_cache_root / f"{digest}.webp"
             with self._disk_cache_lock:
-                root.mkdir(parents=True, exist_ok=True)
-                digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()
-                cache_path = root / f"{digest}.webp"
                 if cache_path.is_file() and not cache_path.is_symlink():
                     try:
                         candidate = cache_path.read_bytes()
@@ -709,23 +939,25 @@ class PigCatcherRenderer:
                         payload = candidate
                         os.utime(cache_path, None)
                     except (OSError, RenderError):
-                        cache_path.unlink(missing_ok=True)
+                        # 不依赖删除权限。坏缓存由下方成功构建的衍生图原子替换。
+                        pass
         if payload is None:
             payload = self._preview_bytes_sync(
-                source_path,
-                is_animated=is_animated,
-                max_side=max_side,
-                quality=quality,
+                source_path, is_animated=is_animated, max_side=max_side, quality=quality,
             )
             if cache_path is not None:
-                with self._disk_cache_lock:
-                    temporary = cache_path.with_name(f".{cache_path.name}.{uuid4().hex}.tmp")
-                    try:
-                        temporary.write_bytes(payload)
-                        os.replace(temporary, cache_path)
-                    finally:
-                        temporary.unlink(missing_ok=True)
-                    self._prune_disk_preview_cache()
+                try:
+                    with self._disk_cache_lock:
+                        cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        temporary = cache_path.with_name(f".{cache_path.name}.{uuid4().hex}.tmp")
+                        try:
+                            temporary.write_bytes(payload)
+                            os.replace(temporary, cache_path)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                        self._prune_disk_preview_cache()
+                except OSError as exc:
+                    _LOGGER.warning("抓猪预览缓存暂不可写，继续使用内存预览（%s）", type(exc).__name__)
         return f"data:image/webp;base64,{base64.b64encode(payload).decode('ascii')}"
 
     def _prune_disk_preview_cache(self) -> None:
@@ -733,22 +965,25 @@ class PigCatcherRenderer:
         if root is None or not root.is_dir():
             return
         limit = max(1, int(self.options.media_preview_disk_cache_bytes))
-        files = sorted(
-            (
-                path
-                for path in root.glob("*.webp")
-                if path.is_file() and not path.is_symlink() and path.resolve().parent == root
-            ),
-            key=lambda path: path.stat().st_mtime_ns,
-            reverse=True,
-        )
-        total = sum(path.stat().st_size for path in files)
-        for path in reversed(files):
-            if total <= limit:
-                break
-            size = path.stat().st_size
-            path.unlink(missing_ok=True)
-            total -= size
+        # 只统计本渲染器的摘要文件，复用目录项元数据，未超预算时无须排序。
+        total = 0
+        files: list[tuple[int, str, int]] = []
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if not _CACHE_FILENAME.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    stat = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                total += stat.st_size
+                files.append((stat.st_mtime_ns, entry.name, stat.st_size))
+        if total > limit:
+            for _, name, size in sorted(files):
+                (root / name).unlink(missing_ok=True)
+                total -= size
+                if total <= limit:
+                    break
 
     @staticmethod
     def _preview_bytes_sync(
@@ -760,7 +995,7 @@ class PigCatcherRenderer:
     ) -> bytes:
         path = Path(source_path)
         if not path.is_file():
-            raise RenderError(f"预览素材不存在：{path.name}")
+            raise _PreviewUnavailable(f"预览素材不存在：{path.name}")
         try:
             with Image.open(path) as source:
                 frame_count = int(getattr(source, "n_frames", 1))
@@ -776,7 +1011,7 @@ class PigCatcherRenderer:
         except RenderError:
             raise
         except (OSError, EOFError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
-            raise RenderError(f"预览素材无法解码：{path.name}") from exc
+            raise _PreviewUnavailable(f"预览素材无法解码：{path.name}") from exc
 
     @staticmethod
     def _validate_preview_payload(payload: bytes, *, max_side: int) -> None:
@@ -816,6 +1051,20 @@ class PigCatcherRenderer:
             source_path,
             is_animated=True,
         )
+
+    def _animation_base(self, image: RenderedImage, slot: MediaSlot) -> RenderedAssetPreviewBase:
+        # 媒体槽按 CSS 像素定义。宿主可输出 CSS 尺寸，或按设备像素倍率截图。
+        scale = self.options.device_scale_factor
+        if scale != 1 and abs(image.width - 1128 * scale) <= 1:
+            slot = MediaSlot(
+                x=round(slot.x * scale),
+                y=round(slot.y * scale),
+                width=round(slot.width * scale),
+                height=round(slot.height * scale),
+                fit=slot.fit,
+            )
+        self._validate_slot(slot, image)
+        return RenderedAssetPreviewBase(image=image, media_slot=slot)
 
     @staticmethod
     def _validate_slot(slot: MediaSlot, image: RenderedImage) -> None:

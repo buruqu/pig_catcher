@@ -1,4 +1,4 @@
-"""吃菜事务内的补给发放；材料、券、来源记录与吃菜一同提交或一同回滚。"""
+"""吃菜事务内的补给发放；猪币、券、来源记录与吃菜一同提交或一同回滚。"""
 
 from __future__ import annotations
 
@@ -7,13 +7,12 @@ import json
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
-from ..domain.dispatch import MATERIAL_SCALE
 from ..domain.errors import AssetStateConflictError, FoodEffectError, ReceiptConflictError
 from ..domain.food_supplies import FOOD_SUPPLY_PACK, FOOD_SUPPLY_VERSION, resolve_food_supply_pack, resolve_supply_pack
 from ..domain.models import CommandIdentity
 from ..infrastructure.database import DatabaseSession
 from ..infrastructure.repositories.achievements import AchievementRepository
-from ..infrastructure.repositories.materials import MaterialRepository
+from ..infrastructure.repositories.economy import EconomyRepository
 
 _AUDIT_ACTION = "food-supply-pack-granted"
 
@@ -144,21 +143,24 @@ async def grant_food_supply_pack(
         raise FoodEffectError("美食实例与补给套餐不匹配，本次品鉴未结算。")
 
     achievements = AchievementRepository()
-    materials = MaterialRepository()
     items = []
     for reward in pack.rewards:
-        if reward.kind == "material":
-            balance = await materials.change(
+        if reward.kind == "coin":
+            balance = await EconomyRepository().apply_currency_change(
                 session,
                 player_id=identity.player_id,
                 scope_id=identity.scope.value,
-                material_id=reward.reward_id,
-                delta_units=reward.quantity * MATERIAL_SCALE,
-                source_kind=FOOD_SUPPLY_PACK,
-                source_id=food_instance_id,
-                entry_key=f"{operation_key}:material:{reward.reward_id}",
+                amount=reward.quantity,
+                reason_code=FOOD_SUPPLY_PACK,
+                reason_text=f"食用{pack.food_name}补给",
+                source_object_type="food",
+                source_object_id=food_instance_id,
+                ledger_entry_id=_key("coin", food_instance_id),
+                idempotency_key=f"{operation_key}:coin",
                 now=now,
             )
+            if balance is None:
+                raise RuntimeError("美食补给无法写入玩家余额，本次品鉴回滚。")
         else:
             await achievements.grant_reward(
                 session,

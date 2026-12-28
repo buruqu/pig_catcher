@@ -10,16 +10,27 @@ from ..domain.tour_catalog import (
     ENSEMBLES_BY_ID,
     SONGS,
     SONGS_BY_ID,
+    THEME_ALIASES,
     THEMES_BY_ID,
     TOOLS_BY_ID,
+    TOUR_TICKET_RULE,
     VENUES_BY_ID,
     TourError,
     resolve_definition,
 )
 
-TOUR_HELP = """【PiG Dream! 猪猪巡演】
-/猪猪巡演 自动 Pastel＊Palettes — 同团最佳配队、自动路线，确认后直接完成三站
+_BAND_HELP = "\n".join(
+    f"{THEMES_BY_ID[key].band_name}　{' / '.join(aliases)}" for key, aliases in THEME_ALIASES.items()
+)
+_EQUIPMENT_UPGRADES = {"器材升级", "升级器材", "器材一键满级"}
+
+TOUR_HELP = f"""【PiG Dream! 猪猪巡演】
+/猪猪巡演 自动 — 临时配队，优先同团，确认后演完三站，不覆盖阵容、不用券或器具
+/猪猪巡演 自动 pp — Pastel＊Palettes 同团配队，确认后直接完成三站
 /猪猪巡演 自动配队 Pastel＊Palettes — 只保存同团最佳阵容，不消耗档期
+/猪猪巡演 配队 go — 与自动配队、一键配队相同，确认后保存阵容
+【乐队简称】自动巡演、配队、主题、服装都能用，英文不分大小写
+{_BAND_HELP}
 /组建乐队 乐队名
 /乐队编队 1 猪名、猪名、猪名（保存三套，3–5只；编号可精确指定）
 /猪猪巡演 确认（所有巡演预览两分钟内确认；取消用 /猪猪巡演 取消）
@@ -31,8 +42,10 @@ TOUR_HELP = """【PiG Dream! 猪猪巡演】
 /我的猪猪乐队 风格 猪名 技术；/我的猪猪乐队 解除保护 猪名
 /我的猪猪乐队 解散（先预览，再用巡演专用确认）
 /我的猪猪乐队 客串 绿茶猪（或 取消）；/我的猪猪乐队 服装 主题名（或 默认）
-/我的猪猪乐队 器材；/我的猪猪乐队 器材 升级
-/我的猪猪乐队 器具；/我的猪猪乐队 制作 备用线缆 1
+/我的猪猪乐队 器材 — 查看等级和费用
+/升级器材 或 /器材升级 — 升一级，原指令 /我的猪猪乐队 器材 升级 仍可用
+/器材一键满级 — 只付剩余等级总价。两分钟内 /猪猪巡演 确认 才扣猪币
+/我的猪猪乐队 器具；/猪猪商城 巡演
 /猪猪巡演 场地；/猪猪巡演 曲库 1；/猪猪巡演 主题；/猪猪巡演 合奏
 /猪猪巡演 主题 星星落进练习室（同时载入推荐曲目）
 /猪猪巡演 路线 街头舞台、街头舞台、街头舞台
@@ -43,7 +56,7 @@ TOUR_HELP = """【PiG Dream! 猪猪巡演】
 /猪猪巡演 结束（放弃剩余站点，不退档期）
 /巡演游记 1；/巡演游记 T开头旅程编号；/巡演游记 收藏 1
 /巡演联演 @群友；/巡演联演 接受；/巡演联演 拒绝；/巡演联演 取消（五分钟有效）
-每天补一张档期、最多七张；联演双方各一张。三站结束才发整趟粉丝和猪币。
+{TOUR_TICKET_RULE}。联演双方各一张。三站结束才发整趟粉丝和猪币。
 乐队保护不等于占用：空闲时可派遣；销毁/转让前须解除保护并移出阵容。
 主题服装展示为巡演卡面的原创舞台装扮，不改变猪猪原立绘。
 简明流程：/抓猪帮助 巡演；其他玩法：/抓猪帮助
@@ -79,12 +92,18 @@ def parse_tour_request(
     arguments: str, *, section: str = "tour", entry: str = "", target_user_id: str = "", target_name: str = ""
 ) -> TourRequest:
     value = str(arguments).strip()
+    if section == "band" and entry in _EQUIPMENT_UPGRADES:
+        if value:
+            raise TourError(f"/{entry} 无需其他参数，请单独发送。")
+        value = entry
     aliases = {"组建乐队": "创建", "乐队编队": "编队", "乐队练习": "练习", "巡演继续": "继续", "巡演一键": "一键"}
     if entry in aliases:
         value = f"{aliases[entry]} {value}".strip()
     if value in {"帮助", "help", "?"}:
         return TourRequest("help", {})
     head, _, tail = value.partition(" ")
+    if "　" in head:
+        head, _, tail = value.partition("　")
     tail = tail.strip()
     if section == "joint":
         if value in {"接受", "拒绝", "取消"}:
@@ -117,6 +136,14 @@ def parse_tour_request(
         return TourRequest("journal", {"page": _number(value or "1", 100000, "页码")})
     if value in {"确认", "取消"}:
         return TourRequest("confirm" if value == "确认" else "cancel", {})
+    if section in {"band", "tour"}:
+        equipment = "".join(value.split())
+        if equipment == "器材":
+            return TourRequest("equipment", {})
+        if equipment in _EQUIPMENT_UPGRADES:
+            return TourRequest("upgrade", {"to_max": True} if equipment == "器材一键满级" else {})
+        if equipment.startswith(("器材", "升级器材")):
+            raise TourError("请单独发送 /升级器材 或 /器材一键满级，查看价格用 /我的猪猪乐队 器材。")
     if section == "band":
         if not value:
             return TourRequest("band", {})
@@ -152,10 +179,8 @@ def parse_tour_request(
             return TourRequest(
                 "characters" if head == "角色" else "members", {"page": _number(tail or "1", 100000, "页码")}
             )
-        if value in {"器材", "器材 升级", "器具", "解散"}:
-            return TourRequest(
-                {"器材": "equipment", "器材 升级": "upgrade", "器具": "tools", "解散": "archive"}[value], {}
-            )
+        if value in {"器具", "解散"}:
+            return TourRequest("tools" if value == "器具" else "archive", {})
         if head == "制作":
             name, _, quantity = tail.partition(" ")
             return TourRequest(
@@ -166,11 +191,13 @@ def parse_tour_request(
                 },
             )
     if section == "tour":
-        if head in {"自动", "自动巡演", "自动配队", "一键配队"}:
+        if value == "自动":
+            return TourRequest("auto_tour", {"theme": "", "temporary": True})
+        if head in {"自动", "自动巡演", "自动配队", "一键配队", "配队"}:
             if not tail:
                 raise TourError("请填写喜欢的乐队名，例如：/猪猪巡演 自动 Pastel＊Palettes。")
             return TourRequest(
-                "auto_roster" if head in {"自动配队", "一键配队"} else "auto_tour",
+                "auto_roster" if head in {"自动配队", "一键配队", "配队"} else "auto_tour",
                 {"theme": resolve_definition(tail, THEMES_BY_ID, label="乐队")},
             )
         if value in {"", "排练", "预览", "出发", "继续", "一键", "结束", "场地", "主题", "合奏"}:

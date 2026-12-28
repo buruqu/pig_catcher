@@ -4,7 +4,7 @@
 {%- endmacro %}
 
 {% macro asset_media_state(state, kind='猪猪') -%}
-<div class="asset-media-state">{{ asset_icon(state) }}<span>{% if state == 'private' %}授权已撤回{% elif state == 'hidden' %}群专属 · 尚未发现{% elif state == 'unseen' %}尚未发现{% elif state == 'animated' %}动态{{ kind }}<br>详情查看{% else %}图片暂缺{% endif %}</span></div>
+<div class="asset-media-state">{{ asset_icon(state) }}<span>{% if state == 'private' %}授权已撤回{% elif state == 'hidden' %}群专属 · 尚未发现{% elif state == 'unseen' %}尚未发现{% elif state == 'animated' %}动态{{ kind }}<br>图片暂缺{% else %}图片暂缺{% endif %}</span></div>
 {%- endmacro %}
 
 {% macro asset_body(body_label, extreme_label='') -%}

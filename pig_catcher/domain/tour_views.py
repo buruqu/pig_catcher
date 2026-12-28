@@ -42,6 +42,7 @@ class TourView(DispatchView):
             page_count=base.page_count,
             achievement_title=base.achievement_title,
             achievement_frame=base.achievement_frame,
+            theme_mode=base.theme_mode,
             achievement_badge=base.achievement_badge,
             achievement_badges=base.achievement_badges,
             achievement_badge_capacity=base.achievement_badge_capacity,

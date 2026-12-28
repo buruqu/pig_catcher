@@ -25,14 +25,16 @@ class InventoryQuery:
     page: int = 1
     rarity: int | None = None
     sort: str = "价值"
+    collectibles_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class CatalogQuery:
-    """猪猪图鉴品质与未发现筛选。"""
+    """默认展示整册，仅明确填写“第N页”时分页。"""
 
     rarity: int | None = None
     undiscovered_only: bool = False
+    page: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,6 +288,19 @@ def _positive_page(value: str) -> int:
     return page
 
 
+def _query_filter(token: str) -> str:
+    """仅用于只读查询，兼容手机全角标点和常见的星级写法。"""
+    token = token.replace("＝", "=").replace("：", "=").replace(":", "=")
+    if token in ("未收集", "未发现"):
+        return "品质=未收集"
+    label = token.removeprefix("品质=")
+    if label.endswith("星") and len(label) == 2:
+        digit = label[0].translate(str.maketrans("一二三四五六", "123456"))
+        if digit.isdecimal():
+            return "品质=" + digit
+    return token
+
+
 def _rarity(value: str) -> int:
     try:
         rarity = int(value)
@@ -309,7 +324,14 @@ def _parse_inventory_query(
     page_seen = False
     rarity_seen = False
     sort_seen = False
+    collectibles_only = False
     for token in str(arguments or "").split():
+        if asset_label == "美食" and token in {"藏品", "藏品美食"}:
+            if collectibles_only:
+                raise DomainValidationError("藏品筛选不能重复填写。")
+            collectibles_only = True
+            continue
+        token = _query_filter(token)
         if token.startswith("品质="):
             if rarity_seen:
                 raise DomainValidationError("品质筛选不能重复填写。")
@@ -330,7 +352,7 @@ def _parse_inventory_query(
             raise DomainValidationError(f"无法识别{asset_label}背包参数“{token}”。")
         page = _positive_page(token)
         page_seen = True
-    return InventoryQuery(page=page, rarity=rarity, sort=sort)
+    return InventoryQuery(page=page, rarity=rarity, sort=sort, collectibles_only=collectibles_only)
 
 
 def parse_inventory_query(arguments: str) -> InventoryQuery:
@@ -359,7 +381,15 @@ def parse_catalog_query(arguments: str) -> CatalogQuery:
     rarity: int | None = None
     undiscovered_only = False
     filter_seen = False
+    page = None
     for token in str(arguments or "").split():
+        if token.startswith("第") and token.endswith("页"):
+            number = token[1:-1]
+            if page is not None or not 1 <= len(number) <= 5 or not number.isdecimal() or int(number) == 0:
+                raise DomainValidationError("图鉴页码请填写一次，例如 第2页。")
+            page = int(number)
+            continue
+        token = _query_filter(token)
         if token.startswith("品质="):
             if filter_seen:
                 raise DomainValidationError("图鉴筛选不能重复填写。")
@@ -371,9 +401,10 @@ def parse_catalog_query(arguments: str) -> CatalogQuery:
             filter_seen = True
             continue
         if token.isdecimal():
-            raise DomainValidationError("图鉴已改为按品质一次展示全部内容，不需要填写页码。")
+            raise DomainValidationError("图鉴已改为按品质一次展示全部内容，不需要填写页码。分开看请用“第2页”。")
         raise DomainValidationError(f"无法识别图鉴参数“{token}”。")
     return CatalogQuery(
+        page=page,
         rarity=rarity,
         undiscovered_only=undiscovered_only,
     )
@@ -472,8 +503,13 @@ def _optional_rarity(token: str) -> int | None:
         return None
     if normalized in _RARITY_LABELS:
         return _RARITY_LABELS[normalized]
-    if normalized.isdecimal() and 1 <= int(normalized) <= 5:
-        return int(normalized)
+    if normalized.isdecimal():
+        try:
+            number = int(normalized)
+        except ValueError as exc:
+            raise DomainValidationError("品质数字过长，请填写一星至五星。") from exc
+        if 1 <= number <= 5:
+            return number
     return None
 
 
@@ -517,7 +553,7 @@ def parse_batch_sale_query(arguments: str) -> BatchSaleQuery:
 def parse_batch_cook_query(arguments: str) -> BatchCookQuery:
     """解析 `/批量做菜 [一星|二星|三星|四星|五星]`。
 
-    指定品质时只做该品质的原料猪；不指定时处理全部一至五星非联动猪。
+    指定品质时只做该品质的原料猪；不指定时只处理符合批量规则的一至三星猪。
     """
 
     tokens = str(arguments or "").split()

@@ -10,6 +10,17 @@ from typing import Any
 from uuid import uuid4
 
 from ..config.model import CookingSection, EconomySection
+from ..domain.birthdays import BIRTHDAY_FOODS
+from ..domain.christmas import FEAST_EFFECT, FEAST_ID, santa_cooking
+from ..domain.collectible_food import (
+    ALICE_DURATION_MINUTES,
+    ALICE_IMAGE,
+    COLLECTIBLE_LABEL,
+    COLLECTIBLE_PREFIX,
+    COLLECTIBLE_TEMPLATES,
+    food_label,
+    parse_collectible_reference,
+)
 from ..domain.display import format_weight
 from ..domain.economy import (
     COOK_COIN_REWARDS,
@@ -27,6 +38,7 @@ from ..domain.economy import (
     scale_food_attributes,
     upgrade_type_by_name,
 )
+from ..domain.effect_display import display_effects, probability_effects
 from ..domain.enums import AssetKind, Rarity, ReceiptSendStatus, UpgradeType
 from ..domain.errors import (
     AmbiguousFoodSelectorError,
@@ -101,6 +113,7 @@ from ..domain.food_effects import (
     resolve_food_effect,
 )
 from ..domain.food_lottery import YILU_LOTTERY
+from ..domain.food_templates import ALICE_EFFECT, BIRTHDAY_EFFECT
 from ..domain.gameplay import (
     ItemDefinition,
     item_by_id,
@@ -113,6 +126,7 @@ from ..domain.mid_autumn import (
     mooncake_cook_chance,
 )
 from ..domain.mirror_food import GROUP_WATER_MIRROR, HISTORY_MIRROR_CATCH, mirrored_history_weights
+from ..domain.mirrors import ALICE_FOOD_ID, BEIJING
 from ..domain.models import CommandIdentity, CommandReceipt
 from ..domain.ports import Clock, MessageKeyFactory, RandomSource, SystemClock, SystemRandomSource
 from ..domain.quota import catch_quota_window
@@ -125,6 +139,8 @@ from ..domain.rules import (
 )
 from ..domain.selectors import parse_asset_selector
 from ..domain.short_codes import is_valid_short_code, new_short_code
+from ..domain.sp_bands import SP_BANDS
+from ..domain.sp_desserts import DESSERT_BY_TEMPLATE
 from ..domain.special_content import (
     GOJO_EXCLUSIVE_FOOD_TEMPLATE_IDS,
     GOJO_PIG_TEMPLATE_ID,
@@ -136,6 +152,7 @@ from ..domain.special_content import (
     SUKUNA_PIG_TEMPLATE_ID,
     TECHNIQUE_DOMAIN_GOJO_BYPASS,
 )
+from ..domain.tour_catalog import THEMES_BY_ID
 from ..domain.xixi_feast import DANIYA_BIRTHDAY_FEAST, XIXI_SIX_STAR_COOK, XIXI_STAR_CHEESE_LOTTERY
 from ..infrastructure.database import DatabaseSession, PigCatcherDatabase
 from ..infrastructure.repositories import (
@@ -148,6 +165,7 @@ from ..infrastructure.repositories import (
     TechniqueRepository,
 )
 from ..infrastructure.repositories.activity_locks import require_unoccupied
+from ..infrastructure.repositories.collectible_food import find_collectible
 from ..infrastructure.repositories.feasts import moon_discount_active, settle_clover_cook, start_clover, start_moon
 from ..version import RULESET_VERSION
 from .command_state import (
@@ -157,9 +175,11 @@ from .command_state import (
     validate_existing_receipt,
 )
 from .food_supplies import grant_food_supply_pack
-from .gameplay import PigView, _cooldown_remaining, _safe_datetime, pig_view_from_row
+from .gameplay import PigView, _cooldown_remaining, _safe_datetime, ambiguous_pig_message, pig_view_from_row
 from .item_bag import ItemBagService
+from .mini_mirror import mini_status
 from .receipts import request_fingerprint
+from .sp_tour import grant_birthday_chances
 from .veteran_rewards import settle_veteran_rewards
 
 _COOK_COMMAND = "pig-catcher.cook"
@@ -223,6 +243,22 @@ class FoodView:
     source_pig_short_code: str
     recipe_tags: tuple[str, ...]
     is_favorite: bool = False
+    source_pig_edition_code: str = ""
+    is_collectible: bool = False
+    birthday_date: str = ""
+    admin_gift: bool = False
+
+    @property
+    def is_birthday(self) -> bool:
+        return self.template_id in BIRTHDAY_FOODS
+
+    @property
+    def display_label(self) -> str:
+        return food_label(self.template_id, self.display_name, admin=self.admin_gift)
+
+    @property
+    def is_collectible_food(self) -> bool:
+        return self.template_id in COLLECTIBLE_TEMPLATES
 
     @property
     def stars(self) -> str:
@@ -234,7 +270,8 @@ class FoodView:
 
     @property
     def selector(self) -> str:
-        return f"{self.display_name}#{self.short_code}"
+        prefix = COLLECTIBLE_PREFIX if self.is_collectible else ""
+        return f"{prefix}{self.display_label}#{self.short_code}"
 
     @property
     def fat_label(self) -> str:
@@ -242,11 +279,14 @@ class FoodView:
 
     @property
     def source_selector(self) -> str:
+        if self.birthday_date and self.is_birthday:
+            return f"{self.birthday_date[:4]}年 {BIRTHDAY_FOODS[self.template_id].character}生日祭"
+        if self.admin_gift and not self.source_pig_name:
+            return "猪管赠礼"
         if not self.source_pig_name:
             return "未知原料"
-        if not self.source_pig_short_code:
-            return self.source_pig_name
-        return f"{self.source_pig_name}#{self.source_pig_short_code}"
+        code = self.source_pig_edition_code or self.source_pig_short_code
+        return f"{self.source_pig_name}#{code}" if code else self.source_pig_name
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,7 +341,7 @@ class CookingResult:
 
 @dataclass(frozen=True, slots=True)
 class FoodInventoryPage:
-    """A filtered page of active food instances."""
+    """一页可用美食和已核实的藏品。"""
 
     display_name: str
     page: int
@@ -311,6 +351,7 @@ class FoodInventoryPage:
     rarity: int | None
     sort: str
     foods: tuple[FoodView, ...]
+    collectibles_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +427,7 @@ class EatConfirmationRequest:
 
     food: FoodView
     expires_at: str
+    effect_preview: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -564,12 +606,19 @@ def _json_strings(value: object, *, label: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in parsed if item.strip())
 
 
-def food_view_from_row(row: Mapping[str, object]) -> FoodView:
+def food_view_from_row(row: Mapping[str, object], *, show_collectible: bool = False) -> FoodView:
     """Convert a repository row into a stable food DTO."""
 
+    dessert = DESSERT_BY_TEMPLATE.get(str(row["template_id"]))
+    archive_code = str(row.get("collectible_code") or "") if show_collectible else ""
+    image = str(row.get("image_relpath") or "")
+    if dessert:
+        image = dessert.image_relpath if row.get("media_visible") else ""
+    if row["template_id"] == ALICE_FOOD_ID:
+        image = ALICE_IMAGE if row.get("media_visible") else ""
     return FoodView(
         food_instance_id=str(row["food_instance_id"]),
-        short_code=str(row["short_code"]),
+        short_code=archive_code or str(row["short_code"]),
         scope_id=str(row["scope_id"]),
         owner_player_id=str(row["owner_player_id"]),
         owner_display_name=str(row.get("owner_display_name") or ""),
@@ -577,29 +626,35 @@ def food_view_from_row(row: Mapping[str, object]) -> FoodView:
         template_version=int(row["template_version"]),
         rarity=int(row["rarity"]),
         display_name=str(row["display_name_snapshot"]),
-        description=str(row.get("description") or ""),
+        description=COLLECTIBLE_LABEL if archive_code else str(row.get("description") or ""),
         portion_weight=float(row["portion_weight"]),
         fat_category=str(row["fat_category"]),
         official_value=int(row["official_value"]),
-        effect_id=str(row.get("effect_id") or ""),
-        effect_params=_json_object(
+        effect_id="" if archive_code else str(row.get("effect_id") or ""),
+        effect_params={} if archive_code else _json_object(
             row.get("effect_params_json"),
             label="美食效果参数",
         ),
         acquired_at=str(row["acquired_at"]),
-        image_relpath=str(row.get("image_relpath") or ""),
+        image_relpath=image,
         image_fit=str(row.get("image_fit") or "contain"),
         media_format=str(row.get("media_format") or "PNG"),
         is_animated=bool(row.get("is_animated") or False),
         frame_count=int(row.get("frame_count") or 1),
-        media_visible=bool(row.get("media_visible", True)),
+        media_visible=bool(row.get("media_visible", not dessert)),
         source_pig_name=str(row.get("source_pig_name") or ""),
         source_pig_short_code=str(row.get("source_pig_short_code") or ""),
+        source_pig_edition_code=(
+            f"{row['source_pig_edition_number']:08d}" if row.get("source_pig_edition_number") else ""
+        ),
         recipe_tags=_json_strings(
             row.get("recipe_tags_json"),
             label="美食食谱标签",
         ),
         is_favorite=bool(row.get("is_favorite") or False),
+        is_collectible=bool(archive_code),
+        birthday_date=str(row.get("birthday_date") or ""),
+        admin_gift=bool(row.get("admin_gift")),
     )
 
 
@@ -644,8 +699,16 @@ def format_cooking_summary(result: CookingResult) -> str:
     item = result.item_name or "无"
     if result.item_name:
         item += f"（连续使用队列剩余 {result.item_remaining_uses} 次）"
-    effect_text = f"\n美食加成：{'；'.join(result.effect_summaries)}" if result.effect_summaries else ""
-    excluded_text = f"\n互斥未叠加：{'；'.join(result.excluded_summaries)}" if result.excluded_summaries else ""
+    effect_text = (
+        f"\n美食加成：{'；'.join(display_effects(result.effect_summaries, cooking=True))}"
+        if result.effect_summaries
+        else ""
+    )
+    excluded_text = (
+        f"\n互斥未叠加：{'；'.join(display_effects(result.excluded_summaries, cooking=True))}"
+        if result.excluded_summaries
+        else ""
+    )
     veteran_text = (
         "\n资深里程碑："
         + "、".join(f"Lv.{level}" for level in result.veteran_reward_levels)
@@ -660,8 +723,8 @@ def format_cooking_summary(result: CookingResult) -> str:
     ]
     if result.item_name:
         probability_source_parts.append(f"道具·{result.item_name}")
-    if result.effect_summaries:
-        probability_source_parts.append(f"美食加成 ×{len(result.effect_summaries)}")
+    if applied := probability_effects(result.effect_summaries):
+        probability_source_parts.append(f"美食加成 ×{len(applied)}")
     probability_sources = (
         "六星菜独占规则（等级、升级、道具与其他菜品均未参与）"
         if result.exclusive_effect_active
@@ -705,15 +768,21 @@ def format_batch_cooking_summary(result: BatchCookingResult) -> str:
 def format_food_detail_summary(food: FoodView) -> str:
     """Return a complete text fallback for one food."""
 
-    effect = effect_summary(food.effect_id, food.effect_params)
+    effect = "已使用，无可用效果" if food.is_collectible else effect_summary(food.effect_id, food.effect_params)
+    restriction = " · 不可转赠、交易或出售" if food.admin_gift or food.is_birthday else ""
+    collection = ""
+    if food.is_collectible_food:
+        state = "已使用，仅供展示" if food.is_collectible else "可享用一次，享用后留存"
+        collection = f"藏品美食 · {state}　/美食背包 藏品\n"
     return (
         "【美食详情】\n"
-        f"{food.stars} {food.display_name}（{food.rarity_name}）\n"
+        f"{food.stars} {food.display_label}（{food.rarity_name}）\n"
+        f"{collection}"
         f"编号：{food.selector}{'（已收藏保护）' if food.is_favorite else ''}\n"
         f"份量：{format_weight(food.portion_weight, include_base=True)}\n"
         f"肥瘦：{food.fat_label}\n"
-        f"官方价值：{food.official_value} 猪币\n"
-        f"原料：{food.source_selector}\n"
+        f"官方价值：{food.official_value} 猪币{restriction}\n"
+        f"{'赠送来源' if food.is_birthday or food.admin_gift else '原料'}：{food.source_selector}\n"
         f"效果：{effect}\n"
         f"获得时间：{food.acquired_at}\n"
         f"描述：{food.description}"
@@ -724,7 +793,7 @@ def format_food_inventory_summary(result: FoodInventoryPage) -> str:
     """Return a concise food inventory fallback."""
 
     lines = [
-        "【美食背包】",
+        "【藏品美食】" if result.collectibles_only else "【美食背包】",
         f"玩家：{result.display_name}",
         f"第 {result.page}/{result.page_count} 页；共 {result.total_count} 份；排序：{result.sort}",
     ]
@@ -736,6 +805,9 @@ def format_food_inventory_summary(result: FoodInventoryPage) -> str:
         lines.append(
             f"{food.stars} {food.selector}｜{format_weight(food.portion_weight)}｜"
             f"{food.fat_label}｜{food.official_value}猪币"
+            + ("｜藏品美食 · 已使用" if food.is_collectible else
+               "｜藏品美食 · 可享用" if food.is_collectible_food else "")
+            + ("｜已收藏保护" if food.is_favorite and not food.is_collectible else "")
         )
     return "\n".join(lines)
 
@@ -777,7 +849,10 @@ def format_eat_summary(result: EatResult) -> str:
         coin = f"；从 {result.group_rewarded_players} 名群友处共收到 {result.group_coin_total} 猪币"
     else:
         coin = f"；额外 +{result.effect.coin_bonus} 猪币" if result.effect.coin_bonus else ""
-    uses = f"\n效果可用次数：{result.effect.granted_uses} 次" if result.effect.granted_uses > 1 else ""
+    uses = (
+        f"\n效果可用次数：{result.effect.granted_uses} 次"
+        if result.effect.granted_uses > 1 and not result.food.is_birthday else ""
+    )
     veteran = (
         "\n资深里程碑："
         + "、".join(f"Lv.{level}" for level in result.veteran_reward_levels)
@@ -793,6 +868,8 @@ def format_eat_summary(result: EatResult) -> str:
             quantity = int(item.get("quantity") or 1)
             reward_lines.append(f"{name}#{code}" if code else f"{name} ×{quantity}")
     rewards = "\n已到账：\n" + "\n".join(reward_lines) if reward_lines else ""
+    if result.food.is_collectible_food:
+        rewards += "\n已保留为藏品美食，发 /美食背包 藏品 查看。"
     return (
         "【美食品鉴】\n"
         f"已吃掉 {result.food.stars} {result.food.selector}\n"
@@ -903,7 +980,7 @@ def format_store_summary(result: StorePage) -> str:
             f"【猪猪商城 · {result.shop_section}】",
             f"玩家：{result.display_name}；余额：{result.coin_balance} 猪币",
             f"独立分区：{result.shop_section}；共 {result.total_count} 件专属器具",
-            "购买后器具会直接进入对应玩法库存；原有材料制作入口继续保留。",
+            "购买后器具会直接进入对应玩法库存。",
             "器具请在对应玩法流程中选择，不使用 /使用道具。",
         ]
         if not result.products:
@@ -1505,6 +1582,10 @@ class EconomyService:
         idempotency handling, and player touch.
         """
 
+        if source.sp_band:
+            raise CookingTemplateError("SP 乐队猪不能做菜，可以带它去巡演。原料和道具都已保留。")
+        if source.edition_series.startswith("mirror:") or source.template_id.startswith("pig-mirror-"):
+            raise CookingTemplateError("奇镜猪不能做菜。原料和道具都已保留，可用 /展示猪猪 重看登场。")
         upgrades = await self.repository.get_upgrade_levels(
             session,
             player_id=identity.player_id,
@@ -1539,6 +1620,12 @@ class EconomyService:
             action_type="visual",
         )
         is_gojo_pig = source.template_id == GOJO_PIG_TEMPLATE_ID
+        christmas_meal = santa_cooking(source.template_id, datetime.fromisoformat(now))
+        if christmas_meal:
+            # 固定出餐，保留排队的菜品、已装备道具和改品质的成就券。
+            active_effects = ()
+            apply_armed_item = False
+            achievement_cook_tickets = frozenset()
         # 六星菜独占效果：回到未受属性、等级、厨具、道具和普通菜影响的基础层。
         exclusive_effect_active = has_compatible_exclusive_cook_effect(
             active_effects,
@@ -1589,9 +1676,8 @@ class EconomyService:
             )
         )
         applied_item = armed_item if item_compatible else None
-        if domain_gojo_bypass:
-            # 隐藏彩蛋：领域展开留下的一次许可直接突破无下限，并保证本次
-            # 五星结果进入五条猪专属菜池；其他道具与菜品队列均保留。
+        if domain_gojo_bypass or christmas_meal:
+            # 五条领域许可与圣诞专属菜都直接锁定五星。
             applied_item = None
             weights = normalize_weights((0, 0, 0, 0, 100, 0))
             effect_application = apply_cooking_effects(
@@ -1632,7 +1718,7 @@ class EconomyService:
             session,
             player_id=identity.player_id,
         )
-        if six_star_progress_stacks and not (exclusive_effect_active or domain_gojo_bypass):
+        if six_star_progress_stacks and not (exclusive_effect_active or domain_gojo_bypass or christmas_meal):
             progressed_weights = apply_six_star_progress(
                 weights,
                 stacks=six_star_progress_stacks,
@@ -1652,13 +1738,13 @@ class EconomyService:
                     ),
                     skipped_summaries=effect_application.skipped_summaries,
                 )
-        elif six_star_progress_stacks:
+        elif six_star_progress_stacks and not christmas_meal:
             effect_application = replace(
                 effect_application,
                 skipped_summaries=effect_application.skipped_summaries
                 + ("达妮娅泡泡云冻永久概率加成本次受六星菜独占规则影响，未参与结算。",),
             )
-        if window_resonance is not None and not (exclusive_effect_active or domain_gojo_bypass):
+        if window_resonance is not None and not (exclusive_effect_active or domain_gojo_bypass or christmas_meal):
             resonance_bonus = 3.07 + int(window_resonance["cook_bonus_basis_points"]) / 100.0
             weights = add_six_star_probability_points(
                 weights,
@@ -1674,7 +1760,7 @@ class EconomyService:
                     f"（基础3.07，抓猪累计{int(window_resonance['cook_bonus_basis_points']) / 100:g}）。",
                 ),
             )
-        elif window_resonance is not None:
+        elif window_resonance is not None and not christmas_meal:
             effect_application = replace(
                 effect_application,
                 skipped_summaries=effect_application.skipped_summaries
@@ -1773,7 +1859,9 @@ class EconomyService:
         desired_affinity = source.fat_category
         special_food_roll: float | None = None
         mooncake_roll: float | None = None
-        special_template_id = ""
+        special_template_id = FEAST_ID if christmas_meal else ""
+        if christmas_meal:
+            cook_effect_summaries.append("圣诞老人猪送来五星圣诞大餐！吃菜可拆十份礼物，道具与排队效果已保留。")
         if source.rarity == 6 and int(output_rarity) == 6:
             paired_template_id = source.paired_food_template_id
             candidates = [candidate for candidate in templates if str(candidate["template_id"]) == paired_template_id]
@@ -2299,9 +2387,7 @@ class EconomyService:
         identity: CommandIdentity,
         selector_text: str,
     ) -> FoodView:
-        """Resolve one active food owned by the current-group player."""
-
-        parse_asset_selector(selector_text)
+        """查看本群自有美食与已用藏品。"""
         now = iso_timestamp(self.clock.now())
         async with self.database.transaction() as session:
             await self.framework_repository.touch_identity(
@@ -2318,8 +2404,9 @@ class EconomyService:
         page: int,
         rarity: int | None,
         sort: str,
+        collectibles_only: bool = False,
     ) -> FoodInventoryPage:
-        """Read one active-food inventory page."""
+        """读取一页背包或单独筛选藏品。"""
 
         page_size = self.cooking.inventory_page_size
         now = iso_timestamp(self.clock.now())
@@ -2334,6 +2421,7 @@ class EconomyService:
                 player_id=identity.player_id,
                 rarity=rarity,
                 sort=sort,
+                collectibles_only=collectibles_only,
                 limit=page_size,
                 offset=(page - 1) * page_size,
             )
@@ -2346,7 +2434,8 @@ class EconomyService:
             page_size=page_size,
             rarity=rarity,
             sort=sort,
-            foods=tuple(food_view_from_row(row) for row in rows),
+            foods=tuple(food_view_from_row(row, show_collectible=True) for row in rows),
+            collectibles_only=collectibles_only,
         )
 
     async def food_catalog(
@@ -2387,7 +2476,9 @@ class EconomyService:
             entries=tuple(_catalog_entry_from_row(row) for row in rows),
         )
 
-    async def eat(self, identity: CommandIdentity, selector_text: str) -> EatResult:
+    async def eat(
+        self, identity: CommandIdentity, selector_text: str, *, expected_food_id: str | None = None,
+    ) -> EatResult:
         """Consume one food after validating its registered effect."""
 
         await self._expire_stale_offers()
@@ -2432,7 +2523,15 @@ class EconomyService:
                 identity,
                 normalized_selector,
             )
+            if expected_food_id and food.food_instance_id != expected_food_id:
+                raise AssetStateConflictError("待确认的美食已变更，请重新发送吃菜指令。")
             effect = self._food_effect(food, now=now_datetime)
+            if food.is_birthday or effect.queued_effect_id == BIRTHDAY_EFFECT:
+                effect = await self._birthday_effect(session, food)
+            if food.template_id == ALICE_FOOD_ID or effect.queued_effect_id == ALICE_EFFECT:
+                if food.template_id != ALICE_FOOD_ID or effect.queued_effect_id != ALICE_EFFECT:
+                    raise FoodEffectError("苏打冻与奇镜效果不匹配。")
+                effect = await self._alice_feast_effect(session, food, now_datetime)
             if effect.queued_effect_id == HISTORY_MIRROR_CATCH:
                 history = await session.fetch_all(
                     """SELECT p.rarity FROM command_receipts r JOIN pig_instances p
@@ -2450,9 +2549,15 @@ class EconomyService:
             elif effect.queued_effect_id == GROUP_WATER_MIRROR:
                 await session.execute(
                     """INSERT INTO water_mirror_targets
-                       (source_food_id,scope_id,receiver_id,catcher_id,remaining,created_at)
-                       SELECT ?,scope_id,?,player_id,2,? FROM players WHERE scope_id=?""",
-                    (food.food_instance_id, identity.player_id, now, identity.scope.value),
+                       (source_food_id,scope_id,receiver_id,catcher_id,remaining,created_at,expires_at)
+                       SELECT ?,scope_id,?,player_id,2,?,? FROM players WHERE scope_id=?""",
+                    (
+                        food.food_instance_id,
+                        identity.player_id,
+                        now,
+                        self._next_same_window_effect_expiry(now_datetime),
+                        identity.scope.value,
+                    ),
                 )
             overflow_active = False
             reward_payload: dict[str, object] = {}
@@ -2727,13 +2832,14 @@ class EconomyService:
             )
             if not consumed:
                 raise AssetStateConflictError("美食已不在有效背包中，本次品鉴未结算。")
-            await self.social_repository.clear_showcase_asset(
-                session,
-                player_id=identity.player_id,
-                asset_kind=AssetKind.FOOD,
-                asset_instance_id=food.food_instance_id,
-                now=now,
-            )
+            if not food.is_collectible_food:
+                await self.social_repository.clear_showcase_asset(
+                    session,
+                    player_id=identity.player_id,
+                    asset_kind=AssetKind.FOOD,
+                    asset_instance_id=food.food_instance_id,
+                    now=now,
+                )
             effect_entry_id = ""
             personal_effect_entry_id = ""
             roulette_available_spins = 0
@@ -2744,6 +2850,7 @@ class EconomyService:
                 PERMANENT_SIX_STAR_PROGRESS,
                 GROUP_COIN_TRIBUTE,
                 MID_AUTUMN_COIN_REWARD,
+                FEAST_EFFECT,
                 FOOD_SUPPLY_PACK,
                 YILU_LOTTERY,
                 XIXI_STAR_CHEESE_LOTTERY,
@@ -2756,6 +2863,8 @@ class EconomyService:
                 MOON_FEAST,
                 *GROUP_EFFECT_IDS,
                 GROUP_WATER_MIRROR,
+                ALICE_EFFECT,
+                BIRTHDAY_EFFECT,
             }:
                 effect_entry_id = self._new_identifier()
                 if effect.queued_effect_id == EXTRA_CATCHES:
@@ -2879,6 +2988,17 @@ class EconomyService:
                     effect_id=effect.queued_effect_id,
                 )
                 effect = replace(effect, summary=reward_payload["summary"])
+            elif effect.queued_effect_id == FEAST_EFFECT:
+                from .christmas import grant_christmas_feast
+
+                if food.template_id != FEAST_ID or food.rarity != 5:
+                    raise FoodEffectError("圣诞大餐模板与奖励不匹配，美食未消耗。")
+                reward_payload = await grant_christmas_feast(
+                    session, identity=identity, food_id=food.food_instance_id,
+                    now=now, random_source=self.random_source,
+                )
+                # 猪币走下方统一的品鉴入账，同一回执只产生一笔合计流水。
+                effect = replace(effect, summary=reward_payload["summary"], coin_bonus=reward_payload["coins"])
             elif effect.queued_effect_id == YILU_LOTTERY:
                 from .food_lottery import grant_food_lottery
 
@@ -2999,6 +3119,8 @@ class EconomyService:
                 now=now,
             )
             coin_balance = veteran_reward.balance_after
+            if food.is_collectible_food:
+                effect = replace(effect, expires_at=effect_expires_at)
             payload = {
                 "food_instance_id": food.food_instance_id,
                 "base_experience": base_experience,
@@ -3061,6 +3183,20 @@ class EconomyService:
                 ),
                 now=now,
             )
+            if food.is_birthday:
+                await grant_birthday_chances(
+                    session, scope_id=identity.scope.value, player_id=identity.player_id,
+                    receipt_id=receipt.receipt_id, food_instance_id=food.food_instance_id,
+                    band=str(effect.queued_effect_params["band"]), now=now,
+                )
+            if food.template_id == ALICE_FOOD_ID:
+                table = "admin_alice_feasts" if food.admin_gift else "alice_feasts"
+                await session.execute(
+                    f"""INSERT INTO {table}(receipt_id,scope_id,player_id,food_instance_id,started_at,expires_at)
+                       VALUES(?,?,?,?,?,?)""",
+                    (receipt.receipt_id, identity.scope.value, identity.player_id, food.food_instance_id,
+                     now, effect.expires_at),
+                )
             return EatResult(
                 food=food,
                 receipt=receipt,
@@ -3278,6 +3414,58 @@ class EconomyService:
                 receipt=receipt,
             )
 
+    @staticmethod
+    async def _birthday_effect(session: DatabaseSession, food: FoodView) -> FoodEffectOutcome:
+        spec = BIRTHDAY_FOODS.get(food.template_id)
+        if (
+            not spec or food.effect_id != BIRTHDAY_EFFECT or food.effect_params
+            or food.official_value != 0 or food.rarity != 6 or food.display_name != spec.food_name
+        ):
+            raise FoodEffectError("生日蛋糕与赠礼记录不符，未消耗。")
+        if food.admin_gift:
+            grant = await session.fetch_one(
+                """SELECT band FROM admin_collectible_food_grants WHERE scope_id=? AND player_id=?
+                   AND food_instance_id=? AND identity=? AND template_id=? AND event_date=''""",
+                (food.scope_id, food.owner_player_id, food.food_instance_id, spec.identity, food.template_id),
+            )
+        else:
+            grant = await session.fetch_one(
+                """SELECT band FROM birthday_gifts WHERE scope_id=? AND player_id=? AND food_instance_id=?
+                   AND identity=? AND event_date=?""",
+                (food.scope_id, food.owner_player_id, food.food_instance_id, spec.identity, food.birthday_date),
+            )
+        if not grant or grant["band"] not in SP_BANDS:
+            raise FoodEffectError("生日蛋糕缺少有效发放记录，未消耗。")
+        band = grant["band"]
+        return FoodEffectOutcome(
+            summary=f"{THEMES_BY_ID[band].band_name} · 获得 10 次 SP 邂逅机会，每次 2%。",
+            queued_effect_id=BIRTHDAY_EFFECT, queued_effect_params={"band": band}, granted_uses=10,
+        )
+
+    @staticmethod
+    async def _alice_feast_effect(
+        session: DatabaseSession, food: FoodView, now: datetime,
+    ) -> FoodEffectOutcome:
+        """在消费前检查本群加成，确认与直接食用均由同一写事务复核。"""
+        grant = await session.fetch_one(
+            """SELECT 1 FROM alice_dessert_grants WHERE scope_id=? AND food_instance_id=?""",
+            (food.scope_id, food.food_instance_id),
+        )
+        if (not grant and not food.admin_gift) or food.official_value != 0 or food.rarity != 6:
+            raise FoodEffectError("苏打冻发放记录不符，未消耗。")
+        active = await mini_status(session, food.scope_id, _safe_datetime(now))
+        if active.feast_until:
+            end = active.feast_until.astimezone(BEIJING)
+            raise FoodEffectError(f"本群苏打冻加成已生效，至北京时间 {end:%m-%d %H:%M:%S}，本次未消耗。")
+        end = _safe_datetime(now) + timedelta(minutes=ALICE_DURATION_MINUTES)
+        return FoodEffectOutcome(
+            summary=f"开启本群萝莉奇镜30分钟，至北京时间 {end.astimezone(BEIJING):%m-%d %H:%M:%S}。"
+                    "普通六星中爱丽丝猪占30%，期间新抓的猪为小体型。",
+            queued_effect_id=ALICE_EFFECT,
+            granted_uses=1,
+            expires_at=iso_timestamp(end),
+        )
+
     async def eat_or_confirm(
         self,
         identity: CommandIdentity,
@@ -3321,6 +3509,13 @@ class EconomyService:
                 raise AssetStateConflictError(f"“{selector.name}”的全部实例都已收藏保护，请先取消收藏。")
             selected = food_view_from_row(eligible[0])
             if len(eligible) == 1:
+                preview = ""
+                if selected.is_birthday:
+                    preview = (await self._birthday_effect(session, selected)).summary
+                elif selected.template_id == ALICE_FOOD_ID:
+                    preview = (await self._alice_feast_effect(session, selected, now_datetime)).summary
+                elif selected.is_collectible_food:
+                    preview = selected.description
                 expires_at = iso_timestamp(now_datetime + timedelta(seconds=30))
                 await self.repository.upsert_pending_food_confirmation(
                     session,
@@ -3333,9 +3528,10 @@ class EconomyService:
                 return EatConfirmationRequest(
                     food=selected,
                     expires_at=expires_at,
+                    effect_preview=preview,
                 )
         assert selected is not None
-        return await self.eat(identity, selected.selector)
+        return await self.eat(identity, selected.selector, expected_food_id=selected.food_instance_id)
 
     @staticmethod
     def _roulette_from_receipt(
@@ -3403,7 +3599,10 @@ class EconomyService:
                     player_id=identity.player_id,
                 )
                 return f"已取消食用最后一份“{selected_name}”。"
-            if str(pending["state"]) != "active" or pending["locked_trade_id"] is not None:
+            if (
+                str(pending["state"]) != "active" or pending["locked_trade_id"] is not None
+                or pending["scope_id"] != identity.scope.value or pending["owner_player_id"] != identity.player_id
+            ):
                 await self.repository.delete_pending_food_confirmation(
                     session,
                     player_id=identity.player_id,
@@ -3411,7 +3610,7 @@ class EconomyService:
                 return "待确认美食已不在可用背包中，本次确认已退出。"
             selected_selector = f"{selected_name}#{str(pending['short_code'])}"
 
-        result = await self.eat(identity, selected_selector)
+        result = await self.eat(identity, selected_selector, expected_food_id=selected_instance_id)
         async with self.database.transaction() as session:
             await self.repository.delete_pending_food_confirmation(
                 session,
@@ -4019,7 +4218,8 @@ class EconomyService:
             )
             payload = {
                 "asset_kind": asset_kind,
-                "display_name": str(rows[0]["display_name_snapshot"]),
+                "display_name": food_label(str(rows[0]["template_id"]), str(rows[0]["display_name_snapshot"]))
+                if asset_kind == "food" else str(rows[0]["display_name_snapshot"]),
                 "target_count": len(rows),
                 "changed_count": changed_count,
                 "favorite": bool(favorite),
@@ -4134,6 +4334,8 @@ class EconomyService:
                     identity,
                     normalized_selector,
                 )
+                if food.is_birthday or food.admin_gift:
+                    raise AssetStateConflictError("这份赠品不能出售，食用后保留为藏品。")
                 asset_id = food.food_instance_id
                 display_name = food.display_name
                 selector_value = food.selector
@@ -4246,8 +4448,7 @@ class EconomyService:
         if not rows:
             raise PigNotFoundError(f"你的猪猪背包中找不到“{selector_text.strip()}”。")
         if len(rows) > 1:
-            candidates = "、".join(f"{row['display_name_snapshot']}#{row['short_code']}" for row in rows[:8])
-            raise AmbiguousPigSelectorError(f"“{selector.name}”有多只，请带短编号重试：{candidates}")
+            raise AmbiguousPigSelectorError(ambiguous_pig_message(selector.name, rows))
         return pig_view_from_row(rows[0])
 
     async def _resolve_food(
@@ -4256,16 +4457,22 @@ class EconomyService:
         identity: CommandIdentity,
         selector_text: str,
     ) -> FoodView:
-        selector = parse_asset_selector(selector_text)
+        reference = parse_collectible_reference(selector_text)
+        selector = parse_asset_selector(selector_text) if reference is None else None
         rows = await self.repository.find_active_foods(
-            session,
-            player_id=identity.player_id,
-            selector=selector,
-        )
+            session, player_id=identity.player_id, selector=selector,
+        ) if selector is not None else []
+        if not rows and (reference or (selector and not selector.short_code)):
+            name, code = reference or (selector.name, None)
+            archive = await find_collectible(session, player_id=identity.player_id, name=name, code=code)
+            if archive:
+                row = await self.repository.get_food_by_instance_id(session, food_instance_id=archive)
+                if row and row.get("collectible_code"):
+                    return food_view_from_row(row, show_collectible=True)
         if not rows:
             raise FoodNotFoundError(f"你的美食背包中找不到“{selector_text.strip()}”。")
         if len(rows) > 1:
-            candidates = "、".join(f"{row['display_name_snapshot']}#{row['short_code']}" for row in rows[:8])
+            candidates = "、".join(food_view_from_row(row).selector for row in rows[:8])
             raise AmbiguousFoodSelectorError(f"“{selector.name}”有多份，请带短编号重试：{candidates}")
         return food_view_from_row(rows[0])
 
@@ -4313,7 +4520,7 @@ class EconomyService:
             max_rarity=3,
         )
         if pig_instance_id is None:
-            raise PigNotFoundError("背包中没有可自动处理的 1 至 3 星猪猪；4 星以上请填写名称#短编号。")
+            raise PigNotFoundError("背包中没有可自动处理的 1 至 3 星猪猪；4 星以上请填写名称#编号。")
         row = await self.gameplay_repository.get_pig_by_instance_id(
             session,
             pig_instance_id=pig_instance_id,
@@ -4379,6 +4586,8 @@ class EconomyService:
         try:
             grant = resolve_food_effect(effect_id, food.effect_params)
         except FoodEffectError:
+            if effect_id == XIXI_STAR_CHEESE_LOTTERY:
+                raise
             grant = None
         if grant is not None:
             coin_bonus = 0

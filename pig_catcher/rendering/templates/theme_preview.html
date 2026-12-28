@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<style>
+:root {--font-family:{{ font_family }};}
+{{ theme_css|safe }}
+.theme-guide {
+  padding:40px 42px 30px; background:linear-gradient(155deg,#fffdf6 12%,var(--pale) 135%);
+  color:var(--ink); border-radius:28px; border:2px solid #fff;
+}
+.theme-heading {display:flex; justify-content:space-between; align-items:center; margin-bottom:27px}
+.theme-heading h1 {margin:6px 0 0; font-size:48px; line-height:1.24}
+.theme-heading small {font-size:23px; font-weight:700; letter-spacing:1px}
+.theme-current {padding:14px 26px; border-radius:36px; background:var(--ink); color:#fff9e3; font-size:28px; font-weight:700}
+.theme-samples {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px}
+.theme-sample {position:relative; border-radius:14px; isolation:isolate; text-align:center; overflow:hidden;
+  background:white; box-shadow:0 6px 15px #24173323; padding:0 0 86px}
+.theme-sample h2 {margin:19px 0 23px; text-align:left; font-size:33px; padding-left:29px}
+.theme-sample:has(>.cosmetic-stage) h2 {color:#fff; text-shadow:0 2px 4px #161639}
+.theme-sample .cosmetic-edge {border-width:16px}
+.theme-sample .cosmetic-plate {width:80%; margin:10px auto 0}
+.theme-portrait {display:block; width:254px; height:254px; margin:auto; border-radius:20px; object-fit:contain;
+  border:3px solid #fff1bb; background:white; box-shadow:0 5px 12px #170e2d38}
+.theme-sample--quest {padding-bottom:119px}
+.theme-sample--quest h2 {margin-bottom:9px}
+.theme-sample--quest .theme-portrait {
+  width:89%;height:322px;border:0;border-radius:0;background:none;box-shadow:none;
+  object-fit:contain;filter:drop-shadow(0 6px 5px #0a217348)
+}
+.theme-sample--quest .cosmetic-plate {width:89%;height:167px;display:grid;place-items:center;margin:12px auto 0}
+.theme-sample--quest .cosmetic-plate img {max-height:167px;object-fit:contain}
+.theme-commands {margin-top:28px; background:#ffffffed; border-radius:20px; padding:5px 22px; border:1px solid #241e4014}
+.theme-commands div {display:grid; grid-template-columns:287px auto; align-items:center; padding:17px 0; font-size:26px; color:#483b50}
+.theme-commands div+div {border-top:2px dotted #241e4026}
+.theme-commands b {font-size:29px; color:var(--ink)}
+.theme-guide footer {margin-top:21px; font-size:24px; line-height:1.5; text-align:center; font-weight:600}
+</style></head><body>
+{% from 'cosmetic_components.html' import cosmetic_frame, cosmetic_plate, outfit_style %}
+{% set cover = outfit_cover(frame.stage_band) %}
+{% set scene = frame.concert %}
+<main class="game-sheet theme-guide" style="--ink:{{ scene.ink }};--pale:{{ scene.light }}{% if cover %};{{ outfit_style(cover) }}{% endif %}"
+      data-pig-catcher-root data-render-ready="true" data-theme-mode="{{ mode }}">
+  <header class="theme-heading">
+    <div><small>{{ scene.group }}　·　{% if scene.theme|default('') and frame.stage_band.startswith('mirror-') %}{{ scene.theme }}　·　{% endif %}{{ frame.name }}{% if example %}（示例）{% endif %}</small><h1>主题背景</h1></div>
+    <span class="theme-current">当前模式：{{ labels[mode] }}</span>
+  </header>
+  <div class="theme-samples">
+    {% for choice in ('classic', 'stage') %}
+    {% set quest = frame.stage_band == 'mirror-alice' %}
+    {% set daytime = choice == 'classic' %}
+    <section class="theme-sample{% if quest %} theme-sample--quest{% elif cover %} theme-sample--sp theme-sample--{{ choice }}{% endif %}">
+      {% if cover %}
+      {{ cosmetic_frame(frame, classic=daytime) }}
+      <div class="sp-sample-top">
+        <h2>{{ labels[choice] }}</h2>
+        <img src="{{ frame.image_data_url }}" srcset="{{ cover.portrait }} 1x" alt="{{ scene.group }}">
+      </div>
+      {{ cosmetic_plate(plate) }}
+      {{ cosmetic_plate(cosmetic_detail('badge-sp-' ~ frame.stage_band, kind='badge')) }}
+      {% elif quest %}
+      {# 在预览卡中央放大同一张透明贴纸，让出小卡片的页眉位置。 #}
+      {% set backdrop = dict(frame, stage_data_url=scene.preview_day, concert=dict(scene, upper=scene.preview_night)) %}
+      {{ cosmetic_frame(backdrop, classic=daytime) }}
+      <h2>{{ labels[choice] }}</h2>
+      <img class="theme-portrait" src="{{ scene.salute if daytime else scene.play }}"
+           alt="{{ '敬礼的小小勇者' if daytime else '玩游戏的小小勇者' }}">
+      {{ cosmetic_plate(plate if daytime else cosmetic_detail('badge-mirror-alice', kind='badge')) }}
+      {% else %}
+      {{ cosmetic_frame(frame, classic=daytime) }}
+      <h2>{{ labels[choice] }}</h2>
+      <img class="theme-portrait" src="{{ poster or frame.image_data_url }}" alt="{{ scene.mascot }}">
+      {{ cosmetic_plate(cosmetic_detail('badge-mirror-clock', kind='badge')
+                        if not daytime and frame.stage_band == 'mirror-clock' else plate) }}
+      {% endif %}
+    </section>
+    {% endfor %}
+  </div>
+  <section class="theme-commands">
+    <div><b>/主题背景 经典</b><span>{{ '浅色舞台与角色半身像' if cover else '敬礼的勇者、像素云与爱心' if frame.stage_band == 'mirror-alice' else scene.day_label|default('浅色灯幕，细边框') }}</span></div>
+    <div><b>/主题背景 舞台</b><span>{{ '全景舞台与角色全身像' if cover else '掌机、霓虹都市与存档水晶' if frame.stage_band == 'mirror-alice' else scene.night_label|default('全幅舞台，专属底景') }}</span></div>
+    <div><b>/主题背景 自动</b><span>日常用经典，档案、佩戴和稀有展示用舞台</span></div>
+  </section>
+  <footer>{% if example %}发 /猪猪成就 装扮 查看套装，佩戴 SP 边框或奇镜边框后点亮对应背景。{% else %}本群单独保存，随时免费切换。称号、铭牌和展示位保持不变。{% endif %}</footer>
+</main></body></html>

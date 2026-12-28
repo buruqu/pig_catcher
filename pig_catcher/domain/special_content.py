@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from .christmas import FEAST_ID
 from .rules import normalize_weights
 
 KFC_PIG_TEMPLATE_ID = "pig-kfc-crazy-thursday"
@@ -19,6 +20,7 @@ GOJO_EXCLUSIVE_FOOD_TEMPLATE_IDS = (
 )
 SOURCE_EXCLUSIVE_FOOD_TEMPLATE_IDS = frozenset(
     {
+        FEAST_ID,
         KFC_FOOD_TEMPLATE_ID,
         SUKUNA_FOOD_TEMPLATE_ID,
         *GOJO_EXCLUSIVE_FOOD_TEMPLATE_IDS,

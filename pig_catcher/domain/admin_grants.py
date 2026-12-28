@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from .activity_achievements import ACTIVITY_REWARDS
-from .dispatch import MATERIALS
 from .errors import DomainValidationError
 from .feature_shop import FEATURE_SHOP_PRODUCTS
 from .gameplay import ITEM_DEFINITIONS
@@ -36,6 +35,8 @@ def _resources() -> tuple[GrantResource, ...]:
         for product in FEATURE_SHOP_PRODUCTS
     )
     for reward_id, name in REWARD_NAMES.items():
+        if reward_id in {"materials-choice", "training-choice"}:
+            continue
         definition = ACTIVITY_REWARDS.get(reward_id)
         reward_type = (
             definition["kind"]
@@ -45,9 +46,6 @@ def _resources() -> tuple[GrantResource, ...]:
         if reward_type not in {"ticket", "chest"}:
             continue
         resources.append(GrantResource(reward_id, name, "reward", "券与礼盒", "/道具背包", reward_type))
-    resources.extend(
-        GrantResource(material_id, name, "material", "材料", "/派遣背包") for material_id, name in MATERIALS.items()
-    )
     resources.extend(
         (
             GrantResource("feed", "猪饲料", "upgrade", "永久升级", "/猪猪商城；每份加1级，上限10级"),
@@ -68,19 +66,20 @@ def normalize_grant_name(value: str) -> str:
 
 
 def grant_resource_candidates(selector: str, kind: str = "") -> tuple[GrantResource, ...]:
+    if kind == "材料":
+        raise DomainValidationError("材料已停用，请使用 /猪管发放 列表 查看可发放物品。")
     normalized = normalize_grant_name(selector)
     kinds = {
-        "": {"item", "feature", "reward", "material", "upgrade"},
-        "道具": {"item", "feature", "reward", "material", "upgrade"},
+        "": {"item", "feature", "reward", "upgrade"},
+        "道具": {"item", "feature", "reward", "upgrade"},
         "商城道具": {"item", "feature", "upgrade"},
         "券": {"reward"},
-        "材料": {"material"},
         "升级": {"upgrade"},
         "猪猪": set(),
         "美食": set(),
     }
     if kind not in kinds:
-        raise DomainValidationError("发放类别只能是：猪猪、美食、道具、券、商城道具、材料、升级。")
+        raise DomainValidationError("发放类别只能是：猪猪、美食、道具、券、商城道具、升级。")
     return tuple(
         item
         for item in GRANT_RESOURCES

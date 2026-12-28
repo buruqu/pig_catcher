@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..domain.dispatch import (
+    DUPLICATE_SOUVENIR_COINS,
     MATERIAL_SCALE,
     MATERIALS,
     REGIONS,
@@ -16,17 +17,21 @@ from ..domain.dispatch import (
     TOOLS_BY_ID,
     DispatchError,
     block_yield,
+    option_coins,
     proficiency,
     safe_display_name,
     souvenir_id,
     team_slots,
+    travel_coins,
 )
 from ..domain.dispatch_views import DispatchLine as Line
 from ..domain.dispatch_views import DispatchPanel as Panel
 from ..domain.dispatch_views import DispatchPigCard, DispatchView
+from ..domain.mirrors import CLUE_CAP, CLUE_MIRRORS, MIRROR_BY_ROUTE
 from ..domain.models import CommandIdentity
 from ..infrastructure.database import DatabaseSession
 from ..infrastructure.repositories.dispatch import DispatchRepository
+from ..infrastructure.repositories.mirror_clues import clue_status
 
 _CST = timezone(timedelta(hours=8))
 _STATUS = {"traveling": "旅行中", "completed": "平安归来", "recalled": "已召回"}
@@ -53,6 +58,7 @@ def pig_card(member: dict[str, Any], *, team_slot: int | None = None) -> Dispatc
     return DispatchPigCard(
         name=member["name"],
         short_code=member["short_code"],
+        edition_code=member.get("edition_code", ""),
         rarity=member["rarity"],
         image_relpath=member["image_relpath"],
         tags=tuple(dict.fromkeys((*member["tags"], *member.get("display_tags", ())[:2]))),
@@ -64,28 +70,45 @@ def pig_card(member: dict[str, Any], *, team_slot: int | None = None) -> Dispatc
 
 def reward_lines(rewards: list[dict[str, Any]]) -> tuple[Line, ...]:
     materials: dict[str, int] = {}
+    coins: dict[str, int] = {}
     extras = []
     for reward in rewards:
-        if "material_id" in reward:
+        if "coins" in reward:
+            label = reward["name"]
+            coins[label] = coins.get(label, 0) + reward["coins"]
+        elif "mirror_key" in reward:
+            spec = CLUE_MIRRORS[reward["mirror_key"]]
+            amount = reward["whole_delta"]
+            tip = "已达库存上限" if amount < reward["offered"] else f"可助遇{spec.name} · /猪猪百科 {spec.name}"
+            extras.append(Line(reward["name"], f"+{amount}", tip))
+        elif "material_id" in reward:
             key = reward["material_id"]
             materials[key] = materials.get(key, 0) + reward["delta_units"]
         else:
             extras.append(Line(reward["name"], "+1", "纪念品" if "souvenir_id" in reward else "器具成品"))
-    return tuple(
-        Line(MATERIALS[key], ("+" if value >= 0 else "") + units_text(value), "含累计零头")
-        for key, value in materials.items()
-        if value
-    ) + tuple(extras)
+    return (
+        tuple(Line(label, f"+{amount} 猪币") for label, amount in coins.items())
+        + tuple(
+            Line(MATERIALS[key], ("+" if value >= 0 else "") + units_text(value), "历史收获")
+            for key, value in materials.items()
+            if value
+        )
+        + tuple(extras)
+    )
 
 
-def option_text(option: dict[str, Any]) -> str:
+def option_text(option: dict[str, Any], *, historical: bool = False) -> str:
     kind = option["kind"]
+    coins = option_coins(option)
+    if coins and not historical:
+        return f"猪币 ×{coins}"
     if kind in ("materials", "notes"):
         return f"{MATERIALS[option['material_id']]} ×{option['quantity']}"
     if kind == "souvenir":
-        return f"纪念品·{option['name']}（重复时转2补给）"
-    if kind == "recipe":
-        return f"配方附赠成品·{option['name']} ×1"
+        note = "2补给" if historical else f"{DUPLICATE_SOUVENIR_COINS}猪币"
+        return f"纪念品·{option['name']}（重复时转{note}）"
+    if kind in ("recipe", "tool"):
+        return f"旅行器具·{option['name']} ×1"
     return "一段属于这支队伍的旅行见闻"
 
 
@@ -167,6 +190,7 @@ class DispatchQueries:
             pigs=tuple(cards),
             panels=tuple(panels),
             hints=(
+                *(("/猪猪派遣 自动 青草近郊　免费8小时，预览后发 /猪猪派遣 确认",) if len(active) < slots else ()),
                 "/猪猪派遣 路线　/猪猪派遣 返程　/派遣背包　/派遣奇遇",
                 "/猪猪派遣 帮助 查看完整可复制命令；所有时间为北京时间。",
             ),
@@ -177,7 +201,12 @@ class DispatchQueries:
             Panel(
                 region.name,
                 (
-                    Line("每4小时满编基础产出", f"6 {MATERIALS[region.material]} + 2 旅行补给"),
+                    Line("每4小时满编基础产出", f"{travel_coins(*block_yield(3, 0))} 猪币"),
+                    *(
+                        (Line("完整返程", f"每4小时带回 1 件{spec.clue}", f"帮助遇见{spec.name}"),)
+                        if (spec := MIRROR_BY_ROUTE.get(region.name)) else ()
+                    ),
+                    Line("本区纪念品", "、".join(region.souvenirs)),
                     Line("出发费用", f"{region.fee} 猪币 / 4h", "确认时一次扣除；召回不退费"),
                     Line("区域特长", " / ".join(region.tags)),
                     Line(
@@ -238,22 +267,20 @@ class DispatchQueries:
         primary, supply = block_yield(len(snapshot["members"]), sum(bonus.values()))
         blocks = snapshot["hours"] // 4
         rows = [
-            Line("主产物", f"{units_text(primary * blocks)} {MATERIALS[region.material]}"),
-            Line("通用补给", f"{units_text(supply * blocks)} 旅行补给", "地图只替换此部分，最多4份"),
+            Line("预计返程奖励", f"{travel_coins(primary * blocks, supply * blocks)} 猪币", "含队伍加成，不含奇遇"),
             Line("猪币费用", str(snapshot["fee"]), "已扣除" if started else "确认后扣除"),
+            Line("本区纪念品", "、".join(region.souvenirs), "遇到奇遇时有机会带回"),
             Line(
                 "器具",
                 TOOLS_BY_ID[snapshot["tool_id"]].name if snapshot["tool_id"] else "无",
                 "出发时消耗1件，召回不退" if snapshot["tool_id"] else "每次最多携带1件",
             ),
         ]
+        if spec := MIRROR_BY_ROUTE.get(region.name):
+            rows.append(Line("奇镜线索", f"{spec.clue} ×{blocks}", f"完整返程带回，最多存 {CLUE_CAP} 件"))
         if snapshot["tool_id"]:
             options = snapshot["tool_options"]
             text = TOOLS_BY_ID[snapshot["tool_id"]].summary
-            if "target" in options:
-                text += f" 目标：{MATERIALS[options['target']]}。"
-            if "source" in options:
-                text += f" 来源：{MATERIALS[options['source']]}，保留{options['keep']}份。"
             if "preference" in options:
                 text += f" 默认选择{options['preference']}。"
             rows.append(Line("器具设置", text))
@@ -267,11 +294,14 @@ class DispatchQueries:
             )
         )
         for usage in snapshot.get("coupon_uses", []):
-            rows.append(
-                Line(usage["name"], f"剩余{usage['remaining']}张", f"本次旅费减免{usage.get('coin_saving', 0)}猪币")
-            )
+            benefit = {
+                "dispatch-bill": f"本次旅费减免{usage.get('coin_saving', 0)}猪币",
+                "dispatch-luggage": "正常返程加赠一张旅行纪念卡",
+                "dispatch-story": "正常返程加赠一段旅行故事",
+            }.get(usage["ticket_id"], "")
+            rows.append(Line(usage["name"], f"剩余{usage['remaining']}张", benefit))
         panels = (
-            Panel("出发快照 · 基础预期，不含奇遇与器具转换", tuple(rows), "零头会保存到材料账户，不会逐块向上取整。"),
+            Panel("出发快照 · 基础预期，不含奇遇", tuple(rows), "返程时按完整4小时块合计，不足1猪币的部分舍去。"),
             Panel("产出加成", tuple(Line(_BONUS_NAMES[key], f"+{value / 10_000:g}%") for key, value in bonus.items())),
         )
         hints = (
@@ -301,14 +331,11 @@ class DispatchQueries:
             hints=hints,
         )
 
-    async def bag(self, session: DatabaseSession, identity: CommandIdentity) -> DispatchView:
-        balances = {
-            row["material_id"]: dict(row)
-            for row in await session.fetch_all(
-                "SELECT * FROM material_balances WHERE player_id=?",
-                (identity.player_id,),
-            )
-        }
+    async def bag(self, session: DatabaseSession, identity: CommandIdentity, now_ms: int) -> DispatchView:
+        clues = await clue_status(
+            session, scope_id=identity.scope.value, player_id=identity.player_id,
+            now=datetime.fromtimestamp(now_ms / 1000, _CST),
+        )
         tools = {
             row["tool_id"]: row["quantity"]
             for row in await session.fetch_all(
@@ -319,52 +346,42 @@ class DispatchQueries:
         count = await session.fetch_one(
             "SELECT COUNT(*) FROM dispatch_souvenirs WHERE player_id=?", (identity.player_id,)
         )
-        rows = tuple(
-            Line(
-                name,
-                str(balances.get(key, {}).get("quantity", 0)),
-                "累计零头 " + units_text(balances.get(key, {}).get("remainder_units", 0)),
-            )
-            for key, name in MATERIALS.items()
-        )
         return self.view(
             identity,
             "派遣背包",
             panels=(
-                Panel("材料库存 · 整数部分可使用", rows),
+                Panel(
+                    f"奇镜线索 · 今日还可用 {clues['remaining']} 件",
+                    tuple(
+                        Line(spec.clue, f"{clues['counts'][spec.key]}/{CLUE_CAP}", f"{spec.route} · {spec.name}")
+                        for spec in CLUE_MIRRORS.values()
+                    ),
+                    "完整返程每 4 小时带回 1 件。天气或时间吻合时抓猪自动用 1 件。",
+                ),
                 Panel(
                     "旅行器具",
                     tuple(Line(tool.name, f"{tools.get(tool.tool_id, 0)}件", tool.summary) for tool in TOOLS),
                 ),
             ),
-            stats=(Line("自然纪念品", f"{count[0]}/20", "重复纪念品自动变成2补给"),),
+            stats=(Line("自然纪念品", f"{count[0]}/20", f"重复纪念品自动变成{DUPLICATE_SOUVENIR_COINS}猪币"),),
             hints=(
-                "/派遣背包 配方　/派遣游记 纪念品",
-                "四种基础材料可以3:1转换；补给、手记不可作为转换原料或目标。材料不可售卖、赠送或交易。",
+                "/猪猪图鉴 奇镜　/猪猪商城 派遣　/派遣游记 纪念品",
+                "/猪币账本 查看旅行收支。",
             ),
         )
 
     def recipes(self, identity: CommandIdentity) -> DispatchView:
         return self.view(
             identity,
-            "工匠小铺 · 旅行器具配方",
-            panels=tuple(
-                Panel(
-                    tool.name,
-                    (
-                        Line("制作材料", " + ".join(f"{MATERIALS[key]} ×{quantity}" for key, quantity in tool.costs)),
-                        Line("效果", tool.summary),
-                        Line("制作指令", f"/派遣背包 制作 {tool.name} 1"),
-                    ),
-                    "一次性器具，每趟只能带1件",
-                )
-                for tool in TOOLS
-            ),
-            hints=(
-                "所有四张旅行配方现已可用；奇遇中发现的配方附送一件成品。",
-                "派遣材料可用于战斗猪强化与巡演养成；分别在 /战斗猪 帮助 和 /猪猪巡演 帮助 查看。",
-            ),
+            "旅行器具",
+            banner="材料制作和转换已停用，未扣费。可以在 /猪猪商城 派遣 查看器具。",
+            panels=tuple(Panel(tool.name, (Line("效果", tool.summary),)) for tool in TOOLS),
+            hints=("/派遣背包 查看已持有的器具；每趟最多携带1件。",),
         )
+
+    @staticmethod
+    def luggage_card(card: dict[str, Any]) -> Panel:
+        return Panel(card["title"], (Line(card["members"], card["text"], "口袋行李券 · 旅行纪念"),))
 
     async def journal(self, session: DatabaseSession, identity: CommandIdentity, page: int) -> DispatchView:
         count = await session.fetch_one("SELECT COUNT(*) FROM dispatch_trips WHERE player_id=?", (identity.player_id,))
@@ -411,9 +428,12 @@ class DispatchQueries:
     ) -> DispatchView:
         snapshot, state = json.loads(trip["snapshot_json"]), json.loads(trip["progress_json"])
         choices = {
-            row["choice_id"]: row["selected"]
+            row["choice_id"]: (row["selected"], row["definition_version"])
             for row in await session.fetch_all(
-                "SELECT choice_id,selected FROM dispatch_choices WHERE trip_id=? AND player_id=?",
+                """SELECT c.choice_id,c.selected,f.definition_version FROM dispatch_choices c
+                LEFT JOIN activity_facts f ON f.player_id=c.player_id AND f.source_type='dispatch'
+                  AND f.source_id=c.trip_id AND f.subevent_id='choice:' || c.choice_id
+                WHERE c.trip_id=? AND c.player_id=?""",
                 (trip["trip_id"], identity.player_id),
             )
         }
@@ -421,11 +441,13 @@ class DispatchQueries:
             Panel(
                 "本次收获",
                 reward_lines(state.get("rewards", [])),
-                "材料已入账，未选奇遇另行结算；展示的是本趟变化，非当前背包余额。"
+                "奖励已入账，未选奇遇另行结算；展示的是本趟变化，非当前背包余额。"
                 if trip["status"] != "traveling"
                 else "返程或召回时统一入账。已完成块的随机结果固定，不因查看而改变。",
             )
         ]
+        if state.get("luggage_card"):
+            panels.append(self.luggage_card(state["luggage_card"]))
         if state.get("achievement_story"):
             story = state["achievement_story"]
             panels.append(
@@ -440,18 +462,21 @@ class DispatchQueries:
             )
         for event in state["events"]:
             rows = []
+            choice_id = event.get("choice_id")
+            selected, claimed_version = choices.get(choice_id, (None, None))
+            # 结算过的旧游记按原奖励展示，旧旅程跨版本领取的奇遇按实际领取版本展示。
+            historical = claimed_version == 1 if choice_id else "balances" in state
             for index, option in enumerate(event["options"], 1):
-                selected = choices.get(event.get("choice_id", ""))
                 suffix = "（已选）" if selected == index else ("（未选）" if selected is not None else "")
                 rows.append(
                     Line(
                         f"候选{index}{suffix}" if len(event["options"]) == 2 else "奇遇收获",
-                        option_text(option),
+                        option_text(option, historical=historical),
                         option["story"],
                     )
                 )
             hint = "第10次探索保底命中" if event["forced"] else "探索偶遇"
-            if event.get("choice_id") and choices.get(event["choice_id"]) is None:
+            if choice_id and selected is None:
                 hint += f" · /派遣奇遇 {event['choice_id']} 1 或 2"
             panels.append(Panel(f"第{event['block']}块 · {local_time(event['at_ms'])}", tuple(rows), hint))
         displayed_members = []
@@ -473,7 +498,7 @@ class DispatchQueries:
                 Line("返程", local_time(trip["settled_ms"] or trip["ends_ms"])),
                 Line("有效旅行", f"{trip['processed_blocks'] * 4}h", f"计划{snapshot['hours']}h"),
             ),
-            hints=("/派遣背包 查看当前余额；/派遣游记 返回列表。",),
+            hints=("/猪币账本 查看当前收支；/派遣游记 返回列表。",),
         )
 
     async def souvenirs(self, session: DatabaseSession, identity: CommandIdentity, page: int) -> DispatchView:
@@ -498,7 +523,7 @@ class DispatchQueries:
             page=page,
             page_count=3,
             banner=f"已收藏{len(owned)}/20 · 照相机只在纪念品分支优先未拥有，不增加奇遇概率。",
-            hints=("/派遣游记 纪念品 页码；重复自然纪念品会自动兑换2份旅行补给。",),
+            hints=(f"/派遣游记 纪念品 页码；重复自然纪念品会自动兑换{DUPLICATE_SOUVENIR_COINS}猪币。",),
         )
 
     async def choices(self, session: DatabaseSession, identity: CommandIdentity) -> DispatchView:

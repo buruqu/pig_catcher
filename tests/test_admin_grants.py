@@ -56,7 +56,10 @@ async def test_every_registered_resource_reaches_live_inventory_for_all_players(
     assert expected <= {entry.name for entry in admin_bag}
     assert all(entry.available == 3 for entry in target_bag)
     assert not other_bag
-    assert materials and set(materials.values()) == {3}
+    assert not materials
+    assert not any(
+        r.storage == "material" or r.resource_id in {"materials-choice", "training-choice"} for r in GRANT_RESOURCES
+    )
     assert (await plugin.database.fetch_one("SELECT COUNT(*) FROM upgrades WHERE level=3"))[0] == 4
     assert (await plugin.database.fetch_one("SELECT COUNT(*) FROM currency_ledger"))[0] == 0
     assert (await plugin.database.fetch_one("SELECT COUNT(*) FROM achievement_events"))[0] == 0

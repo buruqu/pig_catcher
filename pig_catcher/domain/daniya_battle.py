@@ -2,13 +2,15 @@
 
 from fractions import Fraction
 
+from . import battle_balance, daniya_resonance, daniya_v26, daniya_v29
+from .battle_numbers import round_victory
 from .daniya_catalog import BLACK_HOLE
 
 PARTICLE_LIMIT = Fraction(25)
 FIXED_BLACK_HOLE_WHEEL = (("none", 8230), ("injured", 1249), ("exhausted", 521))
 
 
-def ensure_player(player):
+def ensure_player(player, *, version=19):
     for key, value in {
         "daniya_particles": Fraction(0),
         "daniya_particles_total": Fraction(0),
@@ -19,6 +21,14 @@ def ensure_player(player):
         "daniya_permanent_domain_units": 0,
     }.items():
         player.setdefault(key, value)
+    if version >= 20:
+        player.setdefault("daniya_exhaust_guard_used", False)
+    if version >= 23:
+        daniya_resonance.ensure(player)
+    if version >= 26:
+        daniya_v26.ensure_player(player)
+    if version >= 29:
+        daniya_v29.ensure_player(player)
 
 
 def add_particles(player, amount, *, form=None):
@@ -31,9 +41,17 @@ def add_particles(player, amount, *, form=None):
     turn = player.setdefault("turn", {})
     factor = int(turn.get("daniya_debuff_factor", 1))
     raw = amount * coefficient
+    adjustments = []
+    if "balance_profile" in player:
+        particle_bps = player["balance_profile"].get("particle_bps", 10000) if form != BLACK_HOLE else 10000
+        raw = battle_balance.number(
+            player, raw * Fraction(particle_bps, 10000), 22,
+            event={"daniya_source_form": form}, stage="permanent-particle-grant", records=adjustments,
+        )
     turn["daniya_permanent_grant_raw"] = Fraction(turn.get("daniya_permanent_grant_raw", 0)) + raw
     player["daniya_permanent_reduction"] += raw * factor
-    return {"added": amount, "coefficient": coefficient, "factor": factor, "permanent_added": raw * factor}
+    return {"added": amount, "coefficient": coefficient, "factor": factor, "permanent_added": raw * factor,
+            **({"particle_bps": particle_bps, "balance_adjustments": adjustments} if adjustments else {})}
 
 
 def enter_black_hole(player):
@@ -49,9 +67,12 @@ def enter_black_hole(player):
 
 
 def local_event(player, event, *, version):
+    # 撅撅猪模仿池冻结在 Battle25，已抽到的来源仍保留原功能。
+    if version >= 26 and "daniya-v19" not in event.get("functional_tags", ()):
+        return daniya_v26.local_event(player, event, version=version)
     if version < 19 or "daniya-v19" not in (*event.get("functional_tags", ()), *event.get("tags", ())):
         return
-    ensure_player(player)
+    ensure_player(player, version=version)
     source_id = event.get("functional_move_id") or event["move_id"]
     form = next(f for f in ("staging", "disillusion", BLACK_HOLE) if source_id.startswith(f"daniya-{f}-"))
     event["daniya_source_form"] = form
@@ -79,11 +100,16 @@ def local_event(player, event, *, version):
             event["daniya_domain_carried_units"] = before_domain
         if form == "staging":
             player["daniya_domain_steps"] = int(player.get("daniya_domain_steps", 0)) + 3
-            player["daniya_transform_staging_units"] += 800
+            if version < 20:
+                player["daniya_transform_staging_units"] += 800
         elif form == "disillusion":
-            player["daniya_transform_disillusion_units"] += 500
+            if version < 20:
+                player["daniya_transform_disillusion_units"] += 500
             player["daniya_unignorable_exhaust_units"] = Fraction(player.get("daniya_unignorable_exhaust_units", 0)) + 3
-        event["daniya_particle_grant"] = add_particles(player, Fraction(1, 2), form=form)
+        particle_gain = 1 if version >= 23 and daniya_resonance.has(player, "delight") else Fraction(1, 2)
+        event["daniya_particle_grant"] = add_particles(player, particle_gain, form=form)
+    if version >= 23:
+        daniya_resonance.local_qualification(player, event)
     if not native and suffix == "domain" and form == "staging":
         player["turn"]["domain_clash_bonus_units"] += int(player.pop("daniya_domain_clash_only_steps", 0))
     if not event.get("effects_disabled"):
@@ -125,7 +151,9 @@ def local_event(player, event, *, version):
             }.get(suffix, 0)
             event["daniya_force_exhausted"] = suffix == "eternal-end"
     transition = None
-    if native and (suffix == "collapse" or player["daniya_particles"] >= PARTICLE_LIMIT):
+    if native and version < 23 and (
+        suffix == "collapse" or (version < 20 and player["daniya_particles"] >= PARTICLE_LIMIT)
+    ):
         transition = enter_black_hole(player)
     event.update(
         daniya_transition=transition,
@@ -136,11 +164,13 @@ def local_event(player, event, *, version):
     )
 
 
-def move_weight_units(player, move, units):
+def move_weight_units(player, move, units, *, version=19):
     if "daniya-v19" not in move.tags:
         return units
     ensure_player(player)
     if move.move_id.endswith("-collapse"):
+        if version >= 20:
+            return move.resolved_draw_weight_units
         form = player.get("daniya_form", "staging")
         return units + player.get(f"daniya_transform_{form}_units", 0)
     if move.move_id == "daniya-staging-domain":
@@ -195,6 +225,8 @@ def prepare_current_moves(state, cancelled, *, cancel):
             if event.get("effects_disabled") or not debt:
                 continue
             for victim in snapshots[target][-debt:]:
+                if state["version"] >= 23 and victim.get("v23_joy_protected"):
+                    continue
                 deduction = cancel(cancelled, target, victim, "黑洞星体削减当前出招")
                 victim["daniya_current_cancelled"] = True
                 victim["domain_eligible"] = False
@@ -242,7 +274,9 @@ def prepare_interactions(state, domain, cancelled, protected, *, seed, choose, r
     return records
 
 
-def domain_effects(state, domain, cancelled, protected, *, seed, choose, remaining, cancel):
+def domain_effects(state, domain, cancelled, protected, *, seed, choose, remaining, cancel, queue_debt=None):
+    if state["version"] >= 26:
+        return daniya_v26.domain_effects(state, domain)
     if not domain or domain.get("hit_side") not in (0, 1):
         return []
     side = domain["hit_side"]
@@ -294,7 +328,10 @@ def domain_effects(state, domain, cancelled, protected, *, seed, choose, remaini
                 and not event.get("xixi_ignored")
                 and not event.get("daniya_ignored")
             ):
-                target["next_debt"] += 2 * factor
+                if queue_debt is not None:
+                    queue_debt(state, 1 - side, side, event["ordinal"], 2 * factor, "daniya-domain")
+                else:
+                    target["next_debt"] += 2 * factor
                 target["injury_exhaust_bonus_units"] += 10 * factor
                 candidates = [
                     e
@@ -323,7 +360,9 @@ def domain_effects(state, domain, cancelled, protected, *, seed, choose, remaini
                     )
             if native:
                 add_particles(player, Fraction(1, 2), form=form)
-        if native and (player["daniya_domain_hits"] >= 7 or player["daniya_particles"] >= PARTICLE_LIMIT):
+        if native and state["version"] < 20 and (
+            player["daniya_domain_hits"] >= 7 or player["daniya_particles"] >= PARTICLE_LIMIT
+        ):
             transition = enter_black_hole(player)
             if transition:
                 records.append({"side": side, "kind": "black-hole", **transition})
@@ -331,6 +370,8 @@ def domain_effects(state, domain, cancelled, protected, *, seed, choose, remaini
 
 
 def finish_interactions(state, cancelled, protected, *, remaining, cancel):
+    if state["version"] >= 26:
+        return []
     records = []
     sources = [list(p["turn"]["events"]) for p in state["sides"]]
     # 数值减益及当前出招数取消均从冻结全盘计算，不能依赖哪边先发消息。
@@ -341,6 +382,8 @@ def finish_interactions(state, cancelled, protected, *, remaining, cancel):
             raw_total = Fraction(player["daniya_permanent_reduction"])
             factor = Fraction(player["turn"].get("xixi_reduction_factor", 1))
             total = raw_total * factor if not target["turn"].get("xixi_hourglass") else Fraction(0)
+            if state["version"] >= 20:
+                total = round_victory(total)
             applied = (
                 Fraction(player.get("daniya_reduction_applied_value", 0))
                 if player.get("daniya_reduction_applied_round") == state["round"]
@@ -351,7 +394,13 @@ def finish_interactions(state, cancelled, protected, *, remaining, cancel):
             player["daniya_reduction_applied_value"] = total
             before = Fraction(target["weight"])
             if not target["turn"].get("xixi_hourglass"):
-                target["weight"] = max(Fraction(1, 10), before - reduction)
+                target["weight"] = (
+                    round_victory(before - reduction, minimum=(
+                        round_victory(1 + daniya_resonance.protected_gain(target)) if state["version"] >= 23 else 1
+                    ))
+                    if state["version"] >= 20
+                    else max(Fraction(1, 10), before - reduction)
+                )
             target["turn"]["daniya_permanent_applied"] = (
                 Fraction(target["turn"].get("daniya_permanent_applied", 0)) + before - target["weight"]
             )
@@ -395,8 +444,14 @@ def fixed_injury_wheel(player):
     return FIXED_BLACK_HOLE_WHEEL if player.get("daniya_form") == BLACK_HOLE else None
 
 
-def reduce_injury(player, injury):
-    ensure_player(player)
+def reduce_injury(player, injury, *, version=19):
+    ensure_player(player, version=version)
+    if version >= 26:
+        if version >= 29:
+            return daniya_v29.reduce_injury(player, injury)
+        return daniya_v26.reduce_injury(player, injury)
+    if version >= 20:
+        return _reduce_injury_v20(player, injury, version=version)
     layers = 0
     if (
         injury in {"light", "heavy", "exhausted"}
@@ -410,3 +465,40 @@ def reduce_injury(player, injury):
     order = ("none", "light", "heavy", "exhausted")
     result = order[max(0, order.index(injury) - layers)] if injury in order else injury
     return result, {"layers": layers, "particles_remaining": player["daniya_particles"]}
+
+
+def _reduce_injury_v20(player, injury, *, version=20):
+    """普通抵伤与整场唯一力竭救命分开；贷款只能在救命成功后降低普通伤势。"""
+
+    order = ("none", "light", "heavy", "exhausted")
+    before = Fraction(player["daniya_particles"])
+    used_before = bool(player["daniya_exhaust_guard_used"])
+    fact = {"layers": 0, "exhaust_guard": False, "exhaust_cost": 0,
+            "exhaust_guard_used_before": used_before, "particle_cost": 0,
+            "particles_remaining": before}
+    if (player["snapshot"]["fighter_id"] != "daniya"
+            or player.get("daniya_form") not in {"staging", "disillusion"}
+            or injury not in {"light", "heavy", "exhausted"}):
+        return injury, fact
+    current = injury
+    if current == "exhausted":
+        if used_before or before < 5:
+            fact["exhaust_blocked"] = "already-used" if used_before else "insufficient-particles"
+            return current, fact
+        player["daniya_particles"] -= 5
+        player["daniya_exhaust_guard_used"] = True
+        current = "heavy"
+        fact.update(exhaust_guard=True, exhaust_cost=5, layers=1)
+    particles = Fraction(player["daniya_particles"])
+    thresholds = (4, 8, 12) if version >= 23 and daniya_resonance.has(player, "joy") else (5, 10, 15)
+    tier = sum(particles > threshold for threshold in thresholds)
+    particle_layers = min(tier, order.index(current))
+    player["daniya_particles"] -= particle_layers
+    current_index = order.index(current) - particle_layers
+    loan_layers = min(int(player["turn"].get("daniya_injury_recovery_layers", 0)), current_index)
+    current_index -= loan_layers
+    fact.update(layers=fact["layers"] + particle_layers + loan_layers,
+                particle_cost=particle_layers, loan_layers=loan_layers,
+                particles_remaining=player["daniya_particles"],
+                exhaust_guard_used_after=bool(player["daniya_exhaust_guard_used"]))
+    return order[current_index], fact

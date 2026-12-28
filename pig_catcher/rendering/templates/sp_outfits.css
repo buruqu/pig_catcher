@@ -1,0 +1,167 @@
+/* SP 套装只在佩戴对应边框时接管档案背景。各横牌仍按佩戴槽独立选图。 */
+.profile-outfit, .theme-guide, .sp-fitting {
+  --sp-dark:color-mix(in srgb,var(--sp-ink) 61%,black);
+  --sp-trim:color-mix(in srgb,var(--sp-body) 60%,white);
+  --sp-paper:color-mix(in srgb,var(--sp-body) 3%,white);
+  --sp-pearl:color-mix(in srgb,var(--sp-light) 16%,white);
+  --sp-near:color-mix(in srgb,var(--sp-body) 48%,var(--sp-ink));
+}
+main.profile-outfit>.game-header {
+  position:relative;z-index:1;align-items:center;gap:14px;
+  display:grid;grid-template-columns:minmax(0,1fr) 233px 240px;
+}
+.profile-outfit .game-header__copy {grid-area:1/1; align-self:center}
+.profile-outfit .game-header__copy h1 {margin-top:5px;line-height:1.12}
+.profile-outfit .game-header__meta {grid-area:1/3; max-width:240px; justify-self:end; overflow-wrap:anywhere}
+.profile-outfit .game-header__meta strong {font-size:30px}
+.profile-outfit .sp-hero {
+  position:absolute;left:52.5%;bottom:0;width:235px;height:100%;overflow:hidden;
+  display:flex;justify-content:center;filter:drop-shadow(0 3px 2px #20072c44);align-items:center;
+}
+.profile-outfit .sp-hero img {display:block;height:294px;width:auto;max-height:none;max-width:none}
+.profile-outfit>.game-header .achievement-strip__frame {
+  margin:0;position:absolute;display:block;left:55px;bottom:44px;font-weight:800;
+  font-size:23px;line-height:1.4;padding:3px 15px 4px;border-radius:8px;
+  background:color-mix(in srgb,var(--sp-dark) 90%,transparent);
+  color:var(--sp-pearl);border:1px solid var(--sp-light);letter-spacing:3px;
+}
+.profile-outfit>.game-header .achievement-strip__frame:before {content:'✦  ';color:var(--sp-light)}
+main.profile-outfit.profile-outfit--stage>.game-header {
+  height:310px;padding:0 55px 41px;
+  background:linear-gradient(95deg,color-mix(in srgb,var(--sp-dark) 68%,transparent),transparent 57%,#10052029),
+             var(--sp-scene) center 69%/cover no-repeat;
+  border-bottom:3px solid var(--sp-light);
+}
+main.profile-outfit--stage:has(>.cosmetic-stage)>.game-header .game-header__meta {
+  background:color-mix(in srgb,var(--sp-dark) 80%,transparent);border-color:var(--sp-light)
+}
+.profile-outfit--stage>.game-header .game-header__eyebrow {font-size:24px}
+main.profile-outfit--stage:has(>.cosmetic-stage)>.game-header :is(h1,.game-header__eyebrow,.game-header__meta span) {
+  text-shadow:0 2px 5px var(--sp-dark)
+}
+main.profile-outfit--stage>.cosmetic-stage {
+  background:linear-gradient(180deg,var(--sp-near),transparent 32%) center top/100% 50% no-repeat,
+    linear-gradient(180deg,var(--sp-near),transparent 26%) center bottom/100% 530px no-repeat,
+    var(--foot) center bottom/100% auto no-repeat,var(--sp-scene) center bottom/100% auto no-repeat,var(--wings) center top/100% auto repeat-y,
+    linear-gradient(164deg,var(--sp-ink) 15%,var(--sp-body) 65%,var(--sp-ink));
+}
+main.profile-outfit.profile-outfit--stage:has(>.cosmetic-stage)>.game-footer {
+  margin-top:222px;background:color-mix(in srgb,var(--sp-dark) 86%,transparent)
+}
+main.profile-outfit.profile-outfit--classic>.game-header {
+  height:204px;padding:0 45px 34px;border-bottom:2px solid var(--sp-trim);
+  background:linear-gradient(100deg,color-mix(in srgb,var(--sp-paper) 93%,transparent),#fff9 52%,#fff6),
+             var(--sp-scene) center 55%/cover no-repeat;
+}
+main.profile-outfit--classic>.cosmetic-classic {
+  background:radial-gradient(color-mix(in srgb,var(--sp-trim) 36%,transparent) 1.7px,transparent 1.8px) 0 0/15px 15px,
+    linear-gradient(177deg,var(--sp-paper),color-mix(in srgb,var(--sp-body) 8%,white) 62%,var(--sp-pearl));
+}
+main.profile-outfit--classic>.game-header .achievement-strip__frame {
+  color:var(--sp-ink);background:var(--sp-paper);border-color:var(--sp-trim);left:45px;bottom:13px;font-size:21px;
+}
+.profile-outfit--classic .sp-hero img {
+  height:100%;width:var(--sp-bust);object-fit:cover;object-position:center top;padding-top:3px
+}
+.profile-outfit--classic>.game-header .game-header__meta {
+  background:color-mix(in srgb,var(--sp-paper) 92%,transparent);
+  border:1px solid var(--sp-trim);padding:8px 17px;border-radius:14px
+}
+main.profile-outfit--classic>.game-header :is(h1,.game-header__eyebrow,.game-header__meta strong,.game-header__meta span) {color:var(--sp-ink)}
+main.profile-outfit>.profile-display .display-slot {border-color:var(--sp-trim)}
+main.profile-outfit--stage>.profile-display .display-slot {background:linear-gradient(118deg,var(--sp-near),var(--sp-ink));color:var(--sp-pearl)}
+main.profile-outfit--stage>.profile-display .display-copy h2 {color:white}
+main.profile-outfit--classic>.profile-display .display-slot {background:var(--sp-paper);box-shadow:none}
+main.profile-outfit--classic>.profile-display .display-copy h2 {color:var(--sp-ink)}
+main.profile-outfit>.profile-display h2 {text-wrap:balance;letter-spacing:0}
+.profile-outfit .display-portrait {border-radius:13px}
+.profile-outfit .profile-quota {border-radius:17px}
+main.profile-outfit.game-sheet>.achievement-strip.achievement-strip {
+  display:grid;position:relative;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:center;
+  justify-items:center;margin:16px 42px;padding:6px 11px;border-radius:20px;border:2px solid var(--sp-trim);
+  background:linear-gradient(124deg,var(--sp-pearl),var(--sp-paper));
+}
+.profile-outfit>.achievement-strip>:only-child,.profile-outfit>.achievement-strip>.cosmetic-badge-rack--3,
+.profile-outfit>.achievement-strip:has(>.cosmetic-badge-rack--3)>.cosmetic-plate {grid-column:1/-1}
+.profile-outfit>.achievement-strip>.cosmetic-badge-rack {width:100%;max-width:none}
+.profile-outfit>.achievement-strip>.cosmetic-badge-rack--1 .cosmetic-badge-slot {align-items:center}
+.profile-outfit>.achievement-strip>.cosmetic-plate,
+.profile-outfit>.achievement-strip>.cosmetic-badge-rack--1 .cosmetic-badge-slot .cosmetic-plate {
+  display:flex;align-items:center;justify-content:center;margin:0;min-width:0;width:100%;max-width:548px;height:228px
+}
+.profile-outfit>.achievement-strip>.cosmetic-plate img,
+.profile-outfit>.achievement-strip>.cosmetic-badge-rack--1 .cosmetic-plate img {
+  width:100%;height:100%;max-height:none;object-fit:contain;filter:drop-shadow(0 4px 1px #250a2424)
+}
+.cosmetic-frame-preview .sp-thumbnail {background-position:center;background-size:cover;border-radius:12px;padding:4px}
+.theme-guide .theme-sample--sp {padding-bottom:76px}
+.theme-sample--sp .sp-sample-top {
+  display:flex;align-items:center;justify-content:space-evenly;overflow:hidden;
+  height:300px;background:linear-gradient(95deg,#10002588,transparent 72%),var(--sp-scene) center/cover
+}
+.theme-sample--sp .sp-sample-top h2 {padding:0;font-size:36px;letter-spacing:3px}
+.theme-sample--sp .sp-sample-top img {height:284px;width:auto;display:block;filter:drop-shadow(0 4px 3px #16051a36)}
+.theme-sample--classic .sp-sample-top {background:linear-gradient(100deg,#fffd,#fff6),var(--sp-scene) center/cover}
+.theme-sample--classic .sp-sample-top img {height:100%;width:calc(var(--sp-bust) * 1.3);object-fit:cover;object-position:center top}
+.theme-sample--classic>.cosmetic-classic {background:linear-gradient(var(--sp-paper),var(--sp-pearl))}
+.theme-guide .theme-sample--sp .cosmetic-plate {display:grid;place-items:center;width:89%;height:219px;margin:8px auto 0}
+.theme-guide .theme-sample--sp .cosmetic-plate img {width:100%;height:219px;object-fit:contain}
+.sp-fitting .encore-room__sleeve {position:relative;background:linear-gradient(#110c2230,#080622d9),var(--sp-scene) center/cover}
+.sp-fitting .encore-room__sleeve .sp-fitting__portrait img {display:block;margin:14px auto;height:394px;width:auto}
+.sp-fitting .encore-room__sleeve>img {position:absolute;bottom:56px;right:9px;width:113px;border-radius:12px;border:3px solid #fff5cf}
+.sp-fitting .encore-room__sleeve>strong {background:#090420aa}
+
+/* 档案和双景预览自带大幅人物；其余卡片共用固定高度的舞台页眉。 */
+.game-sheet:not(.profile-outfit)>[data-sp-outfit] {
+  --sp-tint:color-mix(in srgb,var(--sp-body) 7%,white);
+  --sp-cloud:color-mix(in srgb,var(--sp-light) 10%,white);
+  --sp-deep:color-mix(in srgb,var(--sp-ink) 72%,black);
+  --sp-dusk:color-mix(in srgb,var(--sp-ink) 55%,var(--sp-body));
+}
+.game-sheet:not(.profile-outfit)>.cosmetic-classic[data-sp-outfit] {
+  background:radial-gradient(color-mix(in srgb,var(--sp-body) 14%,transparent) 1.5px,transparent 1.7px) 0 0/15px 15px,
+    linear-gradient(165deg,#fff 2%,var(--sp-tint) 63%,var(--sp-cloud));
+}
+.game-sheet:not(.profile-outfit)>.cosmetic-stage[data-sp-outfit] {
+  background:var(--foot) center bottom/100% auto no-repeat,
+    linear-gradient(0deg,var(--sp-dusk),transparent 45%) center top/100% 400px no-repeat,
+    var(--stage-sky) center top/100% 400px no-repeat,var(--wings) center top/100% auto repeat-y,
+    linear-gradient(164deg,var(--sp-ink) 20%,var(--sp-body) 67%,var(--sp-ink));
+}
+.game-sheet:not(.profile-outfit)>[data-sp-outfit]::before {
+  content:"";position:absolute;inset:0 0 auto;height:125px;
+  background:linear-gradient(96deg,var(--sp-cloud),#fff6 52%,#ffffffac),
+    var(--stage-sky) center 55%/cover no-repeat;
+  border-bottom:2px solid color-mix(in srgb,var(--sp-body) 56%,white)
+}
+.game-sheet:not(.profile-outfit)>.cosmetic-stage[data-sp-outfit]::before {
+  background:linear-gradient(96deg,color-mix(in srgb,var(--sp-deep) 85%,transparent),transparent 59%,#11092860),
+    var(--stage-sky) center 69%/cover no-repeat;
+  border-bottom-color:var(--sp-light)
+}
+.game-sheet:not(.profile-outfit)>[data-sp-outfit]::after {
+  content:"";position:absolute;left:55%;top:0;width:202px;height:125px;transform:translateX(-50%);
+  background:var(--sp-portrait) center 2px / auto 230px no-repeat;
+  filter:drop-shadow(0 2px 2px #17071e38)
+}
+.game-sheet:not(.profile-outfit)>.cosmetic-stage[data-sp-outfit]::after {
+  background-position:center;background-size:auto 120px
+}
+.game-sheet:not(.profile-outfit):has(>[data-sp-outfit])>.game-header {
+  background:transparent;border-bottom-color:transparent
+}
+.game-sheet:not(.profile-outfit):has(>[data-sp-outfit])>.game-header .game-header__copy {
+  max-width:486px;overflow-wrap:anywhere
+}
+.game-sheet:not(.profile-outfit):has(>[data-sp-outfit])>.game-header .game-header__meta {
+  max-width:350px;overflow-wrap:anywhere
+}
+.game-sheet:not(.profile-outfit):has(>[data-sp-outfit])>.game-header :is(.feature-header__art,.feature-header__emblem) {display:none}
+.game-sheet:not(.profile-outfit):has(>.cosmetic-classic[data-sp-outfit])>.game-header .game-header__meta {
+  border:1px solid #fff9;border-radius:14px;background:#ffffffd9;padding:9px 17px
+}
+.game-sheet:not(.profile-outfit):has(>.cosmetic-classic[data-sp-outfit])>.game-header .game-header__meta :is(span,strong) {
+  color:#382d46
+}
+.game-sheet:not(.profile-outfit):has(>.cosmetic-stage[data-sp-outfit])>.game-header h1 {color:white}
+.game-sheet:not(.profile-outfit):has(>.cosmetic-stage[data-sp-outfit])>.achievement-strip {background:#fffaf5f5}

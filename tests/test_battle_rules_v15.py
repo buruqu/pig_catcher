@@ -38,11 +38,9 @@ def _move(moves, move_id: str):
 
 def _state(left: str = "daniya", right: str = "gojo") -> dict:
     return new_state(
-        [
-            {"fighter_id": fighter_id, "level": 0, "trait_bonus": 0, "tool_id": ""}
-            for fighter_id in (left, right)
-        ],
+        [{"fighter_id": fighter_id, "level": 0, "trait_bonus": 0, "tool_id": ""} for fighter_id in (left, right)],
         seed="battle-v15",
+        version=18,
     )
 
 
@@ -58,7 +56,7 @@ def _record(state: dict, side: int, move, *, seed: str = "battle-v15") -> dict:
         seed=seed,
         round_number=state["round"],
         side=side,
-        version=BATTLE_RULE_VERSION,
+        version=18,
     )
     event.update(round=state["round"], side=side, fighter_id=player["snapshot"]["fighter_id"])
     player["turn"]["events"].append(deepcopy(event))
@@ -78,9 +76,7 @@ def test_v15_catalog_removes_114514_and_uses_the_requested_world_weights() -> No
     assert current["daniya-world-work"].draws == 1
     assert current["daniya-world-work"].resolved_draw_weight_units == 5000
     assert current["daniya-world-nmsl"].resolved_draw_weight_units == 1000
-    assert "daniya-world-114514" in {
-        move.move_id for move in fighter_form_moves("daniya", DANIYA_FORM_STAGING, 14)
-    }
+    assert "daniya-world-114514" in {move.move_id for move in fighter_form_moves("daniya", DANIYA_FORM_STAGING, 14)}
 
 
 def test_world_work_separates_domain_draw_weight_from_clash_weight() -> None:
@@ -90,15 +86,15 @@ def test_world_work_separates_domain_draw_weight_from_clash_weight() -> None:
     domain = _move(DANIYA_COMMON_MOVES, "daniya-domain")
     _ready(player, 3)
 
-    apply_move(player, DANIYA_STAGING_MOVES[0])
-    work_event = apply_move(player, work)
+    apply_move(player, DANIYA_STAGING_MOVES[0], version=18)
+    work_event = apply_move(player, work, version=18)
     assert work_event["extra_draws"] == 1
     assert player["daniya_domain_steps"] == 3
     assert player["daniya_domain_draw_only_steps"] == 10
-    assert move_weight_units(player, domain) == 23000
+    assert move_weight_units(player, domain, version=18) == 23000
 
     player["turn"].update(pending=1, done=False)
-    domain_event = apply_move(player, domain)
+    domain_event = apply_move(player, domain, version=18)
     assert domain_event["daniya_domain_carried_units"] == 3
     assert player["turn"]["domain_clash_bonus_units"] == 3
     assert player["daniya_domain_steps"] == player["daniya_domain_draw_only_steps"] == 0
@@ -106,7 +102,7 @@ def test_world_work_separates_domain_draw_weight_from_clash_weight() -> None:
     disillusion = _state("daniya", "sukuna")["sides"][0]
     disillusion["daniya_form"] = DANIYA_FORM_DISILLUSION
     _ready(disillusion)
-    disillusion_event = apply_move(disillusion, work)
+    disillusion_event = apply_move(disillusion, work, version=18)
     assert disillusion_event["extra_draws"] == 1
     assert disillusion_event["opponent_exhaust_bonus_units"] == 5
 
@@ -194,7 +190,7 @@ def test_v14_forced_daniya_events_do_not_pollute_native_form_tracks(fighter_id, 
     current = _state(fighter_id, "daniya")
     player = current["sides"][0]
     player["turn"]["daniya_world_forced_move_ids"] = [
-        move.move_id for move in fighter_form_moves("daniya", DANIYA_FORM_STAGING)
+        move.move_id for move in fighter_form_moves("daniya", DANIYA_FORM_STAGING, current["version"])
     ]
     player["turn"]["daniya_world_forced_form"] = DANIYA_FORM_STAGING
     _ready(player)

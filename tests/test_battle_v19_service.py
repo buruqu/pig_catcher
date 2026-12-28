@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import timedelta
@@ -17,6 +18,7 @@ from pig_catcher.domain.xixi_battle_catalog import XIXI_PIG_TEMPLATE_IDS
 from pig_catcher.infrastructure.database import PigCatcherDatabase
 from pig_catcher.infrastructure.migrations import MIGRATIONS
 from pig_catcher.services.battle import BattleService
+from pig_catcher.version import SCHEMA_VERSION
 
 from .test_battle import BattleWorld
 from .test_battle import world as legacy_fixture
@@ -89,6 +91,18 @@ async def test_public_route_requires_explicit_choice_and_prototype_is_unavailabl
     assert (await profile(w))["battle_form_id"] == ""
 
 
+async def test_temporary_invite_does_not_choose_an_unset_xixi_route(route_world):
+    from .test_battle import temporary_invite
+
+    w = route_world
+    prior = await profile(w)
+    await temporary_invite(w)
+    state = json.loads((await w.match())["state_json"])
+    assert state["sides"][0]["snapshot"]["template_id"] == SUKUNA_PIG_TEMPLATE_ID
+    assert (await profile(w))["pig_instance_id"] == prior["pig_instance_id"]
+    assert (await profile(w))["battle_form_id"] == ""
+
+
 async def test_public_route_persists_replays_and_same_choice_keeps_revision(route_world):
     w = route_world
     old = await profile(w)
@@ -130,7 +144,7 @@ async def test_pending_same_route_choice_preserves_snapshot_but_config_change_in
     assert not await w.db.fetch_all("SELECT * FROM asset_occupancies WHERE purpose='battle'")
 
 
-async def test_active_match_locks_route_and_new_state_is_v19(route_world):
+async def test_active_match_locks_route_and_new_state_is_current(route_world):
     w = route_world
     await w.send("形态 西天帝")
     await w.invite()
@@ -138,7 +152,7 @@ async def test_active_match_locks_route_and_new_state_is_v19(route_world):
     await w.send("接受", "challenge", actor=w.b)
     match = await w.match()
     state = battle.loads(match["state_json"])
-    assert match["definition_version"] == state["version"] == 19
+    assert match["definition_version"] == state["version"] == battle.BATTLE_VERSION
     assert state["sides"][0]["xixi_form"] == "xixi-celestial"
     assert state["sides"][0]["snapshot"]["battle_form_id"] == "xixi-celestial"
     for text in ("形态 西天帝", "形态 原型", "设置 宿傩猪", "解除保护"):
@@ -310,7 +324,7 @@ async def test_populated_schema72_upgrade_preserves_state_and_supports_v19_loot(
     upgraded = PigCatcherDatabase(path)
     await upgraded.open()
     try:
-        assert await upgraded.schema_version() == 73
+        assert await upgraded.schema_version() == SCHEMA_VERSION
         for table, expected in preserved.items():
             assert [tuple(r) for r in await upgraded.fetch_all(f"SELECT * FROM {table} ORDER BY rowid")] == expected
         upgraded_profiles = await upgraded.fetch_all("SELECT * FROM battle_profiles ORDER BY player_id")
@@ -364,11 +378,11 @@ async def test_populated_schema72_upgrade_preserves_state_and_supports_v19_loot(
         await upgraded.close()
 
 
-async def test_new_match_after_legacy_invitation_uses_v19(legacy_world):
+async def test_new_match_after_legacy_invitation_uses_current(legacy_world):
     w = legacy_world
     await legacy_match(w, 18)
     await w.send("取消", "challenge")
     w.clock.value += timedelta(seconds=61)
     await w.invite()
     match = await w.match()
-    assert match["definition_version"] == battle.loads(match["state_json"])["version"] == 19
+    assert match["definition_version"] == battle.loads(match["state_json"])["version"] == battle.BATTLE_VERSION

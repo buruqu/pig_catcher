@@ -27,27 +27,28 @@
       <p>第 {{ view.page }}/{{ view.page_count }} 页 · 排序：{{ view.sort }}</p>
       <div class="pill-row">
         <span class="pill">{{ view.rarity ~ " 星" if view.rarity is not none else "全部品质" }}</span>
-        <span class="pill pill--strong">选择器：名称#短编号</span>
+        <span class="pill pill--strong">可用简称、编号或 名称#编号</span>
       </div>
     </section>
 
     {% if view.items %}
     <section class="inventory-grid">
       {% for item in view.items %}
-      <article class="inventory-item rarity-{{ item.rarity }}">
+      {% set stage = cosmetic_detail(item.display_name, kind='frame') if item.media_visible and item.display_name.startswith('SP·') else none %}
+      <article class="inventory-item rarity-{{ item.rarity }}"{% if stage and stage.stage_band|default('') %} data-sp-tile="{{ stage.stage_band }}" style="--live:{{ stage.color }};--live-sky:url('{{ stage.stage_data_url }}')"{% endif %}>
         <div class="inventory-item__media">
           {% if item.media_visible and media_data_urls.get(item.key) %}
           <img src="{{ media_data_urls[item.key] }}" alt="{{ item.display_name }}" style="object-fit: {{ item.image_fit }}">
-          {% elif item.is_animated and item.media_visible %}
-          {{ asset_media_state('animated') }}
           {% elif not item.media_visible %}
           {{ asset_media_state('private') }}
           {% else %}
-          {{ asset_media_state('missing') }}
+          {{ asset_media_state('animated' if item.is_animated else 'missing') }}
           {% endif %}
         </div>
-        <h2 style="font-size: {% if item.display_name|length > 45 %}12{% elif item.display_name|length > 28 %}15{% elif item.display_name|length > 18 %}18{% else %}21{% endif %}px">{{ item.display_name }}</h2>
-        <div class="inventory-item__code">{{ "★" * item.rarity }} · #{{ item.short_code }}</div>
+        <h2 style="font-size: {% if item.display_name|length > 45 %}12{% elif item.display_name|length > 28 %}15{% elif item.display_name|length > 18 %}18{% else %}24{% endif %}px">{{ item.display_name }}</h2>
+        <div class="inventory-item__code">
+          <span>{{ "★" * item.rarity }}</span><strong>{% if item.edition_code %}收藏号 {{ item.edition_code }}{% else %}#{{ item.short_code }}{% endif %}</strong>
+        </div>
         {% if item.is_favorite or item.activity_label or (item.media_visible and (item.body_label or item.extreme_label)) %}
         <div class="asset-state-row">
           {% if item.is_favorite %}{{ asset_chip('favorite', '已收藏') }}{% endif %}
@@ -75,7 +76,7 @@
     {% endif %}
 
     <footer class="game-footer">
-      <span>名称直选会处理最低价值未收藏实例；{{ asset_icon('favorite') }} 收藏资产不会被自动或批量处理</span>
+      <span>只写名称时优先处理价值最低的可用项 · {{ asset_icon('favorite') }} 收藏后不参与自动或批量操作</span>
       <strong>{{ view.page }}/{{ view.page_count }}</strong>
     </footer>
   </main>

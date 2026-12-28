@@ -38,6 +38,7 @@ from ..domain.selectors import parse_asset_selector
 from ..domain.short_codes import new_short_code, normalize_short_code
 from ..infrastructure.database import DatabaseSession, PigCatcherDatabase
 from ..infrastructure.repositories.administration import AdministrationRepository
+from ..infrastructure.repositories.asset_aliases import resolve_owned_selector
 from ..infrastructure.repositories.asset_codes import AssetCodeRepository
 from ..infrastructure.repositories.dispatch import encode, iso_ms, timestamp_ms
 from ..infrastructure.repositories.economy import EconomyRepository
@@ -211,7 +212,7 @@ class ItemBagService:
             panels=panels or (Panel("背包空空", (Line("暂无道具", "去 /猪猪商城 查看，或通过吃菜与成就获得奖励。"),)),),
             hints=(
                 "/道具背包 [页码]；/使用道具 道具名 [数量]；/取消道具 抓猪|做菜。",
-                "/成就奖励 查看活动券/自选材料份；/派遣背包 查看原料；/猪猪成就 查看外观收藏。",
+                "/成就奖励 查看活动券；/派遣背包 查看器具；/猪猪成就 查看外观收藏。",
                 *COUPON_HELP,
             ),
             page=page,
@@ -221,16 +222,30 @@ class ItemBagService:
     async def _rename(
         self, session: DatabaseSession, identity: CommandIdentity, args: dict, now: str, key: str
     ) -> DispatchView:
-        kind = {"猪猪": AssetKind.PIG, "猪": AssetKind.PIG, "美食": AssetKind.FOOD, "菜": AssetKind.FOOD}.get(
-            str(args["asset_kind"]).strip()
-        )
+        label = str(args["asset_kind"]).strip()
+        edition = label in {"收藏号", "收藏编号"}
+        kind = AssetKind.PIG if edition else {
+            "猪猪": AssetKind.PIG, "猪": AssetKind.PIG, "美食": AssetKind.FOOD, "菜": AssetKind.FOOD,
+        }.get(label)
         if kind is None:
-            raise DomainValidationError("资产类型只能填写猪猪或美食。")
-        new_code = normalize_short_code(str(args["new_code"]))
+            raise DomainValidationError("资产类型只能填写猪猪、美食或收藏号。")
+        new_code = str(args["new_code"])
+        if edition:
+            if not re.fullmatch(r"[0-9]{1,8}", new_code) or not int(new_code):
+                raise DomainValidationError("收藏号请填写 1～99999999 的数字，自动补足 8 位。")
+        else:
+            new_code = normalize_short_code(new_code)
         target = await self._owned_target(session, identity, kind, str(args["selector"]))
+        if kind is AssetKind.PIG and not edition and await session.fetch_one(
+            "SELECT 1 FROM pig_editions WHERE pig_instance_id=? AND scope_id=?",
+            (target["instance_id"], identity.scope.value),
+        ):
+            raise DomainValidationError("这只猪使用收藏号。请用 /重铸编号 收藏号 猪名#当前收藏号 新收藏号，未扣券。")
         coupon_id = CODE_CHANGE_COUPON
         if await self.repository.quantity(session, identity.player_id, coupon_id) < 1:
             coupon_id = LEGACY_CODE_CHANGE_COUPON
+        if edition:
+            return await self._rename_edition(session, identity, target, int(new_code), coupon_id, now, key)
         detail = await self.codes.rename_owned_asset(
             session,
             asset_kind=kind,
@@ -260,6 +275,43 @@ class ItemBagService:
             hints=("/道具背包 查看剩余奖励券；已释放的旧编号以后可以再次出现。",),
         )
 
+    async def _rename_edition(
+        self, session: DatabaseSession, identity: CommandIdentity, target: dict,
+        number: int, coupon_id: str, now: str, key: str,
+    ) -> DispatchView:
+        await self.codes.require_renameable_asset(
+            session, asset_kind=AssetKind.PIG, asset_instance_id=target["instance_id"],
+            owner_player_id=identity.player_id, scope_id=identity.scope.value,
+        )
+        remaining = await self.repository.consume_coupon(
+            session, player_id=identity.player_id, coupon_id=coupon_id, now=now
+        )
+        previous = await self.gameplay.change_edition(
+            session, scope_id=identity.scope.value, pig_instance_id=target["instance_id"], number=number
+        )
+        detail = {
+            "asset_instance_id": target["instance_id"],
+            "asset_kind": AssetKind.PIG.value,
+            "display_name": target["display_name_snapshot"],
+            "short_code": target["short_code"],
+            "old_edition_number": previous,
+            "new_edition_number": number,
+            "remaining": remaining,
+        }
+        await self._audit_use(session, identity, key, coupon_id, "edition-renamed", detail, now)
+        return self._view(
+            identity,
+            "收藏号修改完成",
+            banner="原收藏号仍保留，本群同款猪不能再使用。",
+            panels=(
+                Panel(
+                    str(target["display_name_snapshot"]),
+                    (Line("原收藏号", f"{previous:08d}"), Line("新收藏号", f"{number:08d}")),
+                ),
+            ),
+            stats=(Line("已使用", REWARD_NAMES[coupon_id]), Line("此券剩余", f"{remaining} 张")),
+        )
+
     async def _owned_target(
         self, session: DatabaseSession, identity: CommandIdentity, kind: AssetKind, selector: str
     ) -> dict:
@@ -271,11 +323,13 @@ class ItemBagService:
         )
         params = (identity.player_id, identity.scope.value)
         normalized = selector.strip()
-        if re.fullmatch(r"[A-Za-z0-9]{4,16}", normalized):
+        if len(normalized) != 8 and re.fullmatch(r"[A-Za-z0-9]{4,16}", normalized):
             row = await session.fetch_one(base + "AND short_code COLLATE NOCASE=?", (*params, normalized))
             if row:
                 return dict(row)
-        parsed = parse_asset_selector(normalized)
+        parsed = await resolve_owned_selector(
+            session, player_id=identity.player_id, selector=parse_asset_selector(normalized), pig=kind is AssetKind.PIG,
+        )
         rows = await session.fetch_all(
             base + "AND display_name_snapshot=?" + (" AND short_code COLLATE NOCASE=?" if parsed.short_code else ""),
             (*params, parsed.name, *((parsed.short_code,) if parsed.short_code else ())),
